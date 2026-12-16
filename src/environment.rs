@@ -118,10 +118,11 @@ impl Environment {
     }
 
     /// The development map can start away from the entrance. Shut its
-    /// door at once instead of letting it slam out of sight.
-    pub(crate) fn settle_entrance(&mut self, level: &mut Level) {
+    /// door, and level one's opening gate, at once instead of letting them
+    /// slam out of sight.
+    pub(crate) fn settle_start(&mut self, level: &mut Level) {
         self.active.retain(|&(pos, motion)| {
-            if !matches!(motion, Motion::CloseEntrance(_)) {
+            if !matches!(motion, Motion::CloseEntrance(_) | Motion::Slam(_)) {
                 return true;
             }
             if let Some(tile) = level.tile_mut(pos) {
@@ -819,6 +820,27 @@ mod tests {
         env.tick(&mut level, None, None, &mut sounds);
         assert!(!env.pressed(plate));
         assert_eq!(sounds, [5006]);
+    }
+
+    #[test]
+    fn a_start_away_from_the_entrance_shuts_the_opening_gate_quietly() {
+        let mut bytes = fixture();
+        bytes[122] = 6;
+        bytes[129] = 4;
+        bytes[720 + 129] = 1;
+        bytes[1440] = 0x80 | 0x20 | 9;
+        bytes[1696] = 0x20;
+        let mut level = Level::parse(&bytes).unwrap();
+        let mut env = Environment::new(&mut level, 1);
+        let gate = Position { room: 5, tile: 9 };
+        env.settle_start(&mut level);
+        assert_eq!(level.tile(gate).unwrap().modifier, 0);
+        let mut sounds = vec![];
+        for _ in 0..8 {
+            env.tick(&mut level, None, None, &mut sounds);
+        }
+        assert_eq!(level.tile(gate).unwrap().modifier, 0);
+        assert!(!sounds.contains(&5006));
     }
 
     #[test]

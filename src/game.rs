@@ -254,7 +254,7 @@ impl Game {
         player.animate(&data.animations, false, &mut Vec::new())?;
         self.player = player;
         self.opening_cue = 0;
-        self.environment.settle_entrance(&mut self.level);
+        self.environment.settle_start(&mut self.level);
         self.environment.enter(&mut self.level, pos);
         Ok(())
     }
