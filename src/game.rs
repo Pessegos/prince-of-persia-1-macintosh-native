@@ -612,7 +612,8 @@ impl Game {
             } else if p.frame != 109 {
                 p.select(&data.animations, 52)?;
             }
-        } else {
+        }
+        if p.hp > 0 {
             self.choose(data, input, audio_busy, &mut events)?;
         }
         self.story.before(&self.player, &mut self.level);
@@ -633,6 +634,21 @@ impl Game {
             self.controls.caught();
         }
         let contact = self.physics.contact;
+        if let Some(pos) = contact {
+            if self.level.tile(pos).is_some_and(|tile| tile.kind == 11) {
+                events.push(Event::Noise);
+            }
+            if self.player.hp == 0 {
+                self.environment.hold_plate(&mut self.level, pos);
+            }
+            self.environment
+                .contact(&mut self.level, pos, &mut self.sounds);
+        }
+        // A newly pressed plate is audible to the guard, including one
+        // struck by a slab earlier in the same step.
+        if self.sounds.contains(&5003) {
+            events.push(Event::Noise);
+        }
         self.player_traps(data, &mut events)?;
         let guard_world = Terrain {
             data,
@@ -673,7 +689,7 @@ impl Game {
         {
             self.environment.hold_plate(&mut self.level, pos);
         }
-        for pos in [contact, guard_contact].into_iter().flatten() {
+        if let Some(pos) = guard_contact {
             self.environment
                 .contact(&mut self.level, pos, &mut self.sounds);
         }

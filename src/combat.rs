@@ -39,6 +39,7 @@ pub(crate) struct Duel {
     parried: u8,
     player_was_armed: bool,
     pursuing: bool,
+    alerted: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -295,6 +296,7 @@ impl Combat {
                 // Falling in combat sets the pursuit flag (CODE 3, $499a).
                 // The skeleton keeps it when it reappears one room below.
                 pursuing: spawn.role == Role::Skeleton && player.room == 3,
+                alerted: false,
             });
         }
         Ok(())
@@ -361,19 +363,25 @@ impl Combat {
             events.push(Event::Sound(5044));
             self.rising = false;
         }
-        if duel.guard.hp > 0 && (duel.guard.sword || self.jaffar_delay == 0) {
-            let noise = events
-                .iter()
-                .any(|e| matches!(e, Event::Noise | Event::Sound(5008 | 5016 | 5017 | 5023)));
-            if let Some(seq) = duel.choose(world, player, &mut self.random, noise)
-                && !matches!(duel.guard.action, 4 | 5)
-            {
-                duel.guard.select(&world.data.animations, seq)?;
-            }
+        if duel.guard.hp > 0
+            && (duel.guard.sword || self.jaffar_delay == 0)
+            && let Some(seq) = duel.choose(world, player, &mut self.random, alerts_guard(events))
+            && !matches!(duel.guard.action, 4 | 5)
+        {
+            duel.guard.select(&world.data.animations, seq)?;
         }
+        let armed = duel.guard.sword;
+        let before_guard = events.len();
         duel.physics
             .advance(world, &mut duel.guard, false, events)?;
+        duel.alerted |= alerts_guard(&events[before_guard..]);
         let guard = &mut duel.guard;
+        // CODE 3, $4992. The guard stops following after stepping off
+        // the edge himself. Being knocked backwards keeps pursuit active.
+        if armed && !guard.sword && guard.frame == 102 && guard.role == Role::Guard && guard.vx >= 0
+        {
+            duel.pursuing = false;
+        }
         if let Some((col, bounds)) = duel.physics.impact
             && let Some(pos) = guard_chomper(world.level, guard, col, bounds)
         {
@@ -419,6 +427,12 @@ impl Combat {
         self.lethal_hit = alive && duel.guard.hp == 0;
         Ok(())
     }
+}
+
+fn alerts_guard(events: &[Event]) -> bool {
+    events
+        .iter()
+        .any(|e| matches!(e, Event::Noise | Event::Sound(5008 | 5016 | 5017 | 5023)))
 }
 
 /// CODE 3, $1832. Sight was established before either character moved.
@@ -536,6 +550,7 @@ impl Duel {
             parried: 0,
             player_was_armed: false,
             pursuing: false,
+            alerted: false,
         }
     }
 
@@ -580,12 +595,23 @@ impl Duel {
         let anim = &world.data.animations;
         let guard = &mut self.guard;
         let dist = distance(guard, player);
+        // CODE 3, $35e6. A skeleton raises its sword again on the very
+        // next step, even while falling through a shaft.
+        if guard.role == Role::Skeleton {
+            guard.sword = true;
+        }
+        // CODE 3, $3634. An armed guard does not consume an alert. After
+        // a fall, even his own landing can prompt a turn on the next step.
+        self.alerted |= noise;
         if !guard.sword {
             if player.hp == 0 || guard.frame != 166 {
                 return None;
             }
-            if dist < 0 && (guard.row != player.row || dist < -8) {
-                return (noise && dist < -4).then_some(80);
+            if guard.row != player.row || !(-8..0).contains(&dist) {
+                let noise = std::mem::take(&mut self.alerted);
+                if dist < 0 {
+                    return (noise && dist < -4).then_some(80);
+                }
             }
             if self.sight != Sight::Hidden {
                 guard.sword = true;
@@ -623,7 +649,10 @@ impl Duel {
             }
             return None;
         }
-        if dist < -4 {
+        if dist < -4
+            && (self.sight == Sight::Clear
+                || tile(world, guard, column(guard.foot(anim))).kind == 11)
+        {
             return Some(60);
         }
         if self.sight != Sight::Clear {
@@ -985,6 +1014,78 @@ mod tests {
             combat.tick(&world, &mut player, &mut vec![]).unwrap();
             assert_eq!(combat.random.0, expected.0);
         }
+    }
+
+    #[test]
+    fn a_guard_can_turn_to_a_noise_heard_before_sheathing() {
+        let data = crate::data::fixture(&[15]);
+        let world = Terrain {
+            data: &data,
+            level: &data.levels[1],
+            guard_bank: 1750,
+            floating: false,
+        };
+        let cursor = data.animations.start(7).unwrap();
+        let player = Actor::new(
+            Role::Prince,
+            Position { room: 1, tile: 25 },
+            true,
+            3,
+            cursor,
+        );
+        let mut guard = Actor::new(Role::Guard, Position { room: 1, tile: 13 }, true, 4, cursor);
+        guard.frame = 158;
+        guard.sword = true;
+        let mut duel = Duel::shadow(guard);
+        assert_eq!(duel.choose(&world, &player, &mut Random(0), true), Some(87));
+        duel.guard.frame = 166;
+        assert_eq!(
+            duel.choose(&world, &player, &mut Random(0), false),
+            Some(80)
+        );
+        assert_eq!(duel.choose(&world, &player, &mut Random(0), false), None);
+    }
+
+    #[test]
+    fn a_falling_skeleton_remains_armed_and_cannot_turn_through_a_gap() {
+        let data = crate::data::fixture(&[15]);
+        let mut level = data.levels[1].clone();
+        let cursor = data.animations.start(7).unwrap();
+        let mut player = Actor::new(
+            Role::Prince,
+            Position { room: 1, tile: 10 },
+            true,
+            3,
+            cursor,
+        );
+        player.frame = 106;
+        let mut skeleton = Actor::new(
+            Role::Skeleton,
+            Position { room: 1, tile: 15 },
+            false,
+            3,
+            cursor,
+        );
+        skeleton.frame = 102;
+        let mut duel = Duel::shadow(skeleton);
+        level.tile_mut(Position { room: 1, tile: 12 }).unwrap().kind = 0;
+        let world = Terrain {
+            data: &data,
+            level: &level,
+            guard_bank: 2750,
+            floating: false,
+        };
+        duel.observe(&world, &player);
+        assert_eq!(duel.choose(&world, &player, &mut Random(0), false), None);
+        assert!(duel.guard.sword);
+        duel.guard.frame = 164;
+        assert_eq!(duel.choose(&world, &player, &mut Random(0), false), None);
+        player.x = 114;
+        duel.observe(&world, &player);
+        assert_eq!(
+            duel.choose(&world, &player, &mut Random(0), false),
+            Some(60)
+        );
     }
 
     #[test]
