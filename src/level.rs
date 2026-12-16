@@ -142,6 +142,13 @@ impl Level {
         self.room(pos.room)?.tiles.get(pos.tile as usize).copied()
     }
 
+    pub fn tile_mut(&mut self, pos: Position) -> Option<&mut Tile> {
+        self.rooms
+            .get_mut(pos.room.checked_sub(1)? as usize)?
+            .tiles
+            .get_mut(pos.tile as usize)
+    }
+
     /// The modifier of a raise or drop plate indexes a chain of target tiles.
     pub fn targets(&self, modifier: u8) -> &[Position] {
         &self.triggers[modifier as usize]
@@ -209,6 +216,18 @@ mod tests {
         assert!(level.room(0).is_none());
         assert!(level.room(25).is_none());
         assert!(level.tile(Position { room: 1, tile: 30 }).is_none());
+    }
+
+    #[test]
+    fn changes_to_a_room_do_not_affect_a_fresh_attempt() {
+        let level = Level::parse(&fixture()).unwrap();
+        let mut attempt = level.clone();
+        attempt.tile_mut(level.start).unwrap().kind = 11;
+        assert_eq!(attempt.tile(level.start).unwrap().kind, 11);
+        assert_eq!(level.tile(level.start).unwrap().kind, 0);
+        for (room, tile) in [(0, 0), (1, 30), (25, 0)] {
+            assert!(attempt.tile_mut(Position { room, tile }).is_none());
+        }
     }
 
     #[test]
