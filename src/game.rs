@@ -425,7 +425,7 @@ impl Game {
     }
 
     pub(crate) fn reset_controls(&mut self) {
-        self.controls = Controls::default();
+        self.controls.reset();
     }
 
     pub fn show_retry_prompt(&self) -> bool {

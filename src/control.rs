@@ -213,6 +213,15 @@ pub struct Opponent {
 }
 
 impl Controls {
+    /// Demo input replaces key state every step. The recovery timer
+    /// belongs to the current ledge grab and must keep counting down.
+    pub(crate) fn reset(&mut self) {
+        *self = Self {
+            catch_delay: self.catch_delay,
+            ..Self::default()
+        };
+    }
+
     /// CODE 3, $4ab8. Catching a ledge during a fall briefly prevents
     /// climbing. Releasing Shift still lets go of the ledge immediately.
     pub(crate) fn caught(&mut self) {
@@ -794,6 +803,7 @@ mod tests {
         assert_eq!(controls.decide(&state, grip), Some(25));
         assert!(controls.hang_bump);
         controls.caught();
+        controls.reset();
         assert_eq!(controls.decide(&state, climb), Some(25));
         assert!(!controls.hang_bump);
         state.action = 6;
