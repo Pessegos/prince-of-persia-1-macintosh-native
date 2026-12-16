@@ -37,6 +37,21 @@ impl Default for Clock {
 }
 
 impl Clock {
+    pub fn from_steps(remaining: u16) -> Self {
+        Self { remaining }
+    }
+
+    pub fn steps(self) -> u16 {
+        self.remaining
+    }
+
+    pub fn within_minute(self) -> u16 {
+        match self.remaining {
+            0 => 0,
+            n => (n - 1) % STEPS_PER_MINUTE + 1,
+        }
+    }
+
     pub fn minutes(self) -> u16 {
         self.remaining.div_ceil(STEPS_PER_MINUTE)
     }

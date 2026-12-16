@@ -15,6 +15,7 @@ pub mod music;
 pub mod occlusion;
 pub mod physics;
 pub mod resource;
+pub mod save;
 pub mod scenery;
 pub mod screen;
 pub mod sequence;
