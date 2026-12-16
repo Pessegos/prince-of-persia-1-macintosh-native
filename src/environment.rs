@@ -117,6 +117,20 @@ impl Environment {
         env
     }
 
+    /// The development map can start away from the entrance. Shut its
+    /// door at once instead of letting it slam out of sight.
+    pub(crate) fn settle_entrance(&mut self, level: &mut Level) {
+        self.active.retain(|&(pos, motion)| {
+            if !matches!(motion, Motion::CloseEntrance(_)) {
+                return true;
+            }
+            if let Some(tile) = level.tile_mut(pos) {
+                tile.modifier = 0;
+            }
+            false
+        });
+    }
+
     pub(crate) fn visible_room(&self) -> u8 {
         self.room
     }

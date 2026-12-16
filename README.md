@@ -12,6 +12,8 @@ Use the **arrow keys** to move, jump and climb. Hold **Shift** to step carefully
 
 Controllers work too: the d-pad or left stick runs, **A** jumps, **B** crouches, **X** or the right trigger steps carefully and **Start** pauses. **Alt+Enter** switches to full screen, **Alt+T** mutes the sound and **F8** saves a screenshot to your Pictures folder. The **Options** menu holds these and the volume controls, and lets you leave out the manual challenge.
 
+**F3** opens the game map I use for testing. It shows every room of a level, and clicking one starts the level there.
+
 ## Building
 
 With stable Rust, CMake and a C compiler installed, run `cargo build --release --locked`. The [build workflow](.github/workflows/native.yml) lists the Linux dependencies. Run `cargo test --locked` to test without the original game files.

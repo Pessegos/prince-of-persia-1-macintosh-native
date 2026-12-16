@@ -212,6 +212,50 @@ impl Session {
         Ok(())
     }
 
+    /// Development map: start a level in any room. A campaign in progress
+    /// keeps its clock, health and tally; otherwise a fresh one begins.
+    /// The level is set up afresh as on a level change, without a save.
+    pub fn teleport(&mut self, data: &GameData, number: u8, room: u8) -> Result<(), String> {
+        if !crate::map::reachable(data, number, room) {
+            return Err(format!("Level {number}, room {room} has nowhere to stand"));
+        }
+        let playing = self.mode == Mode::Playing && self.trial.is_none();
+        let current = &self.game;
+        let (max_hp, clock) = if playing {
+            (current.player.max_hp, current.clock)
+        } else {
+            (3, Clock::default())
+        };
+        let hp = if playing && current.player.hp > 0 {
+            current.player.hp
+        } else {
+            max_hp
+        };
+        let stats = if playing {
+            (current.kills, current.deaths)
+        } else {
+            (0, 0)
+        };
+        let sword = playing && current.number == number && current.has_sword;
+        let mut game = Game::dispatch(data, number, max_hp, clock, self.seed(), false)?;
+        game.player.hp = hp;
+        (game.kills, game.deaths) = stats;
+        // Only level one starts without the sword. Past its first room
+        // the Prince would meet a guard unarmed.
+        game.has_sword |= sword;
+        if room != game.level.start.room {
+            game.has_sword = true;
+            game.place(data, room)?;
+        }
+        self.game.replace(game);
+        self.trial = None;
+        self.defeat_time = 0;
+        self.hud.enter(&self.game);
+        self.saved = false;
+        self.set_mode(Mode::Playing);
+        Ok(())
+    }
+
     /// Leave a pause or a single step and give the sound channels back.
     pub fn resume(&mut self) {
         self.paused = false;
@@ -554,6 +598,61 @@ mod tests {
             .count();
         data.animations = crate::sequence::Animations::parse(&globals, &vec![0; 2 * runs]).unwrap();
         data
+    }
+
+    /// Level one with a second room to the right of the first, floored
+    /// along its middle row, and a third room of solid wall below it.
+    fn map_data() -> GameData {
+        let mut data = fixture(&[15]);
+        let mut bytes = vec![0; 2304];
+        bytes[10..30].fill(1);
+        bytes[40..50].fill(1);
+        bytes[60..90].fill(20);
+        bytes[1952..1956].copy_from_slice(&[0, 2, 0, 0]);
+        bytes[1956..1960].copy_from_slice(&[1, 0, 0, 3]);
+        bytes[1960..1964].copy_from_slice(&[0, 0, 2, 0]);
+        bytes[2112..2115].copy_from_slice(&[1, 4, 255]);
+        bytes[2136..2160].fill(30);
+        let level = crate::level::Level::parse(&bytes).unwrap();
+        data.levels = vec![level.clone(), level];
+        data
+    }
+
+    #[test]
+    fn the_map_starts_a_level_in_the_chosen_room() {
+        let data = map_data();
+        let mut session = Session::new(&data, HighScores::default()).unwrap();
+        assert!(session.teleport(&data, 1, 3).is_err());
+        assert!(session.teleport(&data, 2, 1).is_err());
+        assert_eq!(session.mode, Mode::Cinema(Scene::Opening));
+        session.teleport(&data, 1, 2).unwrap();
+        assert_eq!(session.mode, Mode::Playing);
+        let game = &session.game;
+        assert_eq!((game.number, game.player.room, game.player.row), (1, 2, 1));
+        assert!(game.has_sword);
+        assert!(!session.saved);
+        // A campaign in progress keeps its clock, health and tally.
+        session.game.player.max_hp = 5;
+        session.game.player.hp = 2;
+        session.game.kills = 4;
+        session.game.clock = Clock::from_steps(1234);
+        session.paused = true;
+        session.teleport(&data, 1, 1).unwrap();
+        let game = &session.game;
+        assert_eq!(
+            (game.player.room, game.player.hp, game.player.max_hp),
+            (1, 2, 5)
+        );
+        assert_eq!((game.kills, game.clock.steps()), (4, 1234));
+        assert!(!session.paused);
+        // The first room is the level's own start. The sword he found
+        // on this level stays with him; a fresh start is without it.
+        assert!(game.has_sword);
+        assert_eq!(game.player.x, 72 + 14 * 4);
+        session.title();
+        session.teleport(&data, 1, 1).unwrap();
+        assert!(!session.game.has_sword);
+        assert_eq!(session.game.player.max_hp, 3);
     }
 
     fn one_step(session: &mut Session, data: &GameData) {

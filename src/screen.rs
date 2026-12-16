@@ -266,6 +266,22 @@ impl Screen {
         game: &Game,
         backdrop: impl FnOnce(&mut Self),
     ) {
+        self.draw_scene(data, game, backdrop, false);
+    }
+
+    /// The scenery of the Prince's room and the guard waiting there, for
+    /// the development map. No Prince, story actors or status line.
+    pub(crate) fn render_overview(&mut self, data: &GameData, game: &Game) {
+        self.draw_scene(data, game, |_| {}, true);
+    }
+
+    fn draw_scene(
+        &mut self,
+        data: &GameData,
+        game: &Game,
+        backdrop: impl FnOnce(&mut Self),
+        overview: bool,
+    ) {
         let foe = game.combat.foe();
         let variant = game.combat.colour();
         let player = &game.player;
@@ -281,15 +297,16 @@ impl Screen {
         self.pixels[..384 * WIDTH].fill(2);
         self.pixels[384 * WIDTH..].fill(1);
         let col = column(player.foot(&data.animations));
-        let tile = (player.room != 0).then_some((player.row, col));
-        let shadow = game.story.shadow().filter(|a| a.room == room);
+        let tile = (player.room != 0 && !overview).then_some((player.row, col));
+        let shadow = game.story.shadow().filter(|a| a.room == room && !overview);
         let enemy = foe.or(shadow);
         let mut overlaps = Overlaps::default();
+        let story = |actor| if overview { None } else { actor };
         let mut actors = [
-            (Some(player), false),
+            (story(Some(player)), false),
             (enemy, false),
-            (game.story.mouse(), false),
-            (game.story.reflection(), true),
+            (story(game.story.mouse()), false),
+            (story(game.story.reflection()), true),
         ]
         .map(|(actor, reflection)| match actor {
             Some(actor) if actor.room == room => {
@@ -326,7 +343,7 @@ impl Screen {
         // The mirror leaves the Prince with one heart without drawing a
         // wound over the leap. The shadow carries off his old health.
         let split = game.number == 4 && shadow.is_some() && (39..=43).contains(&player.frame);
-        if game.player_hurt && !split {
+        if game.player_hurt && !split && !overview {
             self.impact(data, game, player);
         }
         if game.guard_hurt
@@ -348,6 +365,9 @@ impl Screen {
             {
                 a.swap_with_slice(b);
             }
+        }
+        if overview {
+            return;
         }
         // The shadow's hearts appear on entering the room, before it drops
         // into view. Its sprite and collision bounds still need an active pose.

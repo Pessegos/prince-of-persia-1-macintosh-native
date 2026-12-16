@@ -28,6 +28,7 @@ use std::{
 };
 
 use crate::{
+    devmap::{self, DevMap},
     dialogs::{Files, Outcome, Pick, TITLE, choose, report},
     host::{
         Notice, Pointer, file_url, initial_scale, keep_aspect, log, save_screenshot,
@@ -306,6 +307,10 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
         }
     }
     let mut menu = Menu::default();
+    // F3 opens the development map over the frozen game.
+    let mut painter = devmap::Painter::new(&creator, &data.font);
+    let mut map: Option<DevMap> = None;
+    let mut map_level = 1;
     let mut dirty = true;
     let mut notice: Option<Notice> = None;
     let mut flash = None;
@@ -324,6 +329,88 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     let mut has_audio = false;
     loop {
         while let Some(event) = pump.poll_event() {
+            if let Some(view) = map.as_mut()
+                && !passes_map(&event)
+            {
+                let outcome = match event {
+                    Event::MouseMotion { x, y, .. } | Event::MouseButtonDown { x, y, .. } => {
+                        pointer.moved();
+                        let click = matches!(
+                            event,
+                            Event::MouseButtonDown {
+                                mouse_btn: MouseButton::Left,
+                                ..
+                            }
+                        );
+                        let output = canvas.output_size()?;
+                        let (x, y) = output_point(canvas.window().size(), output, x, y);
+                        view.pointer(&data.font, output, x, y, click)
+                    }
+                    Event::Window {
+                        win_event: WindowEvent::MouseLeave,
+                        ..
+                    } => {
+                        view.leave();
+                        None
+                    }
+                    // Arrows repeat while held; a held Enter or Escape
+                    // does not go on to act a second time.
+                    Event::KeyDown {
+                        keycode: Some(key),
+                        repeat,
+                        ..
+                    } if !repeat
+                        || matches!(
+                            key,
+                            Keycode::Left | Keycode::Right | Keycode::Up | Keycode::Down
+                        ) =>
+                    {
+                        view.key(key)
+                    }
+                    _ => None,
+                };
+                match outcome {
+                    None => (),
+                    Some(devmap::Action::Level(level)) => {
+                        if let Err(e) = view.set_level(&data, level) {
+                            report(canvas.window(), &e);
+                        }
+                    }
+                    Some(devmap::Action::Close) => {
+                        map_level = view.level;
+                        map = None;
+                    }
+                    Some(devmap::Action::Teleport(level, room)) => {
+                        map_level = level;
+                        let was_active = session.active();
+                        match session.teleport(&data, level, room) {
+                            Ok(()) => {
+                                if !was_active {
+                                    files.current = None;
+                                }
+                                map = None;
+                                if let Some(stream) = &stream {
+                                    prime_audio(stream)?;
+                                }
+                                last = ticks(start);
+                                pending = Input::default();
+                                flash = None;
+                            }
+                            Err(e) => report(canvas.window(), &e),
+                        }
+                    }
+                }
+                if map.is_none() {
+                    painter.release();
+                    canvas.set_logical_size(
+                        WIDTH as u32,
+                        HEIGHT as u32,
+                        SDL_RendererLogicalPresentation::LETTERBOX,
+                    )?;
+                }
+                dirty = true;
+                continue;
+            }
             let mut action = None;
             match event {
                 Event::Quit { .. }
@@ -364,7 +451,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     if let Some(pads) = pads.as_mut() {
                         pads.used = Some(which);
                     }
-                    let choosing = menu.active() || session.prompt();
+                    let choosing = menu.active() || session.prompt() || map.is_some();
                     if let Some((keycode, scancode)) = pad::key_for(button, choosing) {
                         events.push_event(Event::KeyDown {
                             timestamp: 0,
@@ -455,6 +542,19 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                             &mut clean
                         };
                         notice = Some(screenshot(dir, picture));
+                    } else if key == Keycode::F3 && !typing {
+                        menu.close();
+                        match DevMap::open(&data, &session, map_level) {
+                            Ok(view) => {
+                                canvas.set_logical_size(
+                                    0,
+                                    0,
+                                    SDL_RendererLogicalPresentation::DISABLED,
+                                )?;
+                                map = Some(view);
+                            }
+                            Err(e) => report(canvas.window(), &e),
+                        }
                     } else if typing {
                         match key {
                             Keycode::Backspace => {
@@ -632,7 +732,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             }
             dirty = true;
         }
-        let freeze = !focus || menu.active() || session.paused;
+        let freeze = !focus || menu.active() || session.paused || map.is_some();
         if freeze != stopped {
             stopped = freeze;
             pending = Input::default();
@@ -699,7 +799,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 }
             }
         }
-        let needed = !focus || typing || menu.active() || session.prompt();
+        let needed = !focus || typing || menu.active() || session.prompt() || map.is_some();
         if let Some(shown) = pointer.update(needed, Instant::now()) {
             mouse.show_cursor(shown);
         }
@@ -715,6 +815,13 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
         if notice.as_ref().is_some_and(|n| n.expired(Instant::now())) {
             notice = None;
             dirty = true;
+        }
+        if dirty && let Some(view) = &map {
+            painter.draw(&mut canvas, view, &data.font)?;
+            if !canvas.present() {
+                return Err(sdl3::get_error().into());
+            }
+            dirty = false;
         }
         if dirty {
             if let Some(colour) = flash.filter(|_| !stopped) {
@@ -801,6 +908,42 @@ fn latch(input: &mut Input, key: Scancode) {
         }
         LShift | RShift | LAlt | RAlt | LCtrl | RCtrl | Kp0 => input.shift = true,
         _ => (),
+    }
+}
+
+/// The map follows the pointer in output pixels, which differ from window
+/// coordinates on high-density displays.
+fn output_point(window: (u32, u32), output: (u32, u32), x: f32, y: f32) -> (f32, f32) {
+    let ratio = |o: u32, w: u32| o as f32 / w.max(1) as f32;
+    (x * ratio(output.0, window.0), y * ratio(output.1, window.1))
+}
+
+/// Events the map leaves to the window: quitting, the window itself,
+/// controllers (their buttons come back as keys), full screen, mute and
+/// screenshots.
+pub(crate) fn passes_map(event: &Event) -> bool {
+    match event {
+        Event::KeyDown {
+            keycode: Some(key),
+            keymod,
+            ..
+        } => {
+            let alt = keymod.intersects(Mod::LALTMOD | Mod::RALTMOD)
+                && !keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD);
+            (alt && matches!(*key, Keycode::Return | Keycode::T))
+                || *key == Keycode::F8
+                || shortcut(*key, *keymod) == Some(Command::Quit)
+        }
+        Event::Window {
+            win_event: WindowEvent::MouseLeave,
+            ..
+        } => false,
+        Event::Quit { .. }
+        | Event::Window { .. }
+        | Event::GamepadAdded { .. }
+        | Event::GamepadRemoved { .. }
+        | Event::GamepadButtonDown { .. } => true,
+        _ => false,
     }
 }
 

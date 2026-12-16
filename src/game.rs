@@ -190,6 +190,71 @@ impl Game {
         self.opening_cue = 0;
     }
 
+    /// Show a room as the development map draws it: entered, with its
+    /// guard at his post and the Prince out of the picture.
+    pub(crate) fn overview(&mut self, data: &GameData, room: u8) -> Result<(), String> {
+        self.player.room = room;
+        self.environment
+            .enter(&mut self.level, Position { room, tile: 30 });
+        let world = Terrain {
+            data,
+            level: &self.level,
+            guard_bank: guard_bank(self.number),
+            floating: false,
+        };
+        self.combat.enter(&world, &self.player)
+    }
+
+    /// The development map begins the level in another room, with the
+    /// Prince turning round on floor as he does at a level start. Each
+    /// candidate is tried on a copy first. The best keeps him standing in
+    /// that room, unhurt, for two seconds; the next best keeps him alive.
+    pub(crate) fn place(&mut self, data: &GameData, room: u8) -> Result<(), String> {
+        let mut best = None;
+        for tile in crate::map::entries(&self.level, room) {
+            let mut test = self.clone();
+            test.put(data, Position { room, tile })?;
+            let hp = test.player.hp;
+            for _ in 0..24 {
+                test.step(data, Input::default())?;
+            }
+            let p = &test.player;
+            let rank = if test.status != Status::Playing || p.room != room {
+                0
+            } else if p.hp == hp && p.frame == 15 {
+                2
+            } else {
+                1
+            };
+            if best.is_none_or(|(r, _)| rank > r) {
+                best = Some((rank, tile));
+            }
+            if rank == 2 {
+                break;
+            }
+        }
+        let (_, tile) = best.ok_or("There is nowhere to stand")?;
+        self.put(data, Position { room, tile })
+    }
+
+    fn put(&mut self, data: &GameData, pos: Position) -> Result<(), String> {
+        let (hp, max_hp) = (self.player.hp, self.player.max_hp);
+        let mut player = Actor::new(
+            Role::Prince,
+            pos,
+            pos.tile % 10 < 5,
+            max_hp,
+            data.animations.start(5)?,
+        );
+        player.hp = hp;
+        player.animate(&data.animations, false, &mut Vec::new())?;
+        self.player = player;
+        self.opening_cue = 0;
+        self.environment.settle_entrance(&mut self.level);
+        self.environment.enter(&mut self.level, pos);
+        Ok(())
+    }
+
     pub fn retry(&mut self, data: &GameData) -> Result<(), String> {
         let checkpoint = self.story.checkpoint;
         let opening_cue = self.opening_cue;

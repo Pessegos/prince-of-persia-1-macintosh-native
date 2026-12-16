@@ -7,6 +7,8 @@
 #[cfg(feature = "desktop")]
 mod desktop;
 #[cfg(feature = "desktop")]
+mod devmap;
+#[cfg(feature = "desktop")]
 mod dialogs;
 #[cfg(feature = "desktop")]
 mod host;
