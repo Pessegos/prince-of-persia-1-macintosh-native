@@ -576,7 +576,7 @@ impl Game {
         self.combat
             .tick(&guard_world, &mut self.player, &mut events)?;
         self.combat.sync(&mut self.environment);
-        if self.combat.defeated {
+        if self.combat.lethal_hit {
             self.kills = self.kills.saturating_add(1);
         }
         let guard_contact = self
@@ -641,6 +641,15 @@ impl Game {
             Transition::Complete => self.status = Status::Complete,
             Transition::Stay => (),
         }
+        if self.player.frame == 167
+            || self
+                .combat
+                .foe()
+                .or(self.story.shadow())
+                .is_some_and(|p| p.frame == 167)
+        {
+            self.sounds.push(5010);
+        }
         self.player_hurt = self.player.hp < hp;
         self.guard_hurt = foe
             .zip(self.combat.foe())
@@ -664,6 +673,19 @@ impl Game {
 mod tests {
     use super::*;
     use crate::data::fixture;
+
+    #[test]
+    fn a_parry_clangs_once_and_the_last_hit_precedes_the_victory_cue() {
+        let data = fixture(&[102, 167, 102, 102]);
+        let mut game = Game::new(&data).unwrap();
+        game.step(&data, Input::default()).unwrap();
+        assert_eq!(game.sounds, [5010]);
+        game.combat.lethal_hit = true;
+        game.step(&data, Input::default()).unwrap();
+        assert_eq!(game.sounds, [5037]);
+        game.step(&data, Input::default()).unwrap();
+        assert!(game.sounds.is_empty());
+    }
 
     #[test]
     fn remote_plate_opens_silently_without_cutting_off_the_current_sound() {

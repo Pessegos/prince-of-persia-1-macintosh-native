@@ -51,6 +51,7 @@ pub struct Combat {
     pub exit_open: bool,
     pub skeleton_raised: bool,
     pub(crate) jaffar_delay: u8,
+    pub(crate) lethal_hit: bool,
     pub(crate) defeated: bool,
     rising: bool,
 }
@@ -82,6 +83,7 @@ impl Combat {
             exit_open: false,
             skeleton_raised: false,
             jaffar_delay: 0,
+            lethal_hit: false,
             defeated: false,
             rising: false,
         }
@@ -310,7 +312,9 @@ impl Combat {
         events: &mut Vec<Event>,
     ) -> Result<(), String> {
         self.jaffar_delay = self.jaffar_delay.saturating_sub(1);
-        self.defeated = false;
+        // The hit takes health now. The guard notices zero health at the
+        // start of the next step, when the victory cue can replace the hit.
+        self.defeated = std::mem::take(&mut self.lethal_hit);
         if let Some(error) = self.error.take() {
             return Err(error);
         }
@@ -341,7 +345,6 @@ impl Combat {
         duel.physics
             .advance(world, &mut duel.guard, false, events)?;
         if duel.guard.y >= 211 {
-            self.defeated = alive;
             if duel.guard.role == Role::Skeleton
                 && world
                     .level
@@ -354,6 +357,10 @@ impl Combat {
                     left: false,
                     ..duel.spawn
                 });
+            } else {
+                // Falling out of view plays the cue immediately, without
+                // adding a sword kill to the score.
+                self.defeated = true;
             }
             self.current = None;
             return Ok(());
@@ -366,7 +373,7 @@ impl Combat {
         {
             duel.resolve(world, player, events)?;
         }
-        self.defeated = alive && duel.guard.hp == 0;
+        self.lethal_hit = alive && duel.guard.hp == 0;
         Ok(())
     }
 }

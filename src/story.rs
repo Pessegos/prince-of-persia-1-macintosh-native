@@ -194,7 +194,7 @@ impl Story {
     ) -> Result<Transition, String> {
         // A fall out of the room also counts as defeating the guard. The
         // actor may already be gone by the time the Prince changes rooms.
-        if combat.defeated {
+        if combat.defeated && self.number != 0 {
             if self.number == 13 {
                 self.defeated = true;
                 sounds.push(5043);
