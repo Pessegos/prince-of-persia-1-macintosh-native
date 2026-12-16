@@ -1,6 +1,7 @@
 pub mod actor;
 pub mod assets;
 pub mod audio;
+pub mod cinema;
 pub mod combat;
 pub mod control;
 pub mod data;
