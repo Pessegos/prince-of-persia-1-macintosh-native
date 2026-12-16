@@ -3,7 +3,8 @@
 
 use crate::{
     actor::{Actor, Event, Role, baseline},
-    control::{Opponent, column, edge_distance, floor, position},
+    control::{Input, Opponent, column, edge_distance, floor, position},
+    environment::{self, Environment},
     level::{Level, Position, ROOMS, Tile},
     physics::{Physics, Terrain},
     sequence::Animations,
@@ -36,6 +37,8 @@ pub(crate) struct Duel {
     recovery: u8,
     cautious: u8,
     parried: u8,
+    player_was_armed: bool,
+    pursuing: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -92,7 +95,48 @@ impl Combat {
         self.current.as_ref().map_or(0, |duel| duel.spawn.color)
     }
 
-    fn enter(&mut self, world: &Terrain<'_>, player: &Actor) -> Result<(), String> {
+    /// Hand off the single random stream at the start and end of combat.
+    pub(crate) fn sync(&mut self, environment: &mut Environment) {
+        std::mem::swap(&mut self.random.0, &mut environment.seed);
+    }
+
+    /// In the title demonstration the Prince uses the guard's decision
+    /// routine. Its choices are still fed through the Prince's controls.
+    pub(crate) fn demo_input(&mut self, world: &Terrain<'_>, player: &Actor) -> Input {
+        let Some(duel) = self.current.as_mut() else {
+            return Input::default();
+        };
+        let mut driver = duel.clone();
+        driver.guard = player.clone();
+        driver.spawn.skill = 10;
+        driver.sight = sight(world, player, &duel.guard);
+        let sequence = driver.choose(world, &duel.guard, &mut self.random, false);
+        duel.cautious = driver.cautious;
+        // The opponent switches to the last skill slot once the Prince
+        // has drawn his sword.
+        duel.spawn.skill = 11;
+        match sequence {
+            Some(56 | 57) => {
+                let left = player.left == (sequence == Some(56));
+                Input {
+                    left,
+                    right: !left,
+                    ..Input::default()
+                }
+            }
+            Some(58 | 66) => Input {
+                shift: true,
+                ..Input::default()
+            },
+            Some(61 | 62) => Input {
+                up: true,
+                ..Input::default()
+            },
+            _ => Input::default(),
+        }
+    }
+
+    pub(crate) fn enter(&mut self, world: &Terrain<'_>, player: &Actor) -> Result<(), String> {
         if self
             .current
             .as_ref()
@@ -214,6 +258,8 @@ impl Combat {
                 recovery: 0,
                 cautious: 0,
                 parried: 0,
+                player_was_armed: false,
+                pursuing: false,
             });
         }
         Ok(())
@@ -230,6 +276,7 @@ impl Combat {
             return None;
         }
         let duel = self.current.as_mut()?;
+        duel.player_was_armed = player.sword;
         let guard = &duel.guard;
         duel.sight = sight(world, player, guard);
         (has_sword && duel.sight == Sight::Clear).then(|| Opponent {
@@ -253,6 +300,9 @@ impl Combat {
             return Ok(());
         };
         let alive = duel.guard.hp > 0 && duel.guard.role == Role::Guard;
+        if duel.player_was_armed && !player.sword && player.frame == 102 {
+            duel.pursuing = true;
+        }
         if self.rising {
             events.push(Event::Sound(5044));
             self.rising = false;
@@ -352,10 +402,7 @@ fn sight(world: &Terrain<'_>, player: &Actor, guard: &Actor) -> Sight {
 struct Random(u32);
 impl Random {
     fn roll(&mut self) -> u8 {
-        let low = self.0 as u16;
-        let mixed = (low ^ 0x569a).wrapping_add((self.0 >> 16) as u16);
-        self.0 = u32::from(mixed) * 0x6a59;
-        ((self.0 as u16).wrapping_add(low) >> 8) as u8
+        environment::random_step(&mut self.0, 256)
     }
 }
 
@@ -379,6 +426,8 @@ impl Duel {
             recovery: 0,
             cautious: 0,
             parried: 0,
+            player_was_armed: false,
+            pursuing: false,
         }
     }
 
@@ -410,11 +459,15 @@ impl Duel {
         rng: &mut Random,
         noise: bool,
     ) -> Option<u8> {
-        self.recovery = self.recovery.saturating_sub(1);
-        self.cautious = self.cautious.saturating_sub(1);
-        self.parried = self.parried.saturating_sub(1);
-        if matches!(player.frame, 151 | 162) {
-            self.cautious = 14;
+        // The demonstration reads these same timers on the Prince's
+        // turn. Only his opponent advances them.
+        if self.guard.role != Role::Prince {
+            self.recovery = self.recovery.saturating_sub(1);
+            self.cautious = self.cautious.saturating_sub(1);
+            self.parried = self.parried.saturating_sub(1);
+            if matches!(player.frame, 151 | 162) {
+                self.cautious = 14;
+            }
         }
         let anim = &world.data.animations;
         let guard = &mut self.guard;
@@ -437,6 +490,25 @@ impl Duel {
         }
         let ready = matches!(guard.frame, 158 | 170 | 171);
         if self.sight == Sight::Hidden && guard.role != Role::Skeleton {
+            // After knocking the Prince off a ledge the guard still
+            // advances. He will follow down one storey onto solid ground,
+            // but backs away from a deeper shaft or a dangerous landing.
+            if self.pursuing {
+                if matches!(player.action, 2 | 6) {
+                    return None;
+                }
+                let col = column(guard.foot(anim)) + guard.facing();
+                let ahead = tile(world, guard, col).kind;
+                let safe = |kind| !matches!(kind, 4 | 7 | 12 | 13 | 18 | 20);
+                let drop = player.row == guard.row + 1
+                    && position(world.level, guard.room, col, guard.row + 1)
+                        .and_then(|pos| world.level.tile(pos))
+                        .is_some_and(|t| {
+                            floor(t.kind) && safe(t.kind) && !matches!(t.kind, 2 | 11)
+                        });
+                self.pursuing = safe(ahead) && (floor(ahead) || drop);
+                return ready.then_some(if self.pursuing { 56 } else { 57 });
+            }
             if ready {
                 guard.sword = false;
                 return Some(87);
@@ -492,6 +564,11 @@ impl Duel {
         let strike = self.recovery == 0
             && !matches!(player.frame, 151 | 169)
             && self.chance(anim, if counter { 0x56d0 } else { 0x56dc }, rng);
+        // Even an attack request during the recovery animation can make
+        // the opponent reluctant to close the distance.
+        if strike && self.guard.role == Role::Prince && self.guard.action < 2 {
+            self.cautious = 15;
+        }
         if strike && let Some(sequence) = attack(frame) {
             return Some(sequence);
         }

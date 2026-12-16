@@ -33,7 +33,7 @@ pub struct Environment {
     row: u8,
     active: Vec<(Position, Motion)>,
     slabs: Vec<Slab>,
-    seed: u32,
+    pub(crate) seed: u32,
     last_creak: i16,
 }
 
@@ -251,6 +251,16 @@ impl Environment {
             }
             2 => self.spikes(level, pos, sounds),
             _ => {}
+        }
+    }
+
+    /// A body left on a plate holds its target open or closed permanently.
+    pub fn hold_plate(&mut self, level: &mut Level, pos: Position) {
+        if let Some(tile) = level.tile_mut(pos).filter(|t| matches!(t.kind, 6 | 15)) {
+            let source = if tile.kind == 15 { 14 } else { 6 };
+            let event = tile.modifier;
+            tile.kind = 1;
+            self.trigger(level, event, source);
         }
     }
 
@@ -491,9 +501,7 @@ impl Environment {
 
     // Use the Mac random step, with a repeatable seed for replays.
     fn random(&mut self, choices: u32) -> u8 {
-        let old = self.seed;
-        self.seed = ((old ^ 0x569a).wrapping_add(old >> 16) & 65535) * 0x6a59;
-        (((self.seed.wrapping_add(old) & 65535) * choices) >> 16) as u8
+        random_step(&mut self.seed, choices)
     }
 
     fn creak(&mut self, sounds: &mut Vec<i16>) {
@@ -601,6 +609,14 @@ fn wall_ends(level: &Level, pos: Position) -> u8 {
         })
     };
     (u8::from(is_wall(left)) << 1) | u8::from(right_wall)
+}
+
+/// Macintosh CODE 2 uses the previous low word in the result. The seed
+/// continues across torch flickers, sound choices and combat decisions.
+pub(crate) fn random_step(seed: &mut u32, choices: u32) -> u8 {
+    let old = *seed;
+    *seed = ((old ^ 0x569a).wrapping_add(old >> 16) & 65535) * 0x6a59;
+    (((seed.wrapping_add(old) & 65535) * choices) >> 16) as u8
 }
 
 #[cfg(test)]

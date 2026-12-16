@@ -8,7 +8,9 @@ use crate::{
     data::{GameData, guard_bank},
     environment::Environment,
     level::{Level, Position},
+    mixer::STOP,
     physics::{self, Physics, Terrain},
+    save::SaveGame,
     story::{Story, Transition},
     timing::Clock,
 };
@@ -19,6 +21,7 @@ pub enum Status {
     Dead,
     TimeUp,
     Complete,
+    ReturnToTitle,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -40,11 +43,19 @@ pub struct Game {
     pub has_sword: bool,
     pub flipped: bool,
     pub sounds: Vec<i16>,
+    pub kills: u16,
+    pub deaths: u16,
+    pub player_hurt: bool,
+    pub guard_hurt: bool,
+    pub steps: u32,
+    death_age: u8,
+    retry_timer: Option<u16>,
     controls: Controls,
     physics: Physics,
     item: Option<Item>,
     opening_cue: u8,
     room_delay: u8,
+    grab_delay: u8,
     floating: u16,
     starting_hp: u8,
 }
@@ -92,11 +103,19 @@ impl Game {
             has_sword: number != 1,
             flipped: false,
             sounds: Vec::new(),
+            kills: 0,
+            deaths: 0,
+            player_hurt: false,
+            guard_hurt: false,
+            steps: 0,
+            death_age: 0,
+            retry_timer: None,
             controls: Controls::default(),
             physics: Physics::default(),
             item: None,
             opening_cue: if number == 1 { 2 } else { 0 },
             room_delay: 2,
+            grab_delay: 0,
             floating: 0,
             starting_hp: hp,
         })
@@ -104,7 +123,9 @@ impl Game {
 
     pub fn retry(&mut self, data: &GameData) -> Result<(), String> {
         let checkpoint = self.story.checkpoint;
+        let stats = (self.kills, self.deaths);
         *self = Self::start(data, self.number, self.starting_hp, self.clock)?;
+        (self.kills, self.deaths) = stats;
         if let Some(hp) = checkpoint {
             self.story.retry_checkpoint(
                 hp,
@@ -117,13 +138,45 @@ impl Game {
         Ok(())
     }
 
+    /// Macintosh saves resume at the start of the level or at its checkpoint.
+    pub fn snapshot(&self) -> SaveGame {
+        SaveGame {
+            level: self.number,
+            hp: self.story.checkpoint.unwrap_or(self.starting_hp),
+            checkpoint: self.story.checkpoint.is_some(),
+            kills: self.kills,
+            deaths: self.deaths,
+            remaining: self.clock.steps(),
+        }
+    }
+
+    pub fn restore(data: &GameData, save: SaveGame) -> Result<Self, String> {
+        save.encode()?;
+        let mut game = Self::start(data, save.level, save.hp, Clock::from_steps(save.remaining))?;
+        if save.checkpoint {
+            game.story.retry_checkpoint(
+                save.hp,
+                data,
+                &mut game.player,
+                &mut game.level,
+                &mut game.environment,
+            )?;
+        }
+        game.kills = save.kills;
+        game.deaths = save.deaths;
+        Ok(game)
+    }
+
     fn advance_level(&mut self, data: &GameData) -> Result<(), String> {
+        self.clock.advance(self.number, true, self.story.frozen());
         if self.number == 14 {
             self.status = Status::Complete;
             return Ok(());
         }
         let health = self.player.hp;
+        let stats = (self.kills, self.deaths);
         *self = Self::start(data, self.number + 1, self.player.max_hp, self.clock)?;
+        (self.kills, self.deaths) = stats;
         if self.number == 13 {
             self.player.hp = health;
         }
@@ -206,21 +259,21 @@ impl Game {
             }
             Some(Item::Potion(1)) if player.hp < player.max_hp => {
                 player.hp += 1;
-                self.sounds.push(5033);
+                self.sounds.extend([STOP, 5033]);
             }
             Some(Item::Potion(2)) => {
                 player.max_hp = (player.max_hp + 1).min(10);
                 player.hp = player.max_hp;
-                self.sounds.push(5030);
+                self.sounds.extend([STOP, 5030]);
             }
             Some(Item::Potion(3)) => {
                 self.floating = 200;
-                self.sounds.push(5039);
+                self.sounds.extend([STOP, 5039]);
             }
             Some(Item::Potion(4)) => self.flipped = !self.flipped,
             Some(Item::Potion(5)) => {
                 player.hp = player.hp.saturating_sub(1);
-                self.sounds.push(5013);
+                self.sounds.extend([STOP, 5013]);
             }
             Some(Item::Potion(6)) => self.environment.contact(
                 &mut self.level,
@@ -277,25 +330,102 @@ impl Game {
         self.step_with_audio(data, input, false)
     }
 
+    pub(crate) fn reset_controls(&mut self) {
+        self.controls = Controls::default();
+    }
+
+    pub fn show_retry_prompt(&self) -> bool {
+        self.retry_timer.is_some_and(|t| t >= 120 || t % 12 <= 3)
+    }
+
+    fn after_death(
+        &mut self,
+        data: &GameData,
+        pressed: bool,
+        audio_busy: bool,
+    ) -> Result<(), String> {
+        self.environment
+            .tick(&mut self.level, None, None, &mut self.sounds);
+        let world = Terrain {
+            data,
+            level: &self.level,
+            guard_bank: guard_bank(self.number),
+            floating: false,
+        };
+        let mut events = Vec::new();
+        if !matches!(self.player.frame, 177 | 178 | 185) {
+            self.physics
+                .advance(&world, &mut self.player, false, &mut events)?;
+            self.physics.transition(&world, &mut self.player);
+        } else if self.number != 0 {
+            self.death_age = self.death_age.saturating_add(1);
+            if self.death_age == 7 {
+                self.sounds.push(if self.story.shadow().is_some() {
+                    5032
+                } else if self.player.sword {
+                    5028
+                } else {
+                    5024
+                });
+            }
+            if self.death_age > 7 && !audio_busy && self.retry_timer.is_none() {
+                self.retry_timer = Some(432);
+            }
+            if let Some(timer) = &mut self.retry_timer {
+                if *timer == 0 {
+                    self.status = Status::ReturnToTitle;
+                    return Ok(());
+                }
+                if *timer < 420 && pressed {
+                    self.retry(data)?;
+                    self.sounds.push(STOP);
+                    return Ok(());
+                }
+                *timer -= 1;
+                if *timer < 120 && *timer % 12 == 3 {
+                    self.sounds.push(5038);
+                }
+            }
+        }
+        self.combat.sync(&mut self.environment);
+        self.combat.tick(&world, &mut self.player, &mut events)?;
+        self.combat.sync(&mut self.environment);
+        if let Some(pos) = physics::contact(&self.player, &world) {
+            self.environment.hold_plate(&mut self.level, pos);
+        }
+        for event in events {
+            if let Event::Sound(id) = event {
+                self.sounds.push(id);
+            }
+        }
+        Ok(())
+    }
+
     pub fn step_with_audio(
         &mut self,
         data: &GameData,
-        input: Input,
+        mut input: Input,
         audio_busy: bool,
     ) -> Result<(), String> {
         self.sounds.clear();
+        self.player_hurt = false;
+        self.guard_hurt = false;
+        self.steps = self.steps.wrapping_add(1);
         if self.status == Status::Dead {
-            self.environment
-                .tick(&mut self.level, None, None, &mut self.sounds);
-            return Ok(());
+            return self.after_death(data, input != Input::default(), audio_busy);
         }
         if self.status != Status::Playing {
             return Ok(());
         }
+        let hp = self.player.hp;
+        let foe = self.combat.foe().map(|g| (g.room, g.hp));
         let mut events = Vec::new();
         self.environment
             .tick(&mut self.level, None, None, &mut self.sounds);
-        self.floating = self.floating.saturating_sub(1);
+        self.combat.sync(&mut self.environment);
+        if self.floating != 1 || !audio_busy {
+            self.floating = self.floating.saturating_sub(1);
+        }
         self.combat.exit_open = self.environment.exit_open;
         let world = Terrain {
             data,
@@ -305,6 +435,9 @@ impl Game {
         };
         let was_raised = self.combat.skeleton_raised;
         self.controls.opponent = self.combat.prepare(&world, &self.player, self.has_sword);
+        if self.number == 0 && self.player.sword && self.kills == 0 {
+            input = self.combat.demo_input(&world, &self.player);
+        }
         if let Some(opponent) = self.story.opponent(&self.player) {
             self.controls.opponent = Some(opponent);
         }
@@ -316,6 +449,10 @@ impl Game {
             bones.modifier = 0;
         }
         let p = &mut self.player;
+        self.grab_delay = self.grab_delay.saturating_sub(1);
+        if self.grab_delay > 0 && (87..=99).contains(&p.frame) {
+            input.up = false;
+        }
         if self.environment.hit_slabs(
             p.room,
             column(p.foot(&data.animations)),
@@ -340,8 +477,12 @@ impl Game {
             guard_bank: guard_bank(self.number),
             floating: self.floating > 0,
         };
+        let falling = matches!(self.player.action, 3 | 4);
         self.physics
             .advance(&world, &mut self.player, input.shift, &mut events)?;
+        if falling && self.player.frame == 80 {
+            self.grab_delay = 12;
+        }
         let contact = physics::contact(&self.player, &world);
         let guard_world = Terrain {
             floating: false,
@@ -349,6 +490,10 @@ impl Game {
         };
         self.combat
             .tick(&guard_world, &mut self.player, &mut events)?;
+        self.combat.sync(&mut self.environment);
+        if self.combat.defeated {
+            self.kills = self.kills.saturating_add(1);
+        }
         let guard_contact = self
             .combat
             .foe()
@@ -357,10 +502,16 @@ impl Game {
             let room = self.player.room;
             self.physics.transition(&world, &mut self.player);
             if self.player.room != room {
+                self.combat.enter(&guard_world, &self.player)?;
                 self.room_delay = 2;
             }
         } else {
             self.room_delay -= 1;
+        }
+        if self.combat.foe().is_some_and(|foe| foe.hp == 0)
+            && let Some(pos) = guard_contact
+        {
+            self.environment.hold_plate(&mut self.level, pos);
         }
         for pos in [contact, guard_contact].into_iter().flatten() {
             self.environment
@@ -397,10 +548,15 @@ impl Game {
             Transition::Complete => self.status = Status::Complete,
             Transition::Stay => (),
         }
-        self.clock
-            .advance(self.number, self.player.hp > 0, self.story.frozen());
+        self.player_hurt = self.player.hp < hp;
+        self.guard_hurt = foe
+            .zip(self.combat.foe())
+            .is_some_and(|((room, hp), guard)| guard.room == room && guard.hp < hp);
+        self.clock.advance(self.number, true, self.story.frozen());
         if self.player.hp == 0 {
             self.status = Status::Dead;
+            self.reset_controls();
+            self.deaths = self.deaths.saturating_add(1);
         } else if self.clock.expired() {
             self.status = Status::TimeUp;
         }
@@ -449,5 +605,40 @@ mod tests {
         game.step(&data, Input::default()).unwrap();
         assert_eq!(game.player.vy, 4);
         assert_eq!(game.player.y, 59);
+    }
+
+    #[test]
+    fn retry_waits_for_the_death_cue_and_a_short_delay() {
+        let data = fixture(&[102]);
+        let mut game = Game::new(&data).unwrap();
+        game.status = Status::Dead;
+        game.player.frame = 177;
+        game.player.hp = 0;
+        let key = Input {
+            left: true,
+            ..Input::default()
+        };
+        for i in 1..=7 {
+            game.step(&data, key).unwrap();
+            assert_eq!(game.sounds.contains(&5024), i == 7);
+        }
+        for _ in 0..15 {
+            game.step_with_audio(&data, key, true).unwrap();
+            assert!(!game.show_retry_prompt());
+        }
+        let mut idle = game.clone();
+        for _ in 0..13 {
+            game.step(&data, key).unwrap();
+            assert_eq!(game.status, Status::Dead);
+        }
+        game.step(&data, key).unwrap();
+        assert_eq!(game.status, Status::Playing);
+        assert_eq!(game.clock, Clock::default());
+        for _ in 0..432 {
+            idle.step(&data, Input::default()).unwrap();
+        }
+        assert_eq!(idle.status, Status::Dead);
+        idle.step(&data, Input::default()).unwrap();
+        assert_eq!(idle.status, Status::ReturnToTitle);
     }
 }

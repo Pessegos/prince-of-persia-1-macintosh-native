@@ -84,10 +84,13 @@ impl Terrain<'_> {
                 19
             }
             150..=179 => {
-                if actor.role == Role::Guard {
-                    82
+                if actor.role == Role::Guard && actor.vx >= 0 {
+                    83
                 } else {
-                    81
+                    if actor.left && self.edge(actor) <= 7 {
+                        actor.x += 5;
+                    }
+                    if actor.role == Role::Guard { 82 } else { 81 }
                 }
             }
             _ => 7,

@@ -438,7 +438,9 @@ impl Story {
                             choice = Some(92);
                         }
                     } else {
+                        combat.sync(env);
                         choice = duel.fight(&world, player, combat);
+                        combat.sync(env);
                     }
                 } else {
                     let dist = distance(&duel.guard, player);
