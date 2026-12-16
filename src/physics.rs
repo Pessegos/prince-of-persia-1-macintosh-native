@@ -61,10 +61,10 @@ impl Terrain<'_> {
         edge_distance(actor.foot(&self.data.animations), actor.left)
     }
 
-    fn shift_out_of_wall(&self, actor: &mut Actor) {
-        if self.ahead(actor, 0).kind == 20 {
+    fn shift_out_of_wall(&self, actor: &mut Actor, col: i16) {
+        if self.tile(actor, col, actor.row).kind == 20 {
             let d = self.edge(actor);
-            let delta = if d < 8 && self.ahead(actor, 1).kind != 20 {
+            let delta = if d < 8 && self.tile(actor, col + actor.facing(), actor.row).kind != 20 {
                 d + 4
             } else {
                 6 - d
@@ -99,7 +99,7 @@ impl Terrain<'_> {
         };
         self.next_frame(actor, sequence, events)?;
         if self.ahead(actor, 0).kind == 20 {
-            self.shift_out_of_wall(actor);
+            self.shift_out_of_wall(actor, self.col(actor));
         } else if self.ahead(actor, 1).kind == 20 {
             if frame == 44 && self.edge(actor) < 6 {
                 self.next_frame(actor, 104, events)?;
@@ -133,16 +133,19 @@ impl Terrain<'_> {
 
     fn land(&self, actor: &mut Actor, events: &mut Vec<Event>) -> Result<(), String> {
         actor.y = baseline(actor.row);
-        if !floor(self.ahead(actor, 1).kind) && self.edge(actor) < 3 {
-            actor.x -= 3 * actor.facing();
+        let col = self.col(actor);
+        let mut spike_col = col;
+        if self.tile(actor, col, actor.row).kind != 2 {
+            if !floor(self.ahead(actor, 1).kind) && self.edge(actor) < 3 {
+                actor.x -= 3 * actor.facing();
+            }
+            if self.edge(actor) >= 12 {
+                spike_col -= actor.facing();
+            }
         }
-        let spikes = if self.edge(actor) >= 12 && self.ahead(actor, -1).kind == 2 {
-            self.ahead(actor, -1)
-        } else {
-            self.ahead(actor, 0)
-        };
+        let spikes = self.tile(actor, spike_col, actor.row);
         if spikes.kind == 2 && spike_state(spikes.modifier) != 0 {
-            return self.impale(actor, events);
+            return self.impale(actor, spike_col, events);
         }
         let sequence =
             if actor.hp == 0 || actor.vy >= 33 || (actor.vy >= 22 && actor.role == Role::Guard) {
@@ -170,8 +173,10 @@ impl Terrain<'_> {
         Ok(())
     }
 
-    fn impale(&self, actor: &mut Actor, events: &mut Vec<Event>) -> Result<(), String> {
-        actor.x = 68 + 14 * self.col(actor) + 8 * actor.facing();
+    fn impale(&self, actor: &mut Actor, col: i16, events: &mut Vec<Event>) -> Result<(), String> {
+        // The trap can belong to a neighbouring room. Its local column
+        // determines the impact pose before the next room is selected.
+        actor.x = 68 + 14 * col.rem_euclid(10) + 8 * actor.facing();
         actor.y = baseline(actor.row);
         actor.vy = 0;
         actor.hp = 0;
@@ -240,6 +245,38 @@ impl Terrain<'_> {
         }
         Ok(())
     }
+
+    fn closing_gate(
+        &self,
+        actor: &mut Actor,
+        foot: i16,
+        bounds: Bounds,
+        previous: Bounds,
+        events: &mut Vec<Event>,
+    ) {
+        if actor.action != 7 && !matches!(actor.frame, 15 | 108..=110) {
+            return;
+        }
+        let col = if self.tile(actor, foot, actor.row).kind == 4 {
+            foot
+        } else {
+            foot - 1
+        };
+        let gate = self.tile(actor, col, actor.row);
+        if gate.kind == 4
+            && let Some((left, right)) = barrier(col, gate, bounds.height)
+            && [bounds, previous]
+                .iter()
+                .all(|b| b.hit_left() < right && b.hit_right() > left)
+        {
+            actor.x += if col.rem_euclid(10) < foot.rem_euclid(10) {
+                5
+            } else {
+                -5
+            };
+            events.push(Event::Sound(5008));
+        }
+    }
 }
 
 fn barrier(column: i16, tile: Tile, height: i16) -> Option<(i16, i16)> {
@@ -296,10 +333,16 @@ impl Physics {
             actor.vy = 0;
             world.next_frame(actor, 47, events)?;
         }
-        if actor.action != 7
-            && let Some(previous) = self.previous.replace(bounds)
-        {
-            world.bump(actor, bounds, previous, events)?;
+        if let Some(previous) = self.previous {
+            if actor.action != 7 {
+                world.bump(actor, bounds, previous, events)?;
+            }
+            // Turning keeps the intersection flags of the last pose.
+            let current = if actor.action == 7 { previous } else { bounds };
+            world.closing_gate(actor, col, current, previous, events);
+        }
+        if actor.action != 7 {
+            self.previous = Some(bounds);
         }
         match actor.action {
             4 => {
@@ -308,7 +351,7 @@ impl Physics {
                     self.screamed = true;
                 }
                 if actor.y >= baseline(actor.row) {
-                    world.shift_out_of_wall(actor);
+                    world.shift_out_of_wall(actor, col);
                     if floor(world.ahead(actor, 0).kind) {
                         world.land(actor, events)?;
                         self.screamed = false;
@@ -323,7 +366,7 @@ impl Physics {
             2 | 3 | 6 => (),
             5 if actor.frame != 109 => (),
             _ if supported_pose(actor, animations) => {
-                world.shift_out_of_wall(actor);
+                world.shift_out_of_wall(actor, col);
                 if !floor(world.ahead(actor, 0).kind) {
                     world.start_fall(actor, events)?;
                 }
@@ -337,7 +380,7 @@ impl Physics {
             if (state == 2 && matches!(actor.frame,7..=14|34..=39))
                 || (state > 0 && matches!(actor.frame, 26 | 43))
             {
-                world.impale(actor, events)?;
+                world.impale(actor, world.col(actor), events)?;
             }
         }
         Ok(())
@@ -443,6 +486,75 @@ mod tests {
         assert_eq!(contact_at(&actor, &world, fall, true).unwrap().tile, 21);
         assert_eq!(contact_at(&actor, &world, landing, true).unwrap().tile, 22);
         assert_eq!(contact_at(&actor, &world, landing, false), None);
+    }
+
+    #[test]
+    fn a_gate_pushes_a_standing_player_only_after_two_overlapping_poses() {
+        let data = crate::data::fixture(&[15]);
+        let mut level = data.levels[1].clone();
+        let pos = Position { room: 1, tile: 1 };
+        level.tile_mut(pos).unwrap().kind = 4;
+        let world = Terrain {
+            data: &data,
+            level: &level,
+            guard_bank: 1750,
+            floating: false,
+        };
+        let mut actor = Actor::new(
+            Role::Prince,
+            pos,
+            true,
+            3,
+            data.animations.start(7).unwrap(),
+        );
+        actor.frame = 15;
+        actor.x = 88;
+        let inside = Bounds {
+            left: 88,
+            right: 92,
+            height: 24,
+            inset: 0,
+        };
+        let outside = Bounds {
+            left: 85,
+            right: 89,
+            ..inside
+        };
+        let mut events = Vec::new();
+        world.closing_gate(&mut actor, 1, inside, outside, &mut events);
+        assert_eq!(actor.x, 88);
+        assert!(events.is_empty());
+        world.closing_gate(&mut actor, 1, inside, inside, &mut events);
+        assert_eq!(actor.x, 83);
+        assert_eq!(events, [Event::Sound(5008)]);
+        world.closing_gate(&mut actor, 2, inside, inside, &mut events);
+        assert_eq!(actor.x, 88);
+    }
+
+    #[test]
+    fn a_wall_corrects_the_falling_pose_even_if_recoil_has_moved_the_foot() {
+        let data = crate::data::fixture(&[106]);
+        let mut level = data.levels[1].clone();
+        let pos = Position { room: 1, tile: 18 };
+        *level.tile_mut(pos).unwrap() = WALL;
+        *level.tile_mut(Position { tile: 19, ..pos }).unwrap() = WALL;
+        let world = Terrain {
+            data: &data,
+            level: &level,
+            guard_bank: 1750,
+            floating: false,
+        };
+        let mut actor = Actor::new(
+            Role::Prince,
+            pos,
+            false,
+            3,
+            data.animations.start(7).unwrap(),
+        );
+        actor.x = 171;
+        assert_eq!(world.col(&actor), 7);
+        world.shift_out_of_wall(&mut actor, 8);
+        assert_eq!(actor.x, 172);
     }
 
     #[test]
