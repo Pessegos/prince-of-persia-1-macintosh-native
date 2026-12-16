@@ -315,6 +315,7 @@ impl Game {
                 Item::Potion(tile.modifier >> 5)
             });
             tile.kind = 1;
+            tile.flags = 0;
             tile.modifier = 0;
         }
         if let Some(sequence) = selection {
@@ -701,6 +702,7 @@ impl Game {
             && let Some(bones) = self.level.tile_mut(Position { room: 1, tile: 15 })
         {
             bones.kind = 1;
+            bones.flags = 0;
             bones.modifier = 0;
         }
         let p = &mut self.player;

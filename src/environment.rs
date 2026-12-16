@@ -319,6 +319,7 @@ impl Environment {
             let source = if tile.kind == 15 { 14 } else { 6 };
             let event = tile.modifier;
             tile.kind = if source == 14 { 1 } else { 5 };
+            tile.flags = 0;
             self.trigger(level, event, source);
         }
     }
@@ -930,7 +931,9 @@ mod tests {
             for previously_pressed in [false, true] {
                 let mut level = Level::parse(&fixture()).unwrap();
                 let mut env = Environment::new(&mut level, 8);
-                level.tile_mut(PLATE).unwrap().kind = kind;
+                let plate = level.tile_mut(PLATE).unwrap();
+                plate.kind = kind;
+                plate.flags = 0x20;
                 let mut sounds = vec![];
                 if previously_pressed {
                     env.contact(&mut level, PLATE, &mut sounds);
@@ -938,6 +941,7 @@ mod tests {
                 env.hold_plate(&mut level, PLATE, &mut sounds);
                 env.hold_plate(&mut level, PLATE, &mut sounds);
                 assert_eq!(sounds, [5003]);
+                assert_eq!(level.tile(PLATE).unwrap().flags, 0);
                 assert_eq!(
                     level.tile(PLATE).unwrap().kind,
                     if kind == 6 { 5 } else { 1 }
