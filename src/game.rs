@@ -84,7 +84,7 @@ impl Game {
         Self::start_seeded(data, number, hp, clock, 0x1234_5678)
     }
 
-    fn dispatch(
+    pub(crate) fn dispatch(
         data: &GameData,
         number: u8,
         hp: u8,

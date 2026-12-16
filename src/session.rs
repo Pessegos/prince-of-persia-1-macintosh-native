@@ -52,6 +52,14 @@ impl Session {
         Self::seeded(data, scores, 0x1234_5678)
     }
 
+    /// Start as the Mac does at launch. CODE 2 $1da4 seeds DATA with
+    /// 0x12345678 and draws 200 + (TickCount & 4095) times, then CODE 3
+    /// $001a draws once more before the title appears.
+    pub fn boot(data: &GameData, scores: HighScores, tick_count: u32) -> Result<Self, String> {
+        Self::seeded(data, scores, title_seed(tick_count))
+    }
+
+    /// Start at the title with the random sequence already at `seed`.
     pub fn seeded(data: &GameData, scores: HighScores, seed: u32) -> Result<Self, String> {
         let mut cinema = Cinema::start(Scene::Opening);
         cinema.seed = seed;
@@ -133,7 +141,8 @@ impl Session {
     }
 
     pub fn new_game(&mut self, data: &GameData) -> Result<(), String> {
-        let game = Game::start_seeded(data, 1, 3, Clock::default(), self.seed())?;
+        // CODE 2 $1f5e draws once before every level, including New Game.
+        let game = Game::dispatch(data, 1, 3, Clock::default(), self.seed(), false)?;
         if self.trial_level == Some(1) {
             self.begin_trial(data, game.snapshot(), game.entry_seed)?;
         } else {
@@ -199,6 +208,15 @@ impl Session {
         if let Some(trial) = &mut self.trial {
             trial.dismiss();
         }
+    }
+
+    fn start_demo(&mut self, data: &GameData) -> Result<(), String> {
+        let seed = self.seed();
+        self.game
+            .replace(Game::dispatch(data, 0, 4, Clock::default(), seed, false)?);
+        self.demo = Demo::default();
+        self.set_mode(Mode::Demo);
+        Ok(())
     }
 
     fn finish_interlude(&mut self, data: &GameData) -> Result<(), String> {
@@ -294,17 +312,7 @@ impl Session {
                 self.mode = Mode::EnterName;
             } else if done {
                 match scene {
-                    Scene::Opening => {
-                        self.game.replace(Game::start_seeded(
-                            data,
-                            0,
-                            4,
-                            Clock::default(),
-                            self.seed(),
-                        )?);
-                        self.demo = Demo::default();
-                        self.set_mode(Mode::Demo);
-                    }
+                    Scene::Opening => self.start_demo(data)?,
                     Scene::Interlude { .. } => self.finish_interlude(data)?,
                     Scene::TimeUp | Scene::Victory => self.title(),
                 }
@@ -483,6 +491,14 @@ impl Session {
     }
 }
 
+fn title_seed(tick_count: u32) -> u32 {
+    let mut seed = 0x1234_5678;
+    for _ in 0..201 + (tick_count & 4095) {
+        crate::environment::random_step(&mut seed, 1);
+    }
+    seed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -579,6 +595,51 @@ mod tests {
         assert_eq!(session.trial_level, None);
         assert_eq!(session.game.snapshot(), save);
         assert!(session.saved);
+    }
+
+    fn after_draw(mut seed: u32) -> u32 {
+        crate::environment::random_step(&mut seed, 14);
+        seed
+    }
+
+    #[test]
+    fn launch_ticks_select_the_title_seed() {
+        // CODE 2 $1da4 and CODE 3 $001a on the Mac.
+        for (ticks, seed) in [
+            (0, 0x4225_c983),
+            (153, 0x37b0_d137),
+            (234, 0x1634_9d54),
+            (4096 + 234, 0x1634_9d54),
+        ] {
+            assert_eq!(title_seed(ticks), seed);
+        }
+    }
+
+    #[test]
+    fn new_game_and_demo_each_draw_once_before_the_level() {
+        let data = fixture(&[102; 80]);
+        // Title and dispatched seeds recorded from the Mac at launch.
+        for (ticks, new) in [(0, 0x5d91_fa8e), (153, 0x4f7f_0955), (234, 0x5de3_66b2)] {
+            let mut session = Session::boot(&data, HighScores::default(), ticks).unwrap();
+            let title = session.seed();
+            session.new_game(&data).unwrap();
+            assert_eq!(session.game.entry_seed, title);
+            assert_eq!(after_draw(title), new);
+            let expected = Game::start_seeded(&data, 1, 3, Clock::default(), new).unwrap();
+            assert_eq!(session.game.environment.seed, expected.environment.seed);
+        }
+        // The automatic demo after the opening with music, TickCount 0.
+        assert_eq!(after_draw(0x581c_16b1), 0x3f42_56af);
+        let mut session = Session::boot(&data, HighScores::default(), 0).unwrap();
+        let title = session.seed();
+        session.start_demo(&data).unwrap();
+        assert_eq!(session.mode, Mode::Demo);
+        assert_eq!(session.game.entry_seed, title);
+        let expected = Game::start_seeded(&data, 0, 4, Clock::default(), after_draw(title));
+        assert_eq!(
+            session.game.environment.seed,
+            expected.unwrap().environment.seed
+        );
     }
 
     #[test]

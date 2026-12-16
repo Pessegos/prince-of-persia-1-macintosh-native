@@ -183,10 +183,14 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
         }
         HighScores::default()
     });
-    let seed = std::time::SystemTime::now()
+    // The Mac reads TickCount at launch. Only its low twelve bits matter,
+    // so the wall clock in 60 Hz ticks gives the same 4,096 openings.
+    let tick_count = (std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
-        .as_nanos() as u32;
-    let mut session = Session::seeded(&data, scores, seed)?;
+        .as_nanos()
+        * 60
+        / 1_000_000_000) as u32;
+    let mut session = Session::boot(&data, scores, tick_count)?;
     if stream.is_none() {
         session.audio(false, false);
     } else if !smoke {
