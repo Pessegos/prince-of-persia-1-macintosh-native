@@ -188,6 +188,7 @@ impl Game {
 
     pub fn retry(&mut self, data: &GameData) -> Result<(), String> {
         let checkpoint = self.story.checkpoint;
+        let opening_cue = self.opening_cue;
         let stats = (self.kills, self.deaths);
         self.replace(Self::dispatch(
             data,
@@ -198,6 +199,9 @@ impl Game {
             checkpoint.is_some(),
         )?);
         (self.kills, self.deaths) = stats;
+        // Restart preserves the opening cue's current phase, including
+        // a restart while the music is still playing.
+        self.opening_cue = opening_cue;
         Ok(())
     }
 
@@ -459,6 +463,7 @@ impl Game {
         data: &GameData,
         pressed: bool,
         audio_busy: bool,
+        time_up: bool,
     ) -> Result<(), String> {
         self.environment
             .tick(&mut self.level, None, None, &mut self.sounds);
@@ -522,7 +527,15 @@ impl Game {
                     self.expired_steps = 0;
                 }
                 if self.retry_timer == Some(0) {
-                    self.status = Status::ReturnToTitle;
+                    self.status = if self.clock.expired() && self.number <= 12 {
+                        Status::TimeUp
+                    } else {
+                        Status::ReturnToTitle
+                    };
+                    return Ok(());
+                }
+                if time_up && self.retry_timer.is_none() {
+                    self.status = Status::TimeUp;
                     return Ok(());
                 }
                 if pressed && self.retry_timer.is_none_or(|t| t < 420) {
@@ -571,9 +584,9 @@ impl Game {
         // runs until the retry prompt replaces it or time runs out.
         if self.expired_steps != 0 {
             self.expired_steps = self.expired_steps.saturating_add(1);
-            if self.expired_steps > 24 && self.number <= 12 {
-                self.status = Status::TimeUp;
-            }
+        }
+        if time_up && self.retry_timer.is_none() {
+            self.status = Status::TimeUp;
         }
         Ok(())
     }
@@ -599,16 +612,29 @@ impl Game {
     pub fn step_with_audio(
         &mut self,
         data: &GameData,
-        mut input: Input,
+        input: Input,
         audio_busy: bool,
     ) -> Result<(), String> {
+        self.step_with_notice(data, input, audio_busy, self.expired_steps >= 24)
+    }
+
+    // The full game shares a countdown between text notices and timeout.
+    // Standalone movement tests use the unopposed 24-step expiry notice.
+    pub(crate) fn step_with_notice(
+        &mut self,
+        data: &GameData,
+        mut input: Input,
+        audio_busy: bool,
+        notice_finished: bool,
+    ) -> Result<(), String> {
+        let time_up = notice_finished && self.clock.expired() && (1..=12).contains(&self.number);
         self.sounds.clear();
         self.player_hurt = false;
         self.guard_hurt = false;
         self.flash.steps = self.flash.steps.saturating_sub(1);
         self.steps = self.steps.wrapping_add(1);
         if self.status == Status::Dead {
-            return self.after_death(data, input != Input::default(), audio_busy);
+            return self.after_death(data, input != Input::default(), audio_busy, time_up);
         }
         if self.status != Status::Playing {
             return Ok(());
@@ -621,7 +647,7 @@ impl Game {
             self.status = Status::Dead;
             self.deaths = self.deaths.saturating_add(1);
             self.reset_controls();
-            return self.after_death(data, false, audio_busy);
+            return self.after_death(data, false, audio_busy, time_up);
         }
         let hp = self.player.hp;
         let foe = self.combat.foe().map(|g| (g.room, g.hp));
@@ -784,6 +810,11 @@ impl Game {
                 Event::NextLevel => self.pending_exit = true,
             }
         }
+        if time_up {
+            self.status = Status::TimeUp;
+            self.expired_steps = 25;
+            return Ok(());
+        }
         if self.pending_exit && !audio_busy {
             return self.advance_level(data);
         }
@@ -829,9 +860,7 @@ impl Game {
         if self.clock.expired() && (1..=13).contains(&self.number) {
             self.expired_steps = self.expired_steps.saturating_add(1);
         }
-        if self.expired_steps > 24 && self.number <= 12 {
-            self.status = Status::TimeUp;
-        } else if self.player.hp == 0 {
+        if self.player.hp == 0 {
             self.status = Status::Dead;
             self.reset_controls();
             self.deaths = self.deaths.saturating_add(1);
@@ -1117,6 +1146,45 @@ mod tests {
         assert_eq!(beeps, 10);
         game.step(&data, Input::default()).unwrap();
         assert_eq!(game.status, Status::ReturnToTitle);
+    }
+
+    #[test]
+    fn restarting_does_not_replay_the_opening_music() {
+        let data = fixture(&[109; 6]);
+        let mut game = Game::new(&data).unwrap();
+        for phase in (0..=2).rev() {
+            game.retry(&data).unwrap();
+            assert_eq!(game.opening_cue, phase);
+            if phase == 0 {
+                break;
+            }
+            game.step(&data, Input::default()).unwrap();
+            assert_eq!(game.sounds.contains(&5025), phase == 2);
+        }
+    }
+
+    #[test]
+    fn a_new_retry_prompt_can_displace_timeout_but_a_held_key_cannot() {
+        let data = fixture(&[185]);
+        let mut game = Game::new(&data).unwrap();
+        game.status = Status::Dead;
+        game.player.hp = 0;
+        game.death_age = Some(7);
+        game.clock = Clock::from_steps(0);
+        game.expired_steps = 24;
+        let held = Input {
+            shift: true,
+            ..Input::default()
+        };
+        let mut busy = game.clone();
+        busy.step_with_audio(&data, held, true).unwrap();
+        assert_eq!(busy.status, Status::TimeUp);
+        game.step_with_audio(&data, held, false).unwrap();
+        assert!(game.show_retry_prompt());
+        for _ in 0..432 {
+            game.step(&data, Input::default()).unwrap();
+        }
+        assert_eq!(game.status, Status::TimeUp);
     }
 
     #[test]

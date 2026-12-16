@@ -166,8 +166,9 @@ impl Session {
     }
 
     pub fn retry(&mut self, data: &GameData) -> Result<(), String> {
-        if self.mode == Mode::Playing && self.trial.is_none() && !self.game.clock.expired() {
+        if self.mode == Mode::Playing && self.trial.is_none() {
             self.game.retry(data)?;
+            self.defeat_time = 0;
             self.hud.enter(&self.game);
             self.set_mode(Mode::Playing);
         }
@@ -312,7 +313,8 @@ impl Session {
             return Ok(true);
         }
         let previous = self.game.number;
-        self.game.step_with_audio(data, input, self.mixer.busy())?;
+        self.game
+            .step_with_notice(data, input, self.mixer.busy(), self.hud.idle())?;
         self.mixer.trigger(data, &self.game.sounds);
         if self.game.number == 13 && self.game.combat.defeated {
             // CODE 3 $565e freezes the clock, requests the time display
@@ -437,6 +439,43 @@ impl Session {
 mod tests {
     use super::*;
     use crate::data::fixture;
+
+    #[test]
+    fn time_up_waits_for_the_level_heading_or_the_final_second_reminder() {
+        let data = fixture(&[102; 80]);
+        for (left, expected) in [(0, 49), (1, 49), (12, 49), (13, 37), (35, 59)] {
+            let mut session = Session::new(&data, HighScores::default()).unwrap();
+            session.new_game(&data).unwrap();
+            session.game.clock = Clock::from_steps(left);
+            session.hud.enter(&session.game);
+            for _ in 1..expected * 6 {
+                session.tick(&data, Input::default()).unwrap();
+                assert_eq!(session.mode, Mode::Playing);
+            }
+            session.tick(&data, Input::default()).unwrap();
+            assert_eq!(session.mode, Mode::Cinema(Scene::TimeUp));
+        }
+    }
+
+    #[test]
+    fn restarting_with_no_time_left_still_shows_the_level_before_timeout() {
+        let data = fixture(&[102; 60]);
+        let mut session = Session::new(&data, HighScores::default()).unwrap();
+        session.new_game(&data).unwrap();
+        session.game.clock = Clock::from_steps(0);
+        session.paused = true;
+        session.retry(&data).unwrap();
+        assert!(session.game.clock.expired());
+        assert!(!session.paused);
+        for _ in 0..48 * 6 {
+            session.tick(&data, Input::default()).unwrap();
+        }
+        assert_eq!(session.mode, Mode::Playing);
+        for _ in 0..6 {
+            session.tick(&data, Input::default()).unwrap();
+        }
+        assert_eq!(session.mode, Mode::Cinema(Scene::TimeUp));
+    }
 
     fn victory_data() -> GameData {
         let mut data = fixture(&[1; 128]);

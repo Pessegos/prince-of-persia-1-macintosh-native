@@ -193,6 +193,10 @@ pub struct Hud {
 }
 
 impl Hud {
+    pub(crate) fn idle(&self) -> bool {
+        self.steps == 0 && !self.time_pending
+    }
+
     pub fn enter(&mut self, game: &Game) {
         *self = Self {
             level: game.number,
@@ -288,8 +292,6 @@ impl Hud {
             "Paused..."
         } else if game.show_retry_prompt() {
             "Press any key to continue"
-        } else if game.show_timeout() || game.status == Status::TimeUp {
-            "Time has expired!"
         } else if self.steps != 0 {
             &self.message
         } else {

@@ -32,8 +32,8 @@ impl Command {
         }
         match self {
             Save | SaveAs | End => session.active(),
-            Restart => session.mode == Mode::Playing && !session.game.clock.expired(),
-            Pause | Level | Time => session.mode == Mode::Playing,
+            Restart | Level | Time => session.mode == Mode::Playing,
+            Pause => session.mode != Mode::EnterName,
             _ => true,
         }
     }
