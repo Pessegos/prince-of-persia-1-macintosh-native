@@ -134,18 +134,13 @@ pub struct Mixer {
 
 impl Mixer {
     pub fn set_enabled(&mut self, sounds: bool, music: bool) {
+        // CODE 2, $1774 and $17be. Turning off either menu item stops
+        // the shared output channel, including a queued request.
+        if (!self.mute_sounds && !sounds) || (!self.mute_music && !music) {
+            self.stop();
+        }
         self.mute_sounds = !sounds;
         self.mute_music = !music;
-        if !sounds {
-            self.effect = None;
-            self.cooldown = 0;
-        }
-        if !music {
-            self.music = None;
-        }
-        self.pending = self
-            .pending
-            .filter(|cue| if cue.music() { music } else { sounds });
     }
 
     pub fn stop(&mut self) {
@@ -341,6 +336,21 @@ mod tests {
     }
 
     #[test]
+    fn disabling_music_stops_the_shared_channel_but_enabling_it_leaves_effects_alone() {
+        let mut data = data::fixture(&[]);
+        data.sounds.insert(5000, sample(12000.0, vec![192; 2400]));
+        let mut mixer = Mixer::default();
+        mixer.trigger(&data, &[5000]);
+        mixer.trigger(&data, &[5000]);
+        assert!(mixer.busy() && mixer.pending.is_some());
+        mixer.set_enabled(true, false);
+        assert!(!mixer.busy() && mixer.pending.is_none());
+        mixer.trigger(&data, &[5000]);
+        mixer.set_enabled(true, true);
+        assert!(mixer.busy());
+    }
+
+    #[test]
     fn callbacks_preserve_fractional_sample_position_and_retrigger_delay() {
         let mut data = data::fixture(&[]);
         data.sounds.insert(5001, sample(24000.8, vec![64, 192]));
@@ -378,6 +388,10 @@ mod tests {
         mixer.mix(&data, &mut out);
         assert_eq!(out, [0.0; 800]);
         mixer.trigger(&data, &[]);
+        assert!(!mixer.busy());
+        mixer.play(&data, 5025);
+        assert!(mixer.busy());
+        mixer.set_enabled(false, true);
         assert!(!mixer.busy());
         mixer.play(&data, 5025);
         assert!(mixer.busy());

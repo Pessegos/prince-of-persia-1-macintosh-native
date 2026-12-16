@@ -363,15 +363,17 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                         flash = session.game.flash_colour();
                     }
                 }
-                if let Some(stream) = &stream {
-                    let mut samples = [0.0; RATE as usize / 60];
-                    session.mixer.mix(&data, &mut samples);
-                    if smoke {
-                        has_audio |= samples.iter().any(|&v| v != 0.0);
-                    }
-                    if stream.queued_bytes()? < (RATE / 10 * 4) as i32 {
-                        stream.put_data_f32(&samples)?;
-                    }
+                // Scenes wait for cues to finish even if the device could
+                // not open and the player later enabled sound in the menu.
+                let mut samples = [0.0; RATE as usize / 60];
+                session.mixer.mix(&data, &mut samples);
+                if smoke {
+                    has_audio |= samples.iter().any(|&v| v != 0.0);
+                }
+                if let Some(stream) = &stream
+                    && stream.queued_bytes()? < (RATE / 10 * 4) as i32
+                {
+                    stream.put_data_f32(&samples)?;
                 }
                 if smoke {
                     smoke_ticks += 1;
