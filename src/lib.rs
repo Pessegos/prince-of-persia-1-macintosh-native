@@ -4,3 +4,4 @@ pub mod graphics;
 pub mod hfs;
 pub mod level;
 pub mod resource;
+pub mod sequence;
