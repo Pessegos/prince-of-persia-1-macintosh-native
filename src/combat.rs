@@ -116,6 +116,14 @@ impl Combat {
         }
     }
 
+    /// CODE 4, $0e08. Lowering the Prince's sword sets the same recovery
+    /// counter as a successful hit. It starts counting down this step.
+    pub(crate) fn sheathe(&mut self) {
+        if let Some(duel) = self.current.as_mut() {
+            duel.recovery = 9;
+        }
+    }
+
     /// Hand off the single random stream at the start and end of combat.
     pub(crate) fn sync(&mut self, environment: &mut Environment) {
         std::mem::swap(&mut self.random.0, &mut environment.seed);
@@ -798,6 +806,41 @@ mod tests {
         );
         combat.sync(&mut environment);
         assert_eq!(environment.seed, expected);
+    }
+
+    #[test]
+    fn lowering_the_sword_gives_the_prince_eight_steps_before_the_guard_can_strike() {
+        let data = crate::data::fixture(&[15]);
+        let world = Terrain {
+            data: &data,
+            level: &data.levels[1],
+            guard_bank: 1750,
+            floating: false,
+        };
+        let cursor = data.animations.start(7).unwrap();
+        let pos = Position { room: 1, tile: 12 };
+        let mut player = Actor::new(Role::Prince, pos, true, 3, cursor);
+        player.x = 106;
+        player.frame = 15;
+        let mut guard = Actor::new(Role::Guard, pos, false, 1, cursor);
+        guard.sword = true;
+        guard.x = 95;
+        guard.frame = 171;
+        let mut combat = Combat::new(world.level, 2);
+        combat.current = Some(Duel::shadow(guard));
+        combat.sheathe();
+        let duel = combat.current.as_mut().unwrap();
+        duel.observe(&world, &player);
+        for _ in 0..8 {
+            assert_eq!(
+                duel.choose(&world, &player, &mut combat.random, false),
+                None
+            );
+        }
+        assert_eq!(
+            duel.choose(&world, &player, &mut combat.random, false),
+            Some(58)
+        );
     }
 
     #[test]

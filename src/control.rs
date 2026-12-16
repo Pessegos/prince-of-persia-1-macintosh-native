@@ -189,7 +189,7 @@ struct Keys {
 pub struct Controls {
     keys: Keys,
     stepped: bool,
-    sheathed: bool,
+    sheathed_in: Option<u8>,
     /// Set when the Prince has a sword and an opponent is in sight.
     pub opponent: Option<Opponent>,
     /// Adjustment in world coordinates before the next animation frame.
@@ -221,6 +221,11 @@ impl Controls {
     }
 
     pub fn decide(&mut self, state: &State<'_>, mut input: Input) -> Option<u8> {
+        // CODE 3, $2c66. Entering a room ends the deliberate sheathe,
+        // including when the same guard follows through the doorway.
+        if self.sheathed_in != Some(state.room) {
+            self.sheathed_in = None;
+        }
         self.offset_x = 0;
         self.face_left = false;
         self.pickup = None;
@@ -294,26 +299,22 @@ impl Controls {
         {
             return Some(seq);
         }
-        if self.opponent.is_none() {
-            self.sheathed = false;
+        if self.opponent.is_none() && held.shift {
+            self.sheathed_in = None;
         }
         if let Some(enemy) = self.opponent
-            && (!self.sheathed || held.shift)
+            && (self.sheathed_in.is_none() || held.shift)
             && (-10..90).contains(&enemy.distance)
         {
             if (-6..0).contains(&enemy.distance) {
-                self.keys = Keys {
-                    back: Key::Used,
-                    ..self.cleared_directions()
-                };
-                return Some(if s.distance() >= 2 { 89 } else { 5 });
+                return Some(self.turn(s));
             }
             self.keys = Keys {
                 forward: Key::Used,
                 shift: Key::Used,
                 ..Keys::default()
             };
-            self.sheathed = false;
+            self.sheathed_in = None;
             return Some(55);
         }
         if self.keys.forward == Key::Pending && !held.shift {
@@ -323,11 +324,7 @@ impl Controls {
             return self.run(s);
         }
         if self.keys.back == Key::Pending {
-            self.keys = Keys {
-                back: Key::Used,
-                ..self.cleared_directions()
-            };
-            return Some(5);
+            return Some(self.turn(s));
         }
         if self.keys.up == Key::Pending {
             if s.exit_open && s.room != s.level.start.room {
@@ -357,6 +354,21 @@ impl Controls {
             }
         }
         None
+    }
+
+    fn turn(&mut self, s: &State<'_>) -> u8 {
+        self.keys = Keys {
+            back: Key::Used,
+            ..self.cleared_directions()
+        };
+        // CODE 4, $063e. Turning to face a guard can draw the sword
+        // even when the guard is too far behind for an automatic turn.
+        if self.opponent.is_some_and(|enemy| enemy.distance <= 0) && s.distance() >= 2 {
+            self.sheathed_in = None;
+            89
+        } else {
+            5
+        }
     }
 
     fn run(&mut self, s: &State<'_>) -> Option<u8> {
@@ -596,9 +608,12 @@ impl Controls {
             return Some(57);
         }
         let ready = matches!(s.frame, 158 | 170 | 171);
-        if self.keys.down == Key::Pending && ready {
+        if self.keys.down == Key::Pending {
+            if !ready {
+                return None;
+            }
             self.keys.down = Key::Used;
-            self.sheathed = true;
+            self.sheathed_in = Some(s.room);
             return Some(93);
         }
         if self.keys.up == Key::Pending {
@@ -762,6 +777,51 @@ mod tests {
             Some(10)
         );
         assert_eq!(controls.decide(&state, Input::default()), Some(23));
+    }
+
+    #[test]
+    fn turning_towards_a_guard_draws_the_sword_if_there_is_room() {
+        let level = level(&[]);
+        let mut state = standing(&level);
+        let mut controls = Controls {
+            opponent: Some(Opponent {
+                distance: -22,
+                frame: 165,
+            }),
+            ..Controls::default()
+        };
+        let back = Input {
+            left: true,
+            ..Input::default()
+        };
+        assert_eq!(controls.decide(&state, Input::default()), None);
+        assert_eq!(controls.decide(&state, back), Some(89));
+        assert_eq!(controls.decide(&state, Input::default()), None);
+        state.foot_x = 77;
+        assert_eq!(controls.decide(&state, back), Some(5));
+    }
+
+    #[test]
+    fn a_queued_sheathe_blocks_a_parry_until_the_prince_is_ready() {
+        let level = level(&[]);
+        let mut state = standing(&level);
+        state.sword = true;
+        state.frame = 165;
+        let mut controls = Controls {
+            opponent: Some(Opponent {
+                distance: 18,
+                frame: 153,
+            }),
+            ..Controls::default()
+        };
+        let down = Input {
+            down: true,
+            ..Input::default()
+        };
+        assert_eq!(controls.decide(&state, down), None);
+        assert_eq!(controls.decide(&state, DIAGONAL), None);
+        state.frame = 158;
+        assert_eq!(controls.decide(&state, DIAGONAL), Some(93));
     }
 
     #[test]

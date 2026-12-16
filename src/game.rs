@@ -309,6 +309,7 @@ impl Game {
                 92 | 93 => {
                     if sequence == 93 {
                         self.story.sheathe();
+                        self.combat.sheathe();
                     }
                     p.sword = false;
                 }
