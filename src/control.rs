@@ -190,6 +190,8 @@ pub struct Controls {
     keys: Keys,
     stepped: bool,
     sheathed_in: Option<u8>,
+    catch_delay: u8,
+    pub(crate) hang_bump: bool,
     /// Set when the Prince has a sword and an opponent is in sight.
     pub opponent: Option<Opponent>,
     /// Adjustment in world coordinates before the next animation frame.
@@ -211,6 +213,12 @@ pub struct Opponent {
 }
 
 impl Controls {
+    /// CODE 3, $4ab8. Catching a ledge during a fall briefly prevents
+    /// climbing. Releasing Shift still lets go of the ledge immediately.
+    pub(crate) fn caught(&mut self) {
+        self.catch_delay = 12;
+    }
+
     // Movement changes clear directional presses. Shift has its own latch,
     // so holding an attack through recovery cannot start another strike.
     fn cleared_directions(&self) -> Keys {
@@ -220,17 +228,9 @@ impl Controls {
         }
     }
 
-    pub fn decide(&mut self, state: &State<'_>, mut input: Input) -> Option<u8> {
-        // CODE 3, $2c66. Entering a room ends the deliberate sheathe,
-        // including when the same guard follows through the doorway.
-        if self.sheathed_in != Some(state.room) {
-            self.sheathed_in = None;
-        }
-        self.offset_x = 0;
-        self.face_left = false;
-        self.pickup = None;
-        self.attack_requested = false;
-        self.quick_parry = false;
+    /// CODE 3, $4e76. Key presses are recorded even when the opening
+    /// sound keeps the Prince crouched for another frame.
+    pub(crate) fn buffer(&mut self, mut input: Input) -> Input {
         if input.left && input.right {
             input.left = false;
             input.right = false;
@@ -244,6 +244,23 @@ impl Controls {
         self.keys.up.update(input.up);
         self.keys.down.update(input.down);
         self.keys.shift.update(input.shift);
+        input
+    }
+
+    pub fn decide(&mut self, state: &State<'_>, input: Input) -> Option<u8> {
+        // CODE 3, $2c66. Entering a room ends the deliberate sheathe,
+        // including when the same guard follows through the doorway.
+        if self.sheathed_in != Some(state.room) {
+            self.sheathed_in = None;
+        }
+        self.offset_x = 0;
+        self.face_left = false;
+        self.pickup = None;
+        self.attack_requested = false;
+        self.quick_parry = false;
+        self.catch_delay = self.catch_delay.saturating_sub(1);
+        self.hang_bump = false;
+        let mut input = self.buffer(input);
 
         // The game evaluates controls facing left and restores the physical
         // key order before saving the latches for the next tick.
@@ -543,7 +560,7 @@ impl Controls {
 
     fn hanging(&mut self, s: &State<'_>, held: Input) -> Option<u8> {
         let ledge = s.relative(0, 1);
-        if held.up {
+        if self.catch_delay == 0 && held.up {
             self.keys = Keys {
                 shift: Key::Used,
                 up: Key::Used,
@@ -563,6 +580,7 @@ impl Controls {
         let blocked = here.kind == 20 || (s.left && matches!(here.kind, 7 | 12));
         if held.shift {
             if s.action != 6 && blocked {
+                self.hang_bump = self.catch_delay == 0;
                 return Some(25);
             }
             if floor(ledge.kind) {
@@ -762,6 +780,41 @@ mod tests {
     }
 
     #[test]
+    fn catching_a_ledge_delays_the_climb_and_softens_the_wall_impact() {
+        let level = level(&[(0, 1), (10, 20)]);
+        let mut state = standing(&level);
+        state.frame = 91;
+        state.action = 2;
+        let mut controls = Controls::default();
+        let grip = Input {
+            shift: true,
+            ..Input::default()
+        };
+        let climb = Input { up: true, ..grip };
+        assert_eq!(controls.decide(&state, grip), Some(25));
+        assert!(controls.hang_bump);
+        controls.caught();
+        assert_eq!(controls.decide(&state, climb), Some(25));
+        assert!(!controls.hang_bump);
+        state.action = 6;
+        for _ in 2..12 {
+            assert_eq!(controls.decide(&state, climb), None);
+        }
+        assert_eq!(controls.decide(&state, climb), Some(10));
+        controls.caught();
+        assert_eq!(
+            controls.decide(
+                &state,
+                Input {
+                    up: true,
+                    ..Input::default()
+                }
+            ),
+            Some(23)
+        );
+    }
+
+    #[test]
     fn hanging_requires_shift_until_climbing() {
         let level = level(&[(0, 1), (10, 0)]);
         let mut state = standing(&level);
@@ -799,6 +852,48 @@ mod tests {
         assert_eq!(controls.decide(&state, Input::default()), None);
         state.foot_x = 77;
         assert_eq!(controls.decide(&state, back), Some(5));
+    }
+
+    #[test]
+    fn a_tap_during_the_opening_sound_can_start_a_crouching_step() {
+        let level = level(&[]);
+        let mut state = standing(&level);
+        state.frame = 109;
+        let mut controls = Controls::default();
+        let down = Input {
+            down: true,
+            shift: true,
+            ..Input::default()
+        };
+        controls.buffer(CAREFUL);
+        controls.buffer(down);
+        assert_eq!(controls.decide(&state, down), Some(79));
+        assert_eq!(controls.decide(&state, down), None);
+    }
+
+    #[test]
+    fn leaving_the_room_cancels_a_deliberate_sheathe() {
+        let level = level(&[]);
+        let mut state = standing(&level);
+        state.frame = 158;
+        state.sword = true;
+        let mut controls = Controls {
+            opponent: Some(Opponent {
+                distance: 23,
+                frame: 171,
+            }),
+            ..Controls::default()
+        };
+        let down = Input {
+            down: true,
+            ..Input::default()
+        };
+        assert_eq!(controls.decide(&state, down), Some(93));
+        state.frame = 15;
+        state.sword = false;
+        assert_eq!(controls.decide(&state, Input::default()), None);
+        state.room = 2;
+        assert_eq!(controls.decide(&state, Input::default()), Some(55));
     }
 
     #[test]

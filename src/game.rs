@@ -55,7 +55,6 @@ pub struct Game {
     item: Option<Item>,
     opening_cue: u8,
     room_delay: u8,
-    grab_delay: u8,
     pending_exit: bool,
     expired_steps: u8,
     pub(crate) entry_seed: u32,
@@ -160,7 +159,6 @@ impl Game {
             item: None,
             opening_cue: if number == 1 { 2 } else { 0 },
             room_delay: 2,
-            grab_delay: 0,
             pending_exit: false,
             expired_steps: 0,
             entry_seed: seed,
@@ -256,6 +254,7 @@ impl Game {
     ) -> Result<(), String> {
         let p = &mut self.player;
         if p.frame == 109 && self.opening_cue > 0 {
+            self.controls.buffer(input);
             if audio_busy {
                 return Ok(());
             }
@@ -280,6 +279,9 @@ impl Game {
             level: &self.level,
         };
         let selection = self.controls.decide(&state, input);
+        if self.controls.hang_bump {
+            events.push(Event::Sound(5008));
+        }
         if self.controls.attack_requested {
             self.combat.attack_requested();
         }
@@ -568,10 +570,6 @@ impl Game {
             bones.modifier = 0;
         }
         let p = &mut self.player;
-        self.grab_delay = self.grab_delay.saturating_sub(1);
-        if self.grab_delay > 0 && (87..=99).contains(&p.frame) {
-            input.up = false;
-        }
         if self.environment.hit_slabs(
             p.room,
             column(p.foot(&data.animations)),
@@ -596,7 +594,6 @@ impl Game {
             guard_bank: guard_bank(self.number),
             floating: self.floating > 0,
         };
-        let falling = matches!(self.player.action, 3 | 4);
         self.physics.advance_with_guard(
             &world,
             &mut self.player,
@@ -604,8 +601,8 @@ impl Game {
             self.combat.blocker(),
             &mut events,
         )?;
-        if falling && self.player.frame == 80 {
-            self.grab_delay = 12;
+        if events.contains(&Event::Sound(5009)) {
+            self.controls.caught();
         }
         let contact = self.physics.contact;
         let guard_world = Terrain {
