@@ -115,7 +115,7 @@ impl Files<'_> {
         self.current = Some(path);
         session.saved = true;
         session.hud.saved();
-        session.paused = false;
+        session.resume();
         Ok(true)
     }
 
@@ -207,8 +207,7 @@ impl Files<'_> {
             }
             Quit => return Ok(Outcome::Quit),
             Pause => {
-                session.paused = !session.paused;
-                if session.paused && session.mixer.pause() {
+                if session.toggle_pause() {
                     return Ok(Outcome::ResetAudio);
                 }
             }
@@ -227,7 +226,7 @@ impl Files<'_> {
                 } else {
                     session.hud.show_time(&session.game);
                 }
-                session.paused = false;
+                session.resume();
             }
             Restart => {
                 session.retry(data)?;

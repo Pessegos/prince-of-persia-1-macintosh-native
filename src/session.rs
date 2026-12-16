@@ -122,7 +122,7 @@ impl Session {
         self.mode = mode;
         self.ticks = 0;
         self.pacer = Pacer::default();
-        self.paused = false;
+        self.resume();
         self.mixer.stop();
         if let Mode::Cinema(scene) = mode {
             self.cinema = Cinema::start(scene);
@@ -194,6 +194,23 @@ impl Session {
             self.set_mode(Mode::Playing);
         }
         Ok(())
+    }
+
+    /// Leave a pause or a single step and give the sound channels back.
+    pub fn resume(&mut self) {
+        self.paused = false;
+        self.mixer.resume();
+    }
+
+    /// Return true when the sound device should drop an interrupted effect.
+    pub fn toggle_pause(&mut self) -> bool {
+        if self.paused {
+            self.resume();
+            false
+        } else {
+            self.paused = true;
+            self.mixer.pause()
+        }
     }
 
     pub fn in_trial(&self) -> bool {

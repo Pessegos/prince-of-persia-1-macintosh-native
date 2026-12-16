@@ -130,6 +130,10 @@ pub struct Mixer {
     cooldown: u64,
     music: Option<Player>,
     music_frames: u64,
+    // CODE 2 -$69c2 and -$69c1. Music closes the effect channel, pause
+    // closes it and remembers to reopen it when play resumes.
+    closed: bool,
+    reopen: bool,
 }
 
 impl Mixer {
@@ -138,9 +142,11 @@ impl Mixer {
         // the pending request. Initialising a channel preserves that slot.
         if (!self.mute_sounds && !sounds) || (!self.mute_music && !music) {
             self.stop();
+            self.closed = false;
         } else if (self.mute_sounds && sounds) || (self.mute_music && music) {
             self.stop_effect();
             self.music = None;
+            self.closed = false;
         }
         self.mute_sounds = !sounds;
         self.mute_music = !music;
@@ -162,11 +168,30 @@ impl Mixer {
     pub fn pause(&mut self) -> bool {
         let interrupted = self.effect.is_some();
         self.stop_effect();
+        if !self.closed {
+            self.closed = true;
+            self.reopen = true;
+        }
         interrupted
     }
 
+    /// CODE 2, $2c74. Reopen the effect channel closed by the last pause,
+    /// even if a single step has since started music.
+    pub fn resume(&mut self) {
+        if self.reopen {
+            self.closed = false;
+            self.reopen = false;
+        }
+    }
+
+    /// CODE 2, $2b50. An open effect channel answers for itself alone,
+    /// so music started during a single step plays on unnoticed.
     pub fn busy(&self) -> bool {
-        self.music.is_some() || self.effect.as_ref().is_some_and(|s| s.busy_frames != 0)
+        if !self.mute_sounds && !self.closed {
+            self.effect.as_ref().is_some_and(|s| s.busy_frames != 0)
+        } else {
+            self.music.is_some()
+        }
     }
 
     pub fn music_ticks(&self) -> u32 {
@@ -226,6 +251,7 @@ impl Mixer {
                 self.stop();
                 self.music = Some(player);
                 self.music_frames = 0;
+                self.closed = true;
             }
         } else if !self.mute_sounds
             && self.music.is_none()
@@ -236,6 +262,7 @@ impl Mixer {
             // Ordinary effects are spaced at least three Macintosh ticks apart.
             self.cooldown = if effect.repeats != 0 { 0 } else { 3 * TICK };
             self.effect = Some(effect);
+            self.closed = false;
         }
     }
 
@@ -245,7 +272,9 @@ impl Mixer {
             music.mix(&data.music, &data.sounds, out);
             self.music_frames += out.len() as u64;
             if music.finished() {
+                // CODE 2 $2c0e hands the channel back to the effects.
                 self.music = None;
+                self.closed = false;
             }
         } else if let Some(effect) = &mut self.effect
             && !data
@@ -387,6 +416,32 @@ mod tests {
         mixer.mix(&data, &mut [0.0; 2395]);
         mixer.play(&data, 5001);
         assert!(mixer.effect.is_some());
+    }
+
+    #[test]
+    fn music_from_a_single_step_goes_unnoticed_once_play_resumes() {
+        let mut data = data::fixture(&[]);
+        let song = [0, 1, 0, 1, 0, 0, 0, 0, 0, 4, 0, 4, 0, 0, 0, 0, 0, 0];
+        let midi = b"MThd\0\0\0\x06\0\0\0\x01\x01\xe0MTrk\0\0\0\x04\x11\xff\x2f\0";
+        data.music = Music::decode(&Resources::from([
+            ((*b"SONG", 1025), song.as_slice()),
+            ((*b"MIDI", 1), midi.as_slice()),
+        ]))
+        .unwrap();
+        data.sounds.insert(5000, sample(12000.0, vec![192; 2400]));
+        let mut mixer = Mixer::default();
+        mixer.trigger(&data, &[5000]);
+        assert!(mixer.pause());
+        mixer.trigger(&data, &[5025]);
+        assert!(mixer.busy());
+        mixer.resume();
+        assert!(mixer.music.is_some() && !mixer.busy());
+        // Without an effect channel to reopen, the music stays in charge.
+        let mut mixer = Mixer::default();
+        mixer.trigger(&data, &[5025]);
+        assert!(!mixer.pause());
+        mixer.resume();
+        assert!(mixer.busy());
     }
 
     #[test]
