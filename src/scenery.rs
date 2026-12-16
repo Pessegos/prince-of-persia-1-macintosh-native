@@ -4,7 +4,7 @@
 use crate::{
     environment::Environment,
     level::{Level, Position, Tile},
-    occlusion::{Overlap, Overlaps},
+    occlusion::{Depth, Overlap, Overlaps},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,7 +33,7 @@ pub struct Scenery {
     pub back_fills: Vec<Fill>,
     pub back: Vec<Draw>,
     /// Slabs and ledges interleaved with actors in cell order.
-    pub(crate) middle: Vec<(i16, Draw)>,
+    pub(crate) middle: Vec<((i16, Depth), Draw)>,
     pub front_fills: Vec<Fill>,
     pub front: Vec<Draw>,
 }
@@ -74,7 +74,7 @@ pub(crate) fn player_room(
     number: u8,
     palace: bool,
     env: &Environment,
-    player_tile: Option<u8>,
+    player_tile: Option<(i8, i16)>,
     mut overlaps: Overlaps,
 ) -> Scenery {
     let bank = if palace { 2200 } else { 1200 };
@@ -108,7 +108,7 @@ pub(crate) fn player_room(
     for (order, x, y) in falling {
         for (slot, dx, dy) in [(70, 0, -6), (74, 0, 0), (72, 64, -2)] {
             list.middle.push((
-                order,
+                (order, Depth::Sprite(2 * y)),
                 Draw {
                     bank,
                     slot,
@@ -120,7 +120,9 @@ pub(crate) fn player_room(
             ));
         }
     }
-    list.middle.sort_by_key(|&(order, _)| order);
+    // Two slabs in the same cell keep the lower one behind the higher
+    // one. Only the comparison with an actor uses ascending y.
+    list.middle.sort_by_key(|&((cell, _), _)| cell);
     list
 }
 
@@ -130,7 +132,7 @@ fn draw_room(
     palace: bool,
     tick: u32,
     env: Option<&Environment>,
-    player_tile: Option<u8>,
+    player_tile: Option<(i8, i16)>,
     overlaps: &Overlaps,
 ) -> Scenery {
     let mut list = Scenery::default();
@@ -202,7 +204,9 @@ fn draw_room(
             };
             // The portcullis hangs to the right of its own tile. Its bars
             // pass in front of the Prince while he is under the gate.
-            if !ceiling && previous.kind == 4 && col > 0 && player_tile == Some(index as u8 - 1) {
+            // Column -1 is the last tile of the room on the left. Its
+            // gate can still cover the Prince as he crosses the seam.
+            if !ceiling && previous.kind == 4 && player_tile == Some((row as i8, col as i16 - 1)) {
                 let bottom = gate_bottom(previous.modifier);
                 list.front.push(cell.shape(51, 0, bottom - 2));
                 cell.bars(&mut list.front, bottom);
@@ -327,8 +331,11 @@ impl Cell {
         if self.ceiling {
             list.front.extend(edge.back.into_iter().take(1));
         } else {
-            list.middle
-                .extend(edge.back.into_iter().map(|draw| (order, draw)));
+            list.middle.extend(
+                edge.back
+                    .into_iter()
+                    .map(|draw| ((order, Depth::Ledge), draw)),
+            );
         }
     }
 
@@ -789,7 +796,10 @@ mod tests {
         let ledge: Vec<_> = scene
             .middle
             .iter()
-            .map(|(order, d)| (*order, d.slot, d.x, d.y))
+            .map(|((cell, depth), d)| {
+                assert_eq!(*depth, Depth::Ledge);
+                (*cell, d.slot, d.x, d.y)
+            })
             .collect();
         assert_eq!(ledge, [(24, 41, 256, 124), (24, 43, 256, 130)]);
         assert!(
@@ -822,13 +832,30 @@ mod tests {
     }
 
     #[test]
+    fn the_neighbouring_gate_can_cover_the_left_edge() {
+        let mut bytes = fixture();
+        bytes[1952] = 2;
+        bytes[30 + 19] = 4;
+        let mut level = Level::parse(&bytes).unwrap();
+        let env = Environment::new(&mut level, 2);
+        let bars = |col| {
+            player_room(&level, 1, false, &env, Some((1, col)), Overlaps::default())
+                .front
+                .iter()
+                .any(|d| (d.slot, d.x, d.y) == (51, 0, 244))
+        };
+        assert!(bars(-1));
+        assert!(!bars(0));
+    }
+
+    #[test]
     fn gate_bars_cover_the_player_only_at_the_gate() {
         let mut bytes = fixture();
         bytes[11] = 4;
         let mut level = Level::parse(&bytes).unwrap();
         let env = Environment::new(&mut level, 2);
-        let gate = player_room(&level, 1, false, &env, Some(11), Overlaps::default());
-        let clear = player_room(&level, 1, false, &env, Some(12), Overlaps::default());
+        let gate = player_room(&level, 1, false, &env, Some((1, 1)), Overlaps::default());
+        let clear = player_room(&level, 1, false, &env, Some((1, 2)), Overlaps::default());
         assert_eq!(gate.back, clear.back);
         assert!(
             gate.front

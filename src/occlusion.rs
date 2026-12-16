@@ -66,6 +66,28 @@ pub(crate) enum Overlap {
     Climb(u8),
 }
 
+/// Within one cell most objects are ordered by the height of their
+/// registration point. Two guard poses and the shadow override that order.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum Depth {
+    Ledge,
+    Recovery,
+    Sprite(i16),
+    Fallen,
+    Shadow,
+}
+
+impl Depth {
+    pub fn body(role: Role, sprite: usize, y: i16) -> Self {
+        match (role, sprite) {
+            (Role::Shadow, _) => Self::Shadow,
+            (Role::Guard | Role::Skeleton, 8) => Self::Recovery,
+            (Role::Guard | Role::Skeleton, 34) => Self::Fallen,
+            _ => Self::Sprite(y),
+        }
+    }
+}
+
 /// The fourth band is the bottom edge of the room above.
 #[derive(Default)]
 pub(crate) struct Overlaps(pub [[Option<Overlap>; 10]; 4]);
@@ -276,6 +298,16 @@ mod tests {
             false,
         );
         assert_eq!((shadow.left, shadow.right), (272, 640));
+    }
+
+    #[test]
+    fn recovery_fall_and_shadow_override_the_normal_height_order() {
+        let sword = Depth::Sprite(62);
+        assert!(Depth::body(Role::Guard, 8, 118) < sword);
+        assert!(Depth::body(Role::Prince, 8, 118) > sword);
+        let fallen = Depth::body(Role::Guard, 34, 118);
+        assert!(fallen > Depth::Sprite(120));
+        assert!(Depth::body(Role::Shadow, 8, 62) > fallen);
     }
 
     #[test]

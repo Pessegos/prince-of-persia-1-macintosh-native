@@ -5,7 +5,7 @@ use crate::{
     data::{GameData, guard_bank, palace},
     game::Game,
     graphics::{Palette, Sprite, TRANSPARENT},
-    occlusion::{self, Clip},
+    occlusion::{self, Clip, Depth, Overlaps},
     scenery::{self, Draw, Fill},
 };
 
@@ -34,6 +34,23 @@ fn visible_health(actor: &Actor, level: u8, blink: bool) -> u8 {
         _ if actor.hp == 1 && blink && level != 15 => 0,
         _ => actor.hp,
     }
+}
+
+struct ActorLayer<'a> {
+    order: (i16, Depth),
+    sprite: &'a Sprite,
+    x: i16,
+    y: i16,
+    mirror: bool,
+    clip: Clip,
+    shadow: bool,
+}
+
+fn sort_layers(layers: &mut [Option<ActorLayer<'_>>]) {
+    // The Mac gathers each cell's objects from last to first. Sort
+    // blades independently of bodies, preserving that order for ties.
+    layers.reverse();
+    layers.sort_by_key(|layer| layer.as_ref().map(|l| l.order));
 }
 
 pub struct Screen {
@@ -139,12 +156,19 @@ impl Screen {
         }
     }
 
-    fn draw_actor(&mut self, data: &GameData, game: &Game, actor: &Actor, reflection: bool) {
+    fn actor_layers<'a>(
+        data: &'a GameData,
+        game: &Game,
+        actor: &Actor,
+        reflection: bool,
+        overlaps: &mut Overlaps,
+    ) -> [Option<ActorLayer<'a>>; 2] {
         let Some(pose) = actor.pose(&data.animations) else {
-            return;
+            return [None, None];
         };
         let guard = guard_bank(game.number);
         let bounds = actor.bounds(data, guard);
+        let cell = overlaps.actor(actor, bounds, pose);
         let mut clip = occlusion::clip(&game.level, actor, bounds, pose, palace(game.number));
         if game.number == 4 && actor.room == 4 && actor.role == Role::Shadow {
             clip = occlusion::mirror(clip, reflection);
@@ -153,7 +177,15 @@ impl Screen {
         let bank = if pose.bank == 5 { guard } else { 400 };
         let shadow = (actor.role == Role::Shadow && !reflection)
             || (actor.role == Role::Prince && game.story.merging());
-        let body = data.sprite(bank, pose.sprite).map(|s| (s, x, y, shadow));
+        let body = data.sprite(bank, pose.sprite).map(|sprite| ActorLayer {
+            order: (cell, Depth::body(actor.role, pose.sprite, y)),
+            sprite,
+            x,
+            y,
+            mirror: !actor.left,
+            clip,
+            shadow,
+        });
         // A living guard holds the sword even in his idle pose.
         let sword = if !reflection
             && (actor.sword
@@ -161,20 +193,19 @@ impl Screen {
                 || (actor.role == Role::Guard && actor.hp != 0))
             && let Some((slot, dx, dy)) = data.animations.sword(pose)
         {
-            data.sprite(700, slot)
-                .map(|s| (s, x + dx * actor.facing(), y + dy, false))
+            data.sprite(700, slot).map(|sprite| ActorLayer {
+                order: (cell, Depth::Sprite(y + dy)),
+                sprite,
+                x: x + dx * actor.facing(),
+                y: y + dy,
+                mirror: !actor.left,
+                clip,
+                shadow: false,
+            })
         } else {
             None
         };
-        // The Mac sorts guard shape 8 behind its sword during recovery.
-        let layers = if matches!(actor.role, Role::Guard | Role::Skeleton) && pose.sprite == 8 {
-            [body, sword]
-        } else {
-            [sword, body]
-        };
-        for (sprite, x, y, shadow) in layers.into_iter().flatten() {
-            self.paint(sprite, x, y, !actor.left, clip, shadow);
-        }
+        [body, sword]
     }
 
     fn impact(&mut self, data: &GameData, game: &Game, actor: &Actor) {
@@ -236,25 +267,24 @@ impl Screen {
         self.pixels[..384 * WIDTH].fill(2);
         self.pixels[384 * WIDTH..].fill(1);
         let col = column(player.foot(&data.animations));
-        let tile = ((0..10).contains(&col) && (0..3).contains(&player.row))
-            .then(|| player.row as u8 * 10 + col as u8);
+        let tile = Some((player.row, col));
         let shadow = game.story.shadow().filter(|a| a.room == player.room);
         let enemy = foe.or(shadow);
-        let mut overlaps = occlusion::Overlaps::default();
+        let mut overlaps = Overlaps::default();
         let mut actors = [
             (Some(player), false),
             (enemy, false),
             (game.story.mouse(), false),
             (game.story.reflection(), true),
         ]
-        .map(|(actor, reflection)| {
-            let actor = actor.filter(|a| a.room == player.room)?;
-            let pose = actor.pose(&data.animations)?;
-            let bounds = actor.bounds(data, guard_bank(game.number));
-            let order = overlaps.actor(actor, bounds, pose);
-            Some((order, actor, reflection))
+        .map(|(actor, reflection)| match actor {
+            Some(actor) if actor.room == player.room => {
+                Self::actor_layers(data, game, actor, reflection, &mut overlaps)
+            }
+            _ => [None, None],
         });
-        actors.sort_by_key(|actor| actor.map(|(order, _, _)| order));
+        let actors = actors.as_flattened_mut();
+        sort_layers(actors);
         let list = scenery::player_room(
             &game.level,
             player.room,
@@ -265,11 +295,18 @@ impl Screen {
         );
         self.layer(data, &list.back_fills, &list.back);
         let mut middle = list.middle.into_iter().peekable();
-        for (order, actor, reflection) in actors.into_iter().flatten() {
-            while let Some((_, draw)) = middle.next_if(|&(cell, _)| cell <= order) {
+        for layer in actors.iter().flatten() {
+            while let Some((_, draw)) = middle.next_if(|&(order, _)| order <= layer.order) {
                 self.layer(data, &[], &[draw]);
             }
-            self.draw_actor(data, game, actor, reflection);
+            self.paint(
+                layer.sprite,
+                layer.x,
+                layer.y,
+                layer.mirror,
+                layer.clip,
+                layer.shadow,
+            );
         }
         // The mirror leaves the Prince with one heart without drawing a
         // wound over the leap. The shadow carries off his old health.
@@ -307,6 +344,34 @@ impl Screen {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crossing_blades_sort_separately_from_their_owners() {
+        let sprite = Sprite {
+            width: 1,
+            height: 1,
+            x: 0,
+            y: 0,
+            pixels: vec![1],
+        };
+        let layer = |x, y| {
+            Some(ActorLayer {
+                order: (7, Depth::Sprite(y)),
+                sprite: &sprite,
+                x,
+                y,
+                mirror: false,
+                clip: VIEW,
+                shadow: false,
+            })
+        };
+        let mut layers = [layer(1, 114), layer(2, 72), layer(3, 110), layer(4, 62)];
+        sort_layers(&mut layers);
+        assert_eq!(layers.map(|layer| layer.unwrap().x), [4, 2, 3, 1]);
+        let mut tied = [layer(1, 110), layer(2, 110)];
+        sort_layers(&mut tied);
+        assert_eq!(tied.map(|layer| layer.unwrap().x), [2, 1]);
+    }
 
     #[test]
     fn shadow_only_replaces_the_costume_colours() {
