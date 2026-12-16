@@ -4,6 +4,7 @@
 
 use crate::{
     data::GameData,
+    graphics::ColourCycle,
     screen::{FULL, Screen},
     sequence::{Animations, Command, Cursor, Frame},
 };
@@ -160,6 +161,8 @@ impl Performer {
 #[derive(Clone, Debug)]
 pub struct Cinema {
     pub sounds: Vec<i16>,
+    pub(crate) seed: u32,
+    pub(crate) colours: ColourCycle,
     scene: Scene,
     picture: Picture,
     previous: Picture,
@@ -185,6 +188,8 @@ impl Cinema {
         Self {
             scene,
             sounds: Vec::new(),
+            seed: 0x1234_5678,
+            colours: ColourCycle::default(),
             picture: Picture::Black,
             previous: Picture::Black,
             effect: Effect::Cut,
@@ -279,6 +284,11 @@ impl Cinema {
             if !audio_busy && let Some(snd) = self.queued.take() {
                 self.play(snd);
             }
+        }
+        // The last update belongs to the outgoing chamber even when its
+        // script has already switched to a blank frame.
+        if chamber {
+            self.colours.advance(&data.palette, &mut self.seed);
         }
         if self.picture == Picture::Chamber {
             self.flame = (self.flame + 1) % 3;
@@ -633,6 +643,7 @@ impl Cinema {
     pub fn render(&self, data: &GameData, screen: &mut Screen) {
         use Effect::*;
         screen.palette = data.palette;
+        self.colours.apply(&mut screen.palette);
         let elapsed = self.effect.duration().saturating_sub(self.ticks);
         let mut brightness = 256;
         let mut picture = self.picture;
@@ -828,6 +839,27 @@ mod tests {
         assert_eq!((actor.frame, actor.x, actor.left), (2, 214, false));
         actor.advance(a).unwrap();
         assert_eq!((actor.frame, actor.x), (0, 223));
+    }
+
+    #[test]
+    fn a_chamber_cycles_colours_on_picture_changes_including_the_last() {
+        let data = fixture(&[]);
+        let mut film = Cinema::start(Scene::TimeUp);
+        film.seed = 0x5938_3c7d;
+        film.tick(&data, false).unwrap();
+        assert_eq!(film.picture, Picture::Chamber);
+        for _ in 1..9 {
+            film.tick(&data, false).unwrap();
+            assert_eq!(film.seed, 0x5938_3c7d);
+        }
+        film.tick(&data, false).unwrap();
+        assert_eq!(film.seed, 0x2d33_f450);
+        film.ticks = 0;
+        film.delay = 0;
+        film.cue = 2;
+        film.tick(&data, false).unwrap();
+        assert_eq!(film.picture, Picture::Clear);
+        assert_ne!(film.seed, 0x2d33_f450);
     }
 
     #[test]

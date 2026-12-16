@@ -6,6 +6,7 @@ use crate::{
     demo::Demo,
     font::Hud,
     game::{Game, Status},
+    graphics::ColourCycle,
     mixer::Mixer,
     save::{HighScores, SaveGame, Score},
     screen::Screen,
@@ -38,7 +39,7 @@ pub struct Session {
     ticks: u64,
     trial: Option<Trial>,
     trial_passed: bool,
-    first_seed: Option<u32>,
+    colours: ColourCycle,
 }
 
 impl Session {
@@ -48,6 +49,7 @@ impl Session {
 
     pub fn seeded(data: &GameData, scores: HighScores, seed: u32) -> Result<Self, String> {
         let mut cinema = Cinema::start(Scene::Opening);
+        cinema.seed = seed;
         cinema.enable_scores(!scores.visible().is_empty());
         Ok(Self {
             game: Game::new(data)?,
@@ -66,7 +68,7 @@ impl Session {
             ticks: 0,
             trial: None,
             trial_passed: false,
-            first_seed: Some(seed),
+            colours: ColourCycle::default(),
         })
     }
 
@@ -87,7 +89,21 @@ impl Session {
         self.active() && !self.saved && (2..=14).contains(&self.game.number)
     }
 
+    fn seed(&self) -> u32 {
+        match self.mode {
+            Mode::Cinema(_) => self.cinema.seed,
+            _ => self.game.environment.seed,
+        }
+    }
+
     fn set_mode(&mut self, mode: Mode) {
+        let seed = match mode {
+            Mode::Cinema(Scene::Interlude { .. }) => self.game.entry_seed,
+            _ => self.seed(),
+        };
+        if matches!(self.mode, Mode::Cinema(_)) {
+            self.colours = self.cinema.colours;
+        }
         self.mode = mode;
         self.ticks = 0;
         self.pacer = Pacer::default();
@@ -95,6 +111,8 @@ impl Session {
         self.mixer.stop();
         if let Mode::Cinema(scene) = mode {
             self.cinema = Cinema::start(scene);
+            self.cinema.seed = seed;
+            self.cinema.colours = self.colours;
             self.cinema.enable_scores(!self.scores.visible().is_empty());
         }
     }
@@ -105,8 +123,7 @@ impl Session {
     }
 
     pub fn new_game(&mut self, data: &GameData) -> Result<(), String> {
-        let seed = self.first_seed.take().unwrap_or(self.game.environment.seed);
-        self.game = Game::start_seeded(data, 1, 3, Clock::default(), seed)?;
+        self.game = Game::start_seeded(data, 1, 3, Clock::default(), self.seed())?;
         self.trial = None;
         self.hud.enter(&self.game);
         self.saved = false;
@@ -116,7 +133,7 @@ impl Session {
 
     pub fn open(&mut self, data: &GameData, save: SaveGame) -> Result<(), String> {
         save.encode()?;
-        let seed = self.first_seed.unwrap_or(self.game.environment.seed);
+        let seed = self.seed();
         if self.trial_passed {
             self.game = Game::restore_seeded(data, save, seed)?;
         } else {
@@ -124,7 +141,6 @@ impl Session {
             self.trial = Some(trial);
             self.game = game;
         }
-        self.first_seed = None;
         self.hud.enter(&self.game);
         self.saved = true;
         self.set_mode(Mode::Playing);
@@ -154,10 +170,19 @@ impl Session {
         }
     }
 
+    fn finish_interlude(&mut self, data: &GameData) -> Result<(), String> {
+        // Room setup on the Mac follows the interlude. Recreate the entry
+        // state with the random sequence left by the last displayed frame.
+        self.game = Game::restore_seeded(data, self.game.snapshot(), self.cinema.seed)?;
+        self.hud.enter(&self.game);
+        self.set_mode(Mode::Playing);
+        Ok(())
+    }
+
     pub fn skip(&mut self, data: &GameData) -> Result<(), String> {
         match self.mode {
             Mode::Cinema(Scene::Opening) | Mode::Demo => self.new_game(data)?,
-            Mode::Cinema(Scene::Interlude { .. }) => self.set_mode(Mode::Playing),
+            Mode::Cinema(Scene::Interlude { .. }) => self.finish_interlude(data)?,
             Mode::Cinema(Scene::Victory) => self.finish(),
             Mode::Cinema(Scene::TimeUp) => self.title(),
             _ => (),
@@ -193,11 +218,11 @@ impl Session {
             if done {
                 match scene {
                     Scene::Opening => {
-                        self.game = Game::start(data, 0, 4, Clock::default())?;
+                        self.game = Game::start_seeded(data, 0, 4, Clock::default(), self.seed())?;
                         self.demo = Demo::default();
                         self.set_mode(Mode::Demo);
                     }
-                    Scene::Interlude { .. } => self.set_mode(Mode::Playing),
+                    Scene::Interlude { .. } => self.finish_interlude(data)?,
                     Scene::TimeUp => self.title(),
                     Scene::Victory => self.finish(),
                 }
@@ -213,6 +238,8 @@ impl Session {
                 self.title();
             } else {
                 self.mixer.trigger(data, &self.game.sounds);
+                self.colours
+                    .advance(&data.palette, &mut self.game.environment.seed);
             }
             return Ok(true);
         }
@@ -233,7 +260,9 @@ impl Session {
                     self.set_mode(scene.map_or(Mode::Playing, Mode::Cinema));
                 }
                 Status::ReturnToTitle => self.title(),
-                _ => (),
+                _ => self
+                    .colours
+                    .advance(&data.palette, &mut self.game.environment.seed),
             }
             return Ok(true);
         }
@@ -259,6 +288,9 @@ impl Session {
                     self.set_mode(Mode::Cinema(scene));
                 }
             }
+            _ if self.game.steps > 0 => self
+                .colours
+                .advance(&data.palette, &mut self.game.environment.seed),
             _ => (),
         }
         Ok(true)
@@ -278,9 +310,13 @@ impl Session {
                     }
                 }
             }
-            Mode::Demo => screen.render(data, &self.game),
+            Mode::Demo => {
+                screen.render(data, &self.game);
+                self.colours.apply(&mut screen.palette);
+            }
             Mode::Playing => {
                 screen.render(data, &self.game);
+                self.colours.apply(&mut screen.palette);
                 if let Some(trial) = &self.trial {
                     trial.render(data, &self.game, screen);
                 } else {
@@ -320,6 +356,26 @@ mod tests {
         assert_eq!(s.game.clock, Clock::default());
         assert!(s.tick(&data, Input::default()).unwrap());
         assert_eq!(s.game.steps, 1);
+    }
+
+    #[test]
+    fn window_redraws_do_not_change_guard_decisions_or_palette_timing() {
+        let data = fixture(&[102, 103, 104]);
+        let mut session = Session::new(&data, HighScores::default()).unwrap();
+        session.skip(&data).unwrap();
+        let mut expected = session.game.clone();
+        expected.step(&data, Input::default()).unwrap();
+        let mut seed = expected.environment.seed;
+        ColourCycle::default().advance(&data.palette, &mut seed);
+        for _ in 0..6 {
+            session.tick(&data, Input::default()).unwrap();
+        }
+        assert_eq!(session.game.environment.seed, seed);
+        let mut screen = Screen::new(data.palette);
+        for _ in 0..3 {
+            session.render(&data, &mut screen);
+        }
+        assert_eq!(session.game.environment.seed, seed);
     }
 
     #[test]

@@ -2,6 +2,46 @@
 
 pub type Palette = [[u8; 3]; 256];
 
+/// Five colours change together in the 8-bit display mode. The Macintosh
+/// uses the same random sequence for these colours and the guards' decisions.
+/// Advance once per picture, independently of window redraws.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ColourCycle(Option<[[u8; 3]; 5]>);
+
+impl ColourCycle {
+    pub fn advance(&mut self, palette: &Palette, seed: &mut u32) {
+        use crate::environment::random_step;
+
+        // The five swatches of clut 3500 are also the original entries
+        // 196 to 200 in the immutable colour table.
+        self.0 = Some(std::array::from_fn(|i| {
+            let roll = random_step(seed, 100);
+            let index = if i < 3 {
+                if roll < 92 {
+                    match random_step(seed, 100) {
+                        0..10 => 5,
+                        10..40 => 6,
+                        _ => 7,
+                    }
+                } else {
+                    196 + usize::from(random_step(seed, 3))
+                }
+            } else if roll < 99 {
+                2
+            } else {
+                199 + usize::from(random_step(seed, 2))
+            };
+            palette[index]
+        }));
+    }
+
+    pub fn apply(&self, palette: &mut Palette) {
+        if let Some(colours) = &self.0 {
+            palette[196..=200].copy_from_slice(colours);
+        }
+    }
+}
+
 /// A skipped pixel. The colour file uses indices 0 through 200, including
 /// opaque black, so the mask can travel with the palette indices.
 pub const TRANSPARENT: u8 = 255;
@@ -201,6 +241,29 @@ fn decode_shape(data: &[u8], budget: &mut usize) -> Result<Sprite, &'static str>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn palette_animation_uses_the_same_draws_as_the_macintosh() {
+        let palette = std::array::from_fn(|i| [i as u8; 3]);
+        let mut cycle = ColourCycle::default();
+        let mut current = palette;
+        cycle.apply(&mut current);
+        assert_eq!(current, palette);
+        for (mut seed, after, indices) in [
+            (0x5938_3c7d, 0x2d33_f450, [7, 7, 7, 2, 2]),
+            (0x4127_2266, 0x51d6_12a7, [196, 7, 6, 2, 2]),
+            (0x401e_82f1, 0x0e8b_6a0b, [7, 5, 6, 2, 2]),
+            (0x2c5b_852f, 0x6406_1b2f, [7, 6, 7, 2, 200]),
+            (0x5ec3_ba6e, 0x0818_1e1c, [6, 7, 7, 200, 2]),
+        ] {
+            cycle.advance(&palette, &mut seed);
+            cycle.apply(&mut current);
+            assert_eq!(seed, after);
+            assert_eq!(current[196..=200], indices.map(|i| [i; 3]));
+            assert_eq!(current[..196], palette[..196]);
+            assert_eq!(current[201..], palette[201..]);
+        }
+    }
 
     #[test]
     fn colour_table_uses_explicit_indices_and_high_bytes() {
