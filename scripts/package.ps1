@@ -1,5 +1,7 @@
 #Requires -Version 7.4
 # Run after cargo +stable build --release --locked on the target machine.
+param([switch]$NativeVideo)
+
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 Set-StrictMode -Version Latest
@@ -39,12 +41,13 @@ function Write-DependencyNotices($Metadata, $Target, $Path) {
     Write-Host "Included notices for $($packages.Count) locked packages and SDL."
 }
 
-function Test-CleanLaunch($Executable, $Directory) {
+function Test-CleanLaunch($Executable, $Directory, $Driver) {
+    Write-Host "Testing the extracted game with the SDL $Driver video driver."
     $launch = [Diagnostics.ProcessStartInfo]::new($Executable)
     $launch.WorkingDirectory = $Directory
     $launch.UseShellExecute = $false
     $launch.CreateNoWindow = $true
-    $launch.Environment['SDL_VIDEO_DRIVER'] = 'dummy'
+    $launch.Environment['SDL_VIDEO_DRIVER'] = $Driver
     $launch.Environment['SDL_AUDIO_DRIVER'] = 'dummy'
     $launch.Environment['PATH'] = if ($IsWindows) { "$env:SystemRoot\System32;$env:SystemRoot" } else { '/usr/bin:/bin' }
     foreach ($arg in '--data-dir', 'Game data', '--smoke') {
@@ -135,7 +138,12 @@ try {
     if ($IsMacOS) {
         codesign --verify --strict --verbose=2 (Join-Path $install $bundle)
     }
-    Test-CleanLaunch (Join-Path $install $executable) $install
+    $installed = Join-Path $install $executable
+    Test-CleanLaunch $installed $install 'dummy'
+    if ($NativeVideo) {
+        $driver = if ($IsWindows) { 'windows' } elseif ($IsMacOS) { 'cocoa' } else { 'x11' }
+        Test-CleanLaunch $installed $install $driver
+    }
     New-Item -ItemType Directory -Path 'dist' -Force | Out-Null
     Copy-Item -LiteralPath $package -Destination "dist/$archive"
     Write-Host "Verified dist/$archive"

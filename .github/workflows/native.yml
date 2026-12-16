@@ -25,15 +25,21 @@ jobs:
           sudo apt-get install -y libasound2-dev libpulse-dev libpipewire-0.3-dev \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev \
             libxi-dev libxss-dev libxtst-dev libxkbcommon-dev libwayland-dev \
-            libdecor-0-dev libegl1-mesa-dev libgl1-mesa-dev libdbus-1-dev
+            libdecor-0-dev libegl1-mesa-dev libgl1-mesa-dev libdbus-1-dev xvfb xauth
       - run: cargo +stable fmt --check
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
       - run: cargo +stable test --locked
+      - run: cargo +stable test --locked --no-default-features
       - run: cargo +stable build --release --locked
       - name: Package and launch a clean install
         id: package
         shell: pwsh
-        run: ./scripts/package.ps1
+        run: |
+          if ($IsLinux) {
+            xvfb-run -a pwsh -NoProfile -File ./scripts/package.ps1 -NativeVideo
+          } else {
+            ./scripts/package.ps1 -NativeVideo
+          }
       - name: Upload the verified package
         uses: actions/upload-artifact@v7
         with:
