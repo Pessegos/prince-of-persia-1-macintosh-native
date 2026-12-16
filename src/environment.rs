@@ -35,6 +35,7 @@ pub struct Environment {
     slabs: Vec<Slab>,
     pub(crate) seed: u32,
     last_creak: i16,
+    pub(crate) muted: bool,
 }
 
 impl Environment {
@@ -54,6 +55,7 @@ impl Environment {
             slabs: Vec::new(),
             seed,
             last_creak: 0,
+            muted: false,
         };
         for room in 1..=ROOMS as u8 {
             for tile in 0..30 {
@@ -508,11 +510,20 @@ impl Environment {
         random_step(&mut self.seed, choices)
     }
 
+    // The Mac remembers the last loose-floor sound even across levels.
+    // A repeat takes another random draw, which affects the next guard.
+    pub(crate) fn inherit_sounds(&mut self, previous: &Self) {
+        self.last_creak = previous.last_creak;
+        self.muted = previous.muted;
+    }
+
     fn creak(&mut self, sounds: &mut Vec<i16>) {
         loop {
             let sound = 5020 + i16::from(self.random(3));
             if sound != self.last_creak {
-                self.last_creak = sound;
+                if !self.muted {
+                    self.last_creak = sound;
+                }
                 sounds.push(sound);
                 break;
             }
@@ -733,6 +744,24 @@ mod tests {
         assert_eq!(level.room(1).unwrap().tiles[12].kind, 14);
         assert_eq!(level.tile(GATE).unwrap().modifier, 255);
         assert!(sounds.contains(&5002));
+    }
+
+    #[test]
+    fn changing_levels_retains_the_last_audible_floor_creak() {
+        let mut level = Level::parse(&fixture()).unwrap();
+        let mut env = Environment::new(&mut level, 2);
+        let mut sounds = Vec::new();
+        env.creak(&mut sounds);
+        let mut retry = Environment::new(&mut level, 2);
+        retry.inherit_sounds(&env);
+        retry.muted = true;
+        retry.creak(&mut sounds);
+        assert_ne!(sounds[0], sounds[1]);
+        assert_eq!(retry.last_creak, sounds[0]);
+        retry.muted = false;
+        retry.creak(&mut sounds);
+        assert_ne!(sounds[0], sounds[2]);
+        assert_eq!(retry.last_creak, sounds[2]);
     }
 
     #[test]

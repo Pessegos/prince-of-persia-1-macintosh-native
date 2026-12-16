@@ -74,6 +74,7 @@ impl Session {
 
     pub fn audio(&mut self, sounds: bool, music: bool) {
         self.sounds = sounds;
+        self.game.environment.muted = !sounds;
         self.music = music;
         self.mixer.set_enabled(sounds, music);
     }
@@ -123,7 +124,13 @@ impl Session {
     }
 
     pub fn new_game(&mut self, data: &GameData) -> Result<(), String> {
-        self.game = Game::start_seeded(data, 1, 3, Clock::default(), self.seed())?;
+        self.game.replace(Game::start_seeded(
+            data,
+            1,
+            3,
+            Clock::default(),
+            self.seed(),
+        )?);
         self.trial = None;
         self.hud.enter(&self.game);
         self.saved = false;
@@ -135,11 +142,11 @@ impl Session {
         save.encode()?;
         let seed = self.seed();
         if self.trial_passed {
-            self.game = Game::restore_seeded(data, save, seed)?;
+            self.game.replace(Game::restore_seeded(data, save, seed)?);
         } else {
             let (trial, game) = Trial::begin(data, save, seed)?;
             self.trial = Some(trial);
-            self.game = game;
+            self.game.replace(game);
         }
         self.hud.enter(&self.game);
         self.saved = true;
@@ -173,7 +180,11 @@ impl Session {
     fn finish_interlude(&mut self, data: &GameData) -> Result<(), String> {
         // Room setup on the Mac follows the interlude. Recreate the entry
         // state with the random sequence left by the last displayed frame.
-        self.game = Game::restore_seeded(data, self.game.snapshot(), self.cinema.seed)?;
+        self.game.replace(Game::restore_seeded(
+            data,
+            self.game.snapshot(),
+            self.cinema.seed,
+        )?);
         self.hud.enter(&self.game);
         self.set_mode(Mode::Playing);
         Ok(())
@@ -218,7 +229,13 @@ impl Session {
             if done {
                 match scene {
                     Scene::Opening => {
-                        self.game = Game::start_seeded(data, 0, 4, Clock::default(), self.seed())?;
+                        self.game.replace(Game::start_seeded(
+                            data,
+                            0,
+                            4,
+                            Clock::default(),
+                            self.seed(),
+                        )?);
                         self.demo = Demo::default();
                         self.set_mode(Mode::Demo);
                     }
@@ -252,7 +269,8 @@ impl Session {
             trial.after_audio(self.mixer.busy());
             match self.game.status {
                 Status::Complete => {
-                    self.game = trial.resume_seeded(data, self.game.environment.seed)?;
+                    self.game
+                        .replace(trial.resume_seeded(data, self.game.environment.seed)?);
                     self.trial = None;
                     self.trial_passed = true;
                     self.hud.enter(&self.game);
@@ -279,7 +297,7 @@ impl Session {
                 if self.game.number == 2 && !self.trial_passed {
                     let (trial, game) =
                         Trial::begin(data, self.game.snapshot(), self.game.entry_seed)?;
-                    self.game = game;
+                    self.game.replace(game);
                     self.trial = Some(trial);
                     self.set_mode(Mode::Playing);
                 } else if let Some(scene) =

@@ -153,16 +153,21 @@ impl Game {
         })
     }
 
+    pub(crate) fn replace(&mut self, mut next: Self) {
+        next.environment.inherit_sounds(&self.environment);
+        *self = next;
+    }
+
     pub fn retry(&mut self, data: &GameData) -> Result<(), String> {
         let checkpoint = self.story.checkpoint;
         let stats = (self.kills, self.deaths);
-        *self = Self::dispatch(
+        self.replace(Self::dispatch(
             data,
             self.number,
             self.starting_hp,
             self.clock,
             self.environment.seed,
-        )?;
+        )?);
         (self.kills, self.deaths) = stats;
         if let Some(hp) = checkpoint {
             self.story.retry_checkpoint(
@@ -227,13 +232,13 @@ impl Game {
         }
         let health = self.player.hp;
         let stats = (self.kills, self.deaths);
-        *self = Self::dispatch(
+        self.replace(Self::dispatch(
             data,
             self.number + 1,
             self.player.max_hp,
             self.clock,
             self.environment.seed,
-        )?;
+        )?);
         (self.kills, self.deaths) = stats;
         if self.number == 13 {
             self.player.hp = health;
