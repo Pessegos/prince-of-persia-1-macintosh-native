@@ -1,0 +1,278 @@
+//! Indexed colour shapes in the Macintosh graphics file.
+
+pub type Palette = [[u8; 3]; 256];
+
+/// A skipped pixel. The colour file uses indices 0 through 200, including
+/// opaque black, so the mask can travel with the palette indices.
+pub const TRANSPARENT: u8 = 255;
+
+#[derive(Clone, Debug)]
+pub struct Sprite {
+    pub width: usize,
+    pub height: usize,
+    /// Signed registration point from the shape header.
+    pub x: i16,
+    pub y: i16,
+    /// Row-major indices into the active colour table.
+    pub pixels: Vec<u8>,
+}
+
+/// Read a QuickDraw colour table, keeping the high byte of each RGB component.
+pub fn palette(clut: &[u8]) -> Result<Palette, String> {
+    let (header, entries) = clut.split_at_checked(8).ok_or("Missing clut header")?;
+    let count = usize::from(u16::from_be_bytes([header[6], header[7]])) + 1;
+    if count > 256 || entries.len() != count * 8 {
+        return Err("Invalid clut length".into());
+    }
+    let mut colours = [[0; 3]; 256];
+    for entry in entries.as_chunks::<8>().0 {
+        let index = usize::from(u16::from_be_bytes([entry[0], entry[1]]));
+        *colours.get_mut(index).ok_or("Invalid clut index")? = [entry[2], entry[4], entry[6]];
+    }
+    Ok(colours)
+}
+
+/// SHPD describes one compressed region of the graphics data fork. The
+/// corresponding SHPT contains offsets into the unpacked region. Preserve
+/// unused slots so the game can refer to each shape by its original number.
+pub fn decode_bank(data: &[u8], shpd: &[u8], shpt: &[u8]) -> Result<Vec<Option<Sprite>>, String> {
+    if shpd.len() != 12 || shpt.is_empty() || shpt.len() > 4 * 256 || !shpt.len().is_multiple_of(4)
+    {
+        return Err("Invalid shape table length".into());
+    }
+    let word = |bytes: &[u8]| u32::from_be_bytes(bytes.try_into().unwrap()) as usize;
+    let start = word(&shpd[..4]);
+    let size = word(&shpd[4..8]);
+    let packed = data
+        .get(start..)
+        .and_then(|d| d.get(..size))
+        .ok_or("Missing shape data")?;
+    let unpacked = expand(packed, word(&shpd[8..]))?;
+
+    // Read backwards so each shape is bounded by the next occupied slot.
+    let mut end = unpacked.len();
+    let mut sprites = vec![None; shpt.len() / 4];
+    let mut remaining_pixels = 1024 * 1024;
+    for (index, offset) in shpt.as_chunks::<4>().0.iter().enumerate().rev() {
+        if *offset == [0xff; 4] {
+            continue;
+        }
+        let start = word(offset);
+        let shape = unpacked.get(start..end).ok_or("Invalid shape offset")?;
+        sprites[index] = Some(
+            decode_shape(shape, &mut remaining_pixels)
+                .map_err(|error| format!("Shape {index}: {error}"))?,
+        );
+        end = start;
+    }
+    if end != 0 {
+        return Err("Missing initial shape".into());
+    }
+    Ok(sprites)
+}
+
+fn byte(input: &mut &[u8]) -> Result<u8, &'static str> {
+    let (&value, rest) = input.split_first().ok_or("Truncated shape data")?;
+    *input = rest;
+    Ok(value)
+}
+
+// Each flag byte describes up to eight LZSS tokens, low bit first. Matches
+// store a 12-bit backwards distance minus one and a 4-bit length minus three.
+fn expand(mut input: &[u8], size: usize) -> Result<Vec<u8>, &'static str> {
+    if !(1..=512 * 1024).contains(&size) {
+        return Err("Invalid unpacked bank size");
+    }
+    let mut out = Vec::with_capacity(size);
+    while !input.is_empty() {
+        let flags = byte(&mut input)?;
+        for bit in 0..8 {
+            let first = byte(&mut input)?;
+            if flags & (1 << bit) == 0 {
+                out.push(first);
+            } else {
+                let distance = usize::from(u16::from_be_bytes([first & 15, byte(&mut input)?])) + 1;
+                let from = out
+                    .len()
+                    .checked_sub(distance)
+                    .ok_or("Invalid shape match")?;
+                // A match can extend into the bytes it has just produced.
+                for i in 0..usize::from(first >> 4) + 3 {
+                    out.push(out[from + i]);
+                }
+            }
+            if out.len() > size {
+                return Err("Shape bank exceeds declared size");
+            }
+            if input.is_empty() {
+                break;
+            }
+        }
+    }
+    if out.len() != size {
+        return Err("Incomplete shape bank");
+    }
+    Ok(out)
+}
+
+fn decode_shape(data: &[u8], budget: &mut usize) -> Result<Sprite, &'static str> {
+    let (header, mut input) = data.split_at_checked(8).ok_or("Missing shape header")?;
+    let width = usize::from(u16::from_be_bytes([header[0], header[1]]));
+    let height = usize::from(u16::from_be_bytes([header[2], header[3]]));
+    if !(1..=640).contains(&width) || !(1..=400).contains(&height) {
+        return Err("Invalid shape dimensions");
+    }
+    *budget = budget
+        .checked_sub(width * height)
+        .ok_or("Too many pixels in bank")?;
+    let mut pixels = vec![TRANSPARENT; width * height];
+    let (mut row, mut column) = (0, 0);
+    let mut loops = Vec::new();
+    loop {
+        let command = byte(&mut input)?;
+        if command == 0 {
+            break;
+        }
+        // The high bit starts a new row *before* executing the command.
+        // Closing a loop this way can step just past the final scanline.
+        if command & 0x80 != 0 {
+            row += 1;
+            column = 0;
+            if row > height {
+                return Err("Too many rows");
+            }
+        }
+        let mut count = usize::from(command & 31) + 1;
+        if count == 32 {
+            count += usize::from(byte(&mut input)?);
+        }
+        let kind = (command >> 5) & 3;
+        if kind == 3 {
+            // Repeat a group of commands. Groups may span multiple rows
+            // and nest, e.g. a repeated border inside a repeated scanline.
+            if count > 1 {
+                if loops.len() >= 2 {
+                    return Err("Excessive shape nesting");
+                }
+                loops.push((input, count, (row, column)));
+            } else {
+                let (start, remaining, position) = loops.pop().ok_or("Unexpected loop end")?;
+                if position == (row, column) {
+                    return Err("Empty shape loop");
+                }
+                if remaining > 1 {
+                    input = start;
+                    loops.push((start, remaining - 1, (row, column)));
+                }
+            }
+            continue;
+        }
+        if row >= height || column + count > width {
+            return Err("Run outside shape");
+        }
+        let start = row * width + column;
+        let run = &mut pixels[start..start + count];
+        match kind {
+            0 => run.fill(byte(&mut input)?),
+            1 => {
+                let (values, rest) = input
+                    .split_at_checked(count)
+                    .ok_or("Incomplete literal run")?;
+                run.copy_from_slice(values);
+                input = rest;
+            }
+            2 => {} // Leave skipped pixels transparent.
+            _ => unreachable!(),
+        }
+        column += count;
+    }
+    if !loops.is_empty() || row + 1 < height {
+        return Err("Incomplete shape");
+    }
+    Ok(Sprite {
+        width,
+        height,
+        x: i16::from_be_bytes([header[4], header[5]]),
+        y: i16::from_be_bytes([header[6], header[7]]),
+        pixels,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colour_table_uses_explicit_indices_and_high_bytes() {
+        let mut table = vec![0; 8];
+        table.extend([0, 5, 0x11, 0xfe, 0x22, 0, 0x33, 1]);
+        let colours = palette(&table).unwrap();
+        assert_eq!(colours[5], [0x11, 0x22, 0x33]);
+        assert_eq!(colours[0], [0; 3]);
+        table[8] = 1;
+        assert!(palette(&table).is_err());
+        assert!(palette(&table[..15]).is_err());
+    }
+
+    #[test]
+    fn lz_matches_can_overlap_but_must_start_in_existing_data() {
+        assert_eq!(
+            expand(&[4, 3, 5, 0x20, 1], 7).unwrap(),
+            [3, 5, 3, 5, 3, 5, 3]
+        );
+        assert!(expand(&[1, 0, 0], 3).is_err());
+        assert!(expand(&[2, 1, 0], 4).is_err());
+        assert!(expand(&[2, 1, 0, 0], 3).is_err());
+    }
+
+    #[test]
+    fn missing_slots_masks_and_signed_registration_survive_decoding() {
+        // A transparent pixel, two literal colours and a two-pixel solid run.
+        let data = [
+            42, 0, 0, 5, 0, 1, 255, 254, 0, 4, 0, 0x40, 0x21, 2, 7, 1, 3, 0,
+        ];
+        let descriptor = [0, 0, 0, 1, 0, 0, 0, 17, 0, 0, 0, 15];
+        let table = [255, 255, 255, 255, 0, 0, 0, 0];
+        let bank = decode_bank(&data, &descriptor, &table).unwrap();
+        assert!(bank[0].is_none());
+        let sprite = bank[1].as_ref().unwrap();
+        assert_eq!((sprite.width, sprite.height), (5, 1));
+        assert_eq!((sprite.x, sprite.y), (-2, 4));
+        assert_eq!(sprite.pixels, [TRANSPARENT, 2, 7, 3, 3]);
+        assert!(decode_bank(&data[..17], &descriptor, &table).is_err());
+        assert!(decode_bank(&data, &descriptor, &[0; 8]).is_err());
+    }
+
+    #[test]
+    fn nested_runs_can_repeat_a_whole_scanline() {
+        let shape = [
+            0, 4, 0, 3, 0, 0, 0, 0, 0x62, 0x61, 0x21, 1, 7, 0x60, 0xe0, 0,
+        ];
+        let sprite = decode_shape(&shape, &mut 12).unwrap();
+        assert_eq!(sprite.pixels, [1, 7].repeat(6));
+    }
+
+    #[test]
+    fn extended_counts_and_short_rows_preserve_transparency() {
+        let shape = [0, 34, 0, 2, 0, 0, 0, 0, 0x5f, 1, 0x20, 7, 0x81, 4, 0];
+        let sprite = decode_shape(&shape, &mut 68).unwrap();
+        assert_eq!(&sprite.pixels[..33], &[TRANSPARENT; 33]);
+        assert_eq!(&sprite.pixels[33..37], &[7, 4, 4, TRANSPARENT]);
+    }
+
+    #[test]
+    fn malformed_runs_cannot_loop_forever_or_cross_shape_bounds() {
+        for commands in [
+            &[0x61, 0x60, 0][..],
+            &[0x60, 0],
+            &[0x61, 0],
+            &[0x21, 2],
+            &[2, 7, 0],
+            &[0x81, 5, 0],
+        ] {
+            let mut shape = vec![0, 2, 0, 1, 0, 0, 0, 0];
+            shape.extend(commands);
+            assert!(decode_shape(&shape, &mut 2).is_err());
+        }
+    }
+}
