@@ -352,12 +352,13 @@ impl Session {
             Mode::Cinema(_) | Mode::EnterName => {
                 self.cinema.render(data, screen);
                 if self.cinema.show_scores() {
+                    let clip = self.cinema.picture_clip();
                     for (i, score) in self.scores.visible().iter().enumerate() {
                         let time = format!("{:>2}:{:02}", score.minutes, score.seconds);
+                        let time_x = 495 - data.font.width(&time);
                         let y = 190 + i as i16 * 20;
-                        data.font.draw(screen, 145, y, &score.name, 0);
-                        data.font
-                            .draw(screen, 495 - data.font.width(&time), y, &time, 0);
+                        data.font.draw_clipped(screen, 145, y, &score.name, 0, clip);
+                        data.font.draw_clipped(screen, time_x, y, &time, 0, clip);
                     }
                 }
                 if self.mode == Mode::EnterName {

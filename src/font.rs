@@ -2,7 +2,8 @@
 use crate::{
     data::GameData,
     game::{Game, Status},
-    screen::{HEIGHT, Screen, WIDTH},
+    occlusion::Clip,
+    screen::{FULL, Screen, WIDTH},
     timing::Clock,
 };
 
@@ -128,27 +129,41 @@ impl Font {
     }
 
     pub fn draw(&self, screen: &mut Screen, x: i16, baseline: i16, text: &str, colour: u8) {
+        self.draw_clipped(screen, x, baseline, text, colour, FULL);
+    }
+
+    pub(crate) fn draw_clipped(
+        &self,
+        screen: &mut Screen,
+        x: i16,
+        baseline: i16,
+        text: &str,
+        colour: u8,
+        clip: Clip,
+    ) {
         if self.stride == 0 {
             return;
         }
+        let rows = i32::from(clip.top.max(0))..i32::from(clip.bottom.min(FULL.bottom));
+        let cols = i32::from(clip.left.max(0))..i32::from(clip.right.min(FULL.right));
         let mut pen = i32::from(x);
         let top = i32::from(baseline) - i32::from(self.ascent);
         for c in text.chars() {
             let glyph = self.glyph(c);
             let left = pen.saturating_add(i32::from(glyph.offset));
             pen = pen.saturating_add(i32::from(glyph.advance));
-            if left >= WIDTH as i32 || left + glyph.width as i32 <= 0 {
+            if left >= cols.end || left + glyph.width as i32 <= cols.start {
                 continue;
             }
             for (row, bits) in self.bitmap.chunks_exact(self.stride).enumerate() {
                 let y = top + row as i32;
-                if !(0..HEIGHT as i32).contains(&y) {
+                if !rows.contains(&y) {
                     continue;
                 }
                 for col in 0..glyph.width {
                     let x = left + col as i32;
                     let bit = glyph.start + col;
-                    if (0..WIDTH as i32).contains(&x) && bits[bit / 8] & (0x80 >> (bit % 8)) != 0 {
+                    if cols.contains(&x) && bits[bit / 8] & (0x80 >> (bit % 8)) != 0 {
                         screen.pixels[y as usize * WIDTH + x as usize] = colour;
                     }
                 }
@@ -289,7 +304,7 @@ impl Hud {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data::fixture;
+    use crate::{data::fixture, screen::HEIGHT};
 
     fn strike() -> Vec<u8> {
         // A straddles a byte boundary. B is absent and uses the missing glyph.
@@ -313,6 +328,18 @@ mod tests {
         font.draw(&mut screen, 1, 2, "aB", 9);
         assert_eq!(screen.pixels[..6], [9, 9, 1, 1, 1, 1]);
         assert_eq!(screen.pixels[WIDTH..WIDTH + 6], [1, 9, 1, 1, 1, 9]);
+    }
+
+    #[test]
+    fn a_wipe_can_reveal_part_of_a_letter() {
+        let mut screen = Screen::new([[0; 3]; 256]);
+        let font = Font::decode(&strike()).unwrap();
+        let clip = Clip { bottom: 1, ..FULL };
+        font.draw_clipped(&mut screen, 1, 2, "A", 9, clip);
+        assert_eq!(screen.pixels[..2], [9, 9]);
+        assert_eq!(screen.pixels[WIDTH..WIDTH + 2], [1, 1]);
+        font.draw_clipped(&mut screen, 1, 2, "A", 9, FULL);
+        assert_eq!(screen.pixels[WIDTH..WIDTH + 2], [1, 9]);
     }
 
     #[test]

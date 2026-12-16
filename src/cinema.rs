@@ -5,6 +5,7 @@
 use crate::{
     data::GameData,
     graphics::ColourCycle,
+    occlusion::Clip,
     screen::{FULL, Screen},
     sequence::{Animations, Command, Cursor, Frame},
 };
@@ -226,7 +227,23 @@ impl Cinema {
     /// The caller supplies the six saved names and times over this card.
     pub fn show_scores(&self) -> bool {
         self.picture == Picture::Scores
-            && (!matches!(self.effect, Effect::WipeDown) || self.ticks == 0)
+    }
+
+    // CODE 3, $0e8c draws the score text before the wipe starts. Reveal
+    // the same strip of the card and the lettering on each TickCount tick.
+    pub(crate) fn picture_clip(&self) -> Clip {
+        let elapsed = i16::from(self.effect.duration().saturating_sub(self.ticks));
+        match self.effect {
+            Effect::WipeAcross => Clip {
+                right: elapsed * 8,
+                ..FULL
+            },
+            Effect::WipeDown => Clip {
+                bottom: elapsed * 4,
+                ..FULL
+            },
+            _ => FULL,
+        }
     }
 
     fn picture(&mut self, picture: Picture, effect: Effect) {
@@ -685,13 +702,7 @@ impl Cinema {
         }
         if matches!(self.effect, WipeAcross | WipeDown) {
             self.draw(data, screen, self.previous, FULL);
-            let mut clip = FULL;
-            if matches!(self.effect, WipeAcross) {
-                clip.right = i16::from(elapsed) * 8;
-            } else {
-                clip.bottom = i16::from(elapsed) * 4;
-            }
-            self.draw(data, screen, picture, clip);
+            self.draw(data, screen, picture, self.picture_clip());
         } else {
             self.draw(data, screen, picture, FULL);
         }
@@ -702,13 +713,7 @@ impl Cinema {
         }
     }
 
-    fn draw(
-        &self,
-        data: &GameData,
-        screen: &mut Screen,
-        picture: Picture,
-        clip: crate::occlusion::Clip,
-    ) {
+    fn draw(&self, data: &GameData, screen: &mut Screen, picture: Picture, clip: Clip) {
         use Picture::*;
         let colour = match picture {
             Prologue | Ultimatum => 23,
@@ -852,6 +857,24 @@ mod tests {
         }
         film.render(&data, &mut screen);
         assert!(screen.pixels.iter().all(|&pixel| pixel == 23));
+    }
+
+    #[test]
+    fn scores_follow_the_opening_wipe_and_appear_at_once_on_victory() {
+        let data = fixture(&[]);
+        let mut opening = Cinema::start(Scene::Opening);
+        opening.cue = 36;
+        for tick in 1..=100 {
+            opening.tick(&data, false).unwrap();
+            assert!(opening.show_scores());
+            assert_eq!(opening.picture_clip().bottom, tick * 4);
+        }
+
+        let mut victory = Cinema::start(Scene::Victory);
+        victory.cue = 11;
+        victory.tick(&data, false).unwrap();
+        assert!(victory.show_scores());
+        assert_eq!(victory.picture_clip(), FULL);
     }
 
     #[test]
