@@ -266,7 +266,6 @@ impl Environment {
                 tile.modifier = 1;
                 self.activate(pos, Motion::Loose);
             }
-            2 => self.spikes(level, pos, sounds),
             _ => {}
         }
     }
@@ -342,6 +341,7 @@ impl Environment {
         }
         if let Some(pos) = player {
             self.contact(level, pos, sounds);
+            self.spikes(level, pos, sounds);
         }
         if let Some((room, row)) = shake_row {
             self.shake(level, room, row);

@@ -2,7 +2,7 @@
 //! No window, audio device or wall clock is involved here.
 
 use crate::{
-    actor::{Actor, Event, Role, baseline},
+    actor::{Actor, Bounds, Event, Role, baseline},
     combat::Combat,
     control::{self, Controls, Input, State, column, position},
     data::{GameData, guard_bank},
@@ -358,12 +358,16 @@ impl Game {
         }
     }
 
-    fn traps(&mut self, data: &GameData, events: &mut Vec<Event>) -> Result<(), String> {
-        let p = &mut self.player;
-        let bounds = p.bounds(data, guard_bank(self.number));
-        for col in column(bounds.left)..=column(bounds.right) {
-            for row in p.row..=2 {
-                let Some(pos) = position(&self.level, p.room, col, row) else {
+    // Both actors can raise spikes. The Mac searches below their full
+    // silhouettes, including the first floor across a room boundary.
+    fn spikes(&mut self, room: u8, top: i8, bounds: Bounds, impaled: bool) {
+        let last = column(bounds.right);
+        if last < 0 {
+            return;
+        }
+        for col in column(bounds.left)..=last {
+            for row in top..=3 {
+                let Some(pos) = position(&self.level, room, col, row) else {
                     break;
                 };
                 let Some(tile) = self.level.tile(pos) else {
@@ -372,30 +376,46 @@ impl Game {
                 if tile.kind == 2 {
                     self.environment
                         .spikes(&mut self.level, pos, &mut self.sounds);
-                    if p.frame == 177 {
+                    if impaled {
                         self.level.tile_mut(pos).unwrap().modifier = 255;
                     }
                 }
-                if tile.kind == 18
-                    && tile.modifier & 127 == 2
-                    && bounds.hit_left() < 65 + 14 * col
-                    && bounds.hit_right() > 64 + 14 * col
-                    && row == p.row
-                    && pos.room == p.room
-                {
-                    self.level.tile_mut(pos).unwrap().modifier |= 128;
-                    p.hp = 0;
-                    p.x = 64 + col * 14 + p.facing() * 6;
-                    p.y = baseline(p.row);
-                    p.select(&data.animations, 54)?;
-                    p.animate(&data.animations, false, events)?;
-                    self.sounds.push(5046);
-                    break;
-                }
-                if control::floor(tile.kind) || tile.kind == 20 {
+                if control::floor(tile.kind) || pos.room != room {
                     break;
                 }
             }
+        }
+    }
+
+    fn player_traps(&mut self, data: &GameData, events: &mut Vec<Event>) -> Result<(), String> {
+        if let Some((_, bounds)) = self.physics.impact {
+            let p = &mut self.player;
+            for col in column(bounds.hit_left())..=column(bounds.hit_right()) + 1 {
+                let jaw = 64 + 14 * col;
+                if bounds.hit_left() <= jaw
+                    && bounds.hit_right() > jaw
+                    && let Some(pos) = position(&self.level, p.room, col, p.row)
+                    && let Some(tile) = self.level.tile_mut(pos)
+                    && tile.kind == 18
+                    && tile.modifier & 127 == 2
+                {
+                    tile.modifier |= 128;
+                    if p.room == pos.room && p.frame != 178 {
+                        p.hp = 0;
+                        p.x = jaw + p.facing() * 6;
+                        p.y = baseline(p.row);
+                        p.select(&data.animations, 54)?;
+                        p.animate(&data.animations, false, events)?;
+                        events.push(Event::Sound(5046));
+                    }
+                }
+            }
+            self.spikes(
+                self.player.room,
+                self.player.row,
+                bounds,
+                self.player.frame == 177,
+            );
         }
         Ok(())
     }
@@ -507,8 +527,10 @@ impl Game {
             self.environment.hold_plate(&mut self.level, pos);
         }
         for event in events {
-            if let Event::Sound(id) = event {
-                self.sounds.push(id);
+            match event {
+                Event::Sound(id) => self.sounds.push(id),
+                Event::Chomped(pos) => self.mark_chomper(pos),
+                _ => {}
             }
         }
         // The campaign clock stops on death, but the message countdown
@@ -520,6 +542,12 @@ impl Game {
             }
         }
         Ok(())
+    }
+
+    fn mark_chomper(&mut self, pos: Position) {
+        if let Some(tile) = self.level.tile_mut(pos) {
+            tile.modifier |= 128;
+        }
     }
 
     pub fn step_with_audio(
@@ -605,9 +633,12 @@ impl Game {
             self.controls.caught();
         }
         let contact = self.physics.contact;
+        self.player_traps(data, &mut events)?;
         let guard_world = Terrain {
+            data,
+            level: &self.level,
+            guard_bank: guard_bank(self.number),
             floating: false,
-            ..world
         };
         self.combat
             .tick(&guard_world, &mut self.player, &mut events)?;
@@ -616,11 +647,22 @@ impl Game {
             self.kills = self.kills.saturating_add(1);
         }
         let guard_contact = self.combat.floor_contact();
+        if let Some((_, bounds)) = self.combat.impact()
+            && let Some(foe) = self.combat.foe()
+        {
+            self.spikes(foe.room, foe.row, bounds, foe.frame == 177);
+        }
         if self.room_delay == 0 {
+            let world = Terrain {
+                data,
+                level: &self.level,
+                guard_bank: guard_bank(self.number),
+                floating: false,
+            };
             let room = self.player.room;
             self.physics.transition(&world, &mut self.player);
             if self.player.room != room {
-                self.combat.enter(&guard_world, &self.player)?;
+                self.combat.enter(&world, &self.player)?;
                 self.room_delay = 2;
             }
         } else {
@@ -635,7 +677,6 @@ impl Game {
             self.environment
                 .contact(&mut self.level, pos, &mut self.sounds);
         }
-        self.traps(data, &mut events)?;
         let pos = Position {
             room: self.player.room,
             tile: self.player.row.clamp(0, 2) as u8 * 10,
@@ -644,6 +685,7 @@ impl Game {
         for event in events {
             match event {
                 Event::Sound(id) => self.sounds.push(id),
+                Event::Chomped(pos) => self.mark_chomper(pos),
                 Event::Noise => {}
                 Event::UseItem => self.consume(),
                 Event::Shake(room, row) => self.environment.shake(&mut self.level, room, row),
@@ -706,6 +748,46 @@ impl Game {
 mod tests {
     use super::*;
     use crate::data::fixture;
+
+    #[test]
+    fn spikes_react_across_the_lower_room_edge_until_a_floor_intervenes() {
+        let data = fixture(&[102]);
+        let mut game = Game::new(&data).unwrap();
+        let mut bytes = vec![0; 2304];
+        bytes[1955] = 2;
+        bytes[30..32].fill(2);
+        bytes[21] = 1;
+        bytes[2112..2115].copy_from_slice(&[1, 4, 255]);
+        bytes[2136..2160].fill(30);
+        game.level = Level::parse(&bytes).unwrap();
+        game.spikes(
+            1,
+            2,
+            Bounds {
+                left: 75,
+                right: 81,
+                ..Bounds::default()
+            },
+            false,
+        );
+        assert_eq!(game.sounds, [5049]);
+        game.environment
+            .tick(&mut game.level, None, None, &mut game.sounds);
+        assert_eq!(
+            game.level
+                .tile(Position { room: 2, tile: 0 })
+                .unwrap()
+                .modifier,
+            1
+        );
+        assert_eq!(
+            game.level
+                .tile(Position { room: 2, tile: 1 })
+                .unwrap()
+                .modifier,
+            0
+        );
+    }
 
     #[test]
     fn a_parry_clangs_once_and_the_last_hit_precedes_the_victory_cue() {

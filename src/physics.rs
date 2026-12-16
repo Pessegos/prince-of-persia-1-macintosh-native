@@ -16,6 +16,7 @@ const WALL: Tile = Tile {
 #[derive(Clone, Debug, Default)]
 pub struct Physics {
     previous: Option<Bounds>,
+    pub(crate) impact: Option<(i16, Bounds)>,
     pub(crate) contact: Option<Position>,
     screamed: bool,
 }
@@ -287,6 +288,7 @@ impl Physics {
         // CODE 3 computes the foot column before a landing, wall impact
         // or sword hit can advance the actor to a second pose.
         let col = world.col(actor);
+        self.impact = Some((col, bounds));
         let supported = supported_pose(actor, animations);
         // The Mac keeps the pre-impact bounds for the wall check below.
         if guard.is_some_and(|foe| crate::combat::blocks_path(actor, foe)) {

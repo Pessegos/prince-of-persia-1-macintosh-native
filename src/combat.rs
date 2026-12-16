@@ -2,7 +2,7 @@
 //! Guard decisions use his new pose, then both attacks resolve together.
 
 use crate::{
-    actor::{Actor, Event, Role, baseline},
+    actor::{Actor, Bounds, Event, Role, baseline},
     control::{Input, Opponent, column, edge_distance, floor, position},
     environment::{self, Environment},
     level::{Level, Position, ROOMS, Tile},
@@ -95,6 +95,10 @@ impl Combat {
 
     pub(crate) fn floor_contact(&self) -> Option<Position> {
         self.current.as_ref()?.physics.contact
+    }
+
+    pub(crate) fn impact(&self) -> Option<(i16, Bounds)> {
+        self.current.as_ref()?.physics.impact
     }
 
     pub(crate) fn blocker(&self) -> Option<&Actor> {
@@ -310,7 +314,11 @@ impl Combat {
         duel.player_was_armed = player.sword;
         let guard = &duel.guard;
         duel.sight = sight(world, player, guard);
-        (has_sword && duel.sight == Sight::Clear).then(|| Opponent {
+        // CODE 4, $0d24. A loose floor obstructs sight but still permits
+        // footwork when the Prince is standing on it with his sword out.
+        let loose = player.sword
+            && tile(world, player, column(player.foot(&world.data.animations))).kind == 11;
+        (has_sword && (duel.sight == Sight::Clear || loose)).then(|| Opponent {
             distance: distance(player, guard),
             frame: guard.frame,
         })
@@ -365,6 +373,20 @@ impl Combat {
         }
         duel.physics
             .advance(world, &mut duel.guard, false, events)?;
+        let guard = &mut duel.guard;
+        if let Some((col, bounds)) = duel.physics.impact
+            && let Some(pos) = guard_chomper(world.level, guard, col, bounds)
+        {
+            events.push(Event::Chomped(pos));
+            if guard.frame != 178 && guard.room == pos.room {
+                guard.x = 64 + 14 * i16::from(pos.tile % 10) + 7 * guard.facing();
+                guard.y = baseline(guard.row);
+                guard.hp = 0;
+                events.push(Event::Sound(5046));
+                guard.select(&world.data.animations, 54)?;
+                guard.animate(&world.data.animations, false, events)?;
+            }
+        }
         if duel.guard.y >= 211 {
             if duel.guard.role == Role::Skeleton
                 && world
@@ -427,6 +449,26 @@ fn tile(world: &Terrain<'_>, actor: &Actor, col: i16) -> Tile {
             flags: 0,
             modifier: 0,
         })
+}
+
+/// CODE 4, $1962. Unlike the Prince, a guard only checks these two
+/// columns. The jaw is at the left edge of its tile.
+fn guard_chomper(level: &Level, guard: &Actor, foot_col: i16, bounds: Bounds) -> Option<Position> {
+    for col in [foot_col, foot_col + 1] {
+        let Some(pos) = position(level, guard.room, col, guard.row) else {
+            continue;
+        };
+        let jaw = 64 + 14 * i16::from(pos.tile % 10);
+        if bounds.hit_left() <= jaw
+            && bounds.hit_right() > jaw
+            && level
+                .tile(pos)
+                .is_some_and(|t| t.kind == 18 && t.modifier & 127 == 2)
+        {
+            return Some(pos);
+        }
+    }
+    None
 }
 
 fn sight(world: &Terrain<'_>, player: &Actor, guard: &Actor) -> Sight {
@@ -806,6 +848,77 @@ mod tests {
         );
         combat.sync(&mut environment);
         assert_eq!(environment.seed, expected);
+    }
+
+    #[test]
+    fn a_guard_can_be_caught_by_the_next_chomper_while_retreating() {
+        let data = crate::data::fixture(&[15]);
+        let mut level = data.levels[1].clone();
+        let cursor = data.animations.start(7).unwrap();
+        let pos = Position { room: 1, tile: 7 };
+        let guard = Actor::new(Role::Guard, pos, true, 4, cursor);
+        let bounds = Bounds {
+            left: 151,
+            right: 163,
+            ..Bounds::default()
+        };
+        level.tile_mut(pos).unwrap().kind = 18;
+        for phase in [2, 130] {
+            level.tile_mut(pos).unwrap().modifier = phase;
+            assert_eq!(guard_chomper(&level, &guard, 6, bounds), Some(pos));
+            assert_eq!(guard_chomper(&level, &guard, 7, bounds), Some(pos));
+            assert_eq!(guard_chomper(&level, &guard, 8, bounds), None);
+            assert_eq!(
+                guard_chomper(
+                    &level,
+                    &guard,
+                    7,
+                    Bounds {
+                        right: 162,
+                        ..bounds
+                    }
+                ),
+                None
+            );
+            assert_eq!(
+                guard_chomper(
+                    &level,
+                    &guard,
+                    7,
+                    Bounds {
+                        left: 163,
+                        ..bounds
+                    }
+                ),
+                None
+            );
+        }
+        level.tile_mut(pos).unwrap().modifier = 3;
+        assert_eq!(guard_chomper(&level, &guard, 7, bounds), None);
+    }
+
+    #[test]
+    fn a_loose_slab_at_the_princes_feet_allows_sword_controls() {
+        let data = crate::data::fixture(&[15]);
+        let mut level = data.levels[1].clone();
+        let cursor = data.animations.start(7).unwrap();
+        let pos = Position { room: 1, tile: 12 };
+        let mut player = Actor::new(Role::Prince, pos, false, 3, cursor);
+        player.frame = 158;
+        let guard = Actor::new(Role::Guard, Position { room: 1, tile: 14 }, true, 3, cursor);
+        let mut combat = Combat::new(&level, 6);
+        combat.current = Some(Duel::shadow(guard));
+        level.tile_mut(pos).unwrap().kind = 11;
+        let world = Terrain {
+            data: &data,
+            level: &level,
+            guard_bank: 1750,
+            floating: false,
+        };
+        assert!(combat.prepare(&world, &player, true).is_none());
+        player.sword = true;
+        assert!(combat.prepare(&world, &player, true).is_some());
+        assert!(combat.blocker().is_none());
     }
 
     #[test]

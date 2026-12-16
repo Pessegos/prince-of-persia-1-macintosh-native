@@ -80,6 +80,7 @@ pub enum Event {
     Sound(i16),
     /// Alert a nearby guard without playing a sound sample.
     Noise,
+    Chomped(Position),
     Shake(u8, i8),
     UseItem,
     NextLevel,
