@@ -33,6 +33,61 @@ use crate::{
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const SAMPLES_PER_TICK: usize = RATE as usize / 60;
+const SHORT_TICK: usize = SAMPLES_PER_TICK - SAMPLES_PER_TICK / 100;
+
+/// The sound card and the 60 Hz clock drift apart by a few parts per
+/// million, and a stalled device leaves a backlog behind. Either delays the
+/// sound until it trails the picture by more than a step. When the queue
+/// never fell below one tick in the last two seconds, the surplus is plain
+/// delay: play the next two seconds one percent faster.
+#[derive(Default)]
+struct Backlog {
+    lowest: Option<usize>,
+    ticks: u32,
+    trim: bool,
+}
+
+impl Backlog {
+    const WINDOW: u32 = 120;
+    const LIMIT: usize = RATE as usize / 10;
+
+    /// Given the queue in samples: whether to shorten the next tick, or
+    /// None to drop it when the queue is full.
+    fn admit(&mut self, queued: usize) -> Option<bool> {
+        self.lowest = Some(self.lowest.map_or(queued, |low| low.min(queued)));
+        self.ticks += 1;
+        if self.ticks == Self::WINDOW {
+            self.trim = self.lowest > Some(SAMPLES_PER_TICK);
+            self.lowest = None;
+            self.ticks = 0;
+        }
+        (queued < Self::LIMIT).then_some(self.trim)
+    }
+
+    fn queue(
+        &mut self,
+        stream: &AudioStreamOwner,
+        samples: &[f32; SAMPLES_PER_TICK],
+    ) -> Result<()> {
+        let queued = usize::try_from(stream.queued_bytes()?).unwrap_or(0) / 4;
+        match self.admit(queued) {
+            Some(false) => stream.put_data_f32(samples)?,
+            Some(true) => stream.put_data_f32(&shorten(samples))?,
+            None => (),
+        }
+        Ok(())
+    }
+}
+
+fn shorten(samples: &[f32; SAMPLES_PER_TICK]) -> [f32; SHORT_TICK] {
+    let step = (SAMPLES_PER_TICK - 1) as f32 / (SHORT_TICK - 1) as f32;
+    std::array::from_fn(|i| {
+        let at = i as f32 * step;
+        let index = (at as usize).min(SAMPLES_PER_TICK - 2);
+        let fraction = at - index as f32;
+        samples[index] + (samples[index + 1] - samples[index]) * fraction
+    })
+}
 
 pub fn launch(dir: &Path, image: Option<&Path>, smoke: bool) -> std::result::Result<(), String> {
     run(dir, image, smoke).map_err(|error| {
@@ -218,6 +273,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     }
     let start = Instant::now();
     let mut last = 0;
+    let mut backlog = Backlog::default();
     let mut smoke_ticks = 0;
     let mut has_audio = false;
     loop {
@@ -435,10 +491,8 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 if smoke {
                     has_audio |= samples.iter().any(|&v| v != 0.0);
                 }
-                if let Some(stream) = &stream
-                    && stream.queued_bytes()? < (RATE / 10 * 4) as i32
-                {
-                    stream.put_data_f32(&samples)?;
+                if let Some(stream) = &stream {
+                    backlog.queue(stream, &samples)?;
                 }
                 if smoke {
                     smoke_ticks += 1;
@@ -551,6 +605,42 @@ fn logical_point(size: (u32, u32), x: f32, y: f32) -> (i16, i16) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_lasting_surplus_shortens_the_sound() {
+        let mut backlog = Backlog::default();
+        for tick in 1..=240 {
+            // A device that takes large blocks empties the queue now and then.
+            let queued = if tick % 7 == 0 { 100 } else { 2400 };
+            assert_eq!(backlog.admit(queued), Some(false));
+        }
+        for _ in 1..120 {
+            assert_eq!(backlog.admit(1000), Some(false));
+        }
+        assert_eq!(backlog.admit(1000), Some(true));
+        for _ in 0..120 {
+            assert_eq!(backlog.admit(1600), Some(true));
+        }
+        assert_eq!(backlog.admit(4800), None);
+        for _ in 1..120 {
+            backlog.admit(500);
+        }
+        assert_eq!(backlog.admit(500), Some(false));
+    }
+
+    #[test]
+    fn a_shortened_tick_keeps_its_ends_and_its_shape() {
+        let samples = std::array::from_fn(|i| i as f32);
+        let short = shorten(&samples);
+        assert_eq!(short.len(), 792);
+        assert_eq!(short[0], 0.0);
+        assert!((short[791] - 799.0).abs() < 1e-3);
+        assert!(
+            short
+                .windows(2)
+                .all(|w| (w[1] - w[0] - 799.0 / 791.0).abs() < 1e-3)
+        );
+    }
+
     #[test]
     fn file_shortcuts_leave_the_diagonal_jump_key_available() {
         let control = Mod::LCTRLMOD;
