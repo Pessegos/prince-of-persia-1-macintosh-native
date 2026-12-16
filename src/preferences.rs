@@ -16,6 +16,8 @@ pub struct Preferences {
     pub controller: bool,
     /// Master, music and sound volumes in percent of the recorded level.
     pub volumes: [u8; 3],
+    /// The F3 map shows every room's number.
+    pub room_numbers: bool,
     /// Lines this version does not know, kept for a later one.
     other: Vec<(String, String)>,
 }
@@ -28,6 +30,7 @@ impl Default for Preferences {
             muted: false,
             controller: true,
             volumes: [100; 3],
+            room_numbers: false,
             other: Vec::new(),
         }
     }
@@ -53,6 +56,7 @@ impl Preferences {
                 "manual challenge" => flag(&mut prefs.challenge),
                 "muted" => flag(&mut prefs.muted),
                 "controller" => flag(&mut prefs.controller),
+                "map room numbers" => flag(&mut prefs.room_numbers),
                 "volume" | "music volume" | "sound volume" => {
                     let slot = match key {
                         "volume" => 0,
@@ -79,11 +83,12 @@ impl Preferences {
         let flag = |on: bool| if on { "on" } else { "off" };
         let [volume, music, sound] = self.volumes;
         let mut text = format!(
-            "fullscreen = {}\nmanual challenge = {}\ncontroller = {}\nmuted = {}\nvolume = {volume}\nmusic volume = {music}\nsound volume = {sound}\n",
+            "fullscreen = {}\nmanual challenge = {}\ncontroller = {}\nmuted = {}\nvolume = {volume}\nmusic volume = {music}\nsound volume = {sound}\nmap room numbers = {}\n",
             flag(self.fullscreen),
             flag(self.challenge),
             flag(self.controller),
             flag(self.muted),
+            flag(self.room_numbers),
         );
         for (key, value) in &self.other {
             text += &format!("{key} = {value}\n");
@@ -147,12 +152,13 @@ mod tests {
         prefs.challenge = false;
         prefs.volumes = [80, 0, 100];
         prefs.controller = false;
+        prefs.room_numbers = true;
         prefs.write(dir.path()).unwrap();
         let read = Preferences::read(dir.path()).unwrap();
         assert_eq!(read, prefs);
         assert_eq!(
             read.text(),
-            "fullscreen = on\nmanual challenge = off\ncontroller = off\nmuted = off\nvolume = 80\nmusic volume = 0\nsound volume = 100\nfuture = 3\n"
+            "fullscreen = on\nmanual challenge = off\ncontroller = off\nmuted = off\nvolume = 80\nmusic volume = 0\nsound volume = 100\nmap room numbers = on\nfuture = 3\n"
         );
     }
 

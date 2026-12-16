@@ -231,6 +231,25 @@ impl Pictures {
     }
 }
 
+/// An RGB picture at another size: averaged when smaller; when larger,
+/// first enlarged by whole pixels as the game window does, then brought
+/// down to the size by averaging, so no pixel is wider than the next.
+pub fn scale(source: &[u8], width: usize, height: usize, to_w: usize, to_h: usize) -> Vec<u8> {
+    if to_w <= width && to_h <= height {
+        return shrink(source, width, height, to_w, to_h);
+    }
+    let factor = to_w.div_ceil(width).max(to_h.div_ceil(height));
+    let (w, h) = (width * factor, height * factor);
+    let mut enlarged = vec![0; w * h * 3];
+    for (y, line) in enlarged.chunks_exact_mut(w * 3).enumerate() {
+        let row = &source[(y / factor) * width * 3..][..width * 3];
+        for (x, px) in line.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            px.copy_from_slice(&row[(x / factor) * 3..][..3]);
+        }
+    }
+    shrink(&enlarged, w, h, to_w, to_h)
+}
+
 /// Average blocks of pixels to make a smaller RGB picture.
 pub fn shrink(source: &[u8], width: usize, height: usize, to_w: usize, to_h: usize) -> Vec<u8> {
     let mut out = vec![0; to_w * to_h * 3];
@@ -347,5 +366,25 @@ mod tests {
         let source = [0, 0, 0, 255, 255, 255, 100, 100, 100, 100, 100, 100];
         assert_eq!(shrink(&source, 2, 2, 1, 1), vec![114, 114, 114]);
         assert_eq!(shrink(&source, 2, 2, 2, 2), source.to_vec());
+    }
+
+    #[test]
+    fn enlarging_keeps_whole_pixels() {
+        let source = [10, 10, 10, 200, 200, 200];
+        // Three times across: every source pixel becomes three equal ones.
+        let wide = scale(&source, 2, 1, 6, 3);
+        let row: Vec<u8> = wide[..18].to_vec();
+        assert_eq!(
+            row,
+            [
+                10, 10, 10, 10, 10, 10, 10, 10, 10, 200, 200, 200, 200, 200, 200, 200, 200, 200
+            ]
+        );
+        assert_eq!(&wide[18..36], &row[..]);
+        // A size between whole factors averages only at the one seam.
+        let odd = scale(&source, 2, 1, 5, 1);
+        assert_eq!(odd.len(), 15);
+        assert_eq!((odd[0], odd[3], odd[9], odd[12]), (10, 10, 200, 200));
+        assert_eq!(scale(&source, 2, 1, 1, 1), vec![105, 105, 105]);
     }
 }

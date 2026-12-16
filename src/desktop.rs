@@ -223,6 +223,8 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     let mut clean = pixels.clone();
     let mut present = |canvas: &mut sdl3::render::WindowCanvas, pixels: &[u8]| -> Result<()> {
         texture.update(None, pixels, WIDTH * 3)?;
+        // Full screen bars stay black whatever the map drew last.
+        canvas.set_draw_color(sdl3::pixels::Color::BLACK);
         canvas.clear();
         canvas.copy(&texture, None, None)?;
         if !canvas.present() {
@@ -373,6 +375,12 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     None => (),
                     Some(devmap::Action::Level(level)) => {
                         if let Err(e) = view.set_level(&data, level) {
+                            report(canvas.window(), &e);
+                        }
+                    }
+                    Some(devmap::Action::Numbers) => {
+                        prefs.room_numbers = view.numbers;
+                        if let Err(e) = prefs.write(dir) {
                             report(canvas.window(), &e);
                         }
                     }
@@ -544,7 +552,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                         notice = Some(screenshot(dir, picture));
                     } else if key == Keycode::F3 && !typing {
                         menu.close();
-                        match DevMap::open(&data, &session, map_level) {
+                        match DevMap::open(&data, &session, map_level, prefs.room_numbers) {
                             Ok(view) => {
                                 canvas.set_logical_size(
                                     0,
