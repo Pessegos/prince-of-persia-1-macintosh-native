@@ -1,0 +1,783 @@
+//! Movement decisions at the current animation frame, before the next
+//! sequence step. The keyboard has both held keys and buffered presses.
+
+use crate::level::{Level, Position, Tile};
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Input {
+    pub left: bool,
+    pub right: bool,
+    pub up: bool,
+    pub down: bool,
+    pub shift: bool,
+}
+
+pub struct State<'a> {
+    pub frame: u8,
+    pub action: u8,
+    pub left: bool,
+    pub x: i16,
+    pub y: i16,
+    pub foot_x: i16,
+    pub row: i8,
+    pub room: u8,
+    pub sword: bool,
+    pub exit_open: bool,
+    pub level: &'a Level,
+}
+
+pub fn column(foot_x: i16) -> i16 {
+    (foot_x - 65).div_euclid(14)
+}
+
+pub fn edge_distance(foot_x: i16, left: bool) -> i16 {
+    let offset = (foot_x - 65).rem_euclid(14);
+    if left { offset } else { 13 - offset }
+}
+
+pub fn floor(kind: u8) -> bool {
+    !matches!(kind, 0 | 9 | 12 | 20 | 26..=29)
+}
+
+pub fn grabbable(gap: Tile, ledge: Tile, left: bool) -> bool {
+    !floor(gap.kind)
+        && gap.kind != 20
+        && (gap.kind != 12 || left)
+        && floor(ledge.kind)
+        && (ledge.kind != 11 || ledge.modifier == 0)
+        && (ledge.kind != 7 || !left)
+}
+
+/// The Mac crosses horizontal links first, including on diagonal lookups.
+pub fn position(level: &Level, mut room: u8, mut column: i16, mut row: i8) -> Option<Position> {
+    while column < 0 {
+        room = level.room(room)?.left;
+        column += 10;
+    }
+    while column >= 10 {
+        room = level.room(room)?.right;
+        column -= 10;
+    }
+    while row < 0 {
+        room = level.room(room)?.up;
+        row += 3;
+    }
+    while row >= 3 {
+        room = level.room(room)?.down;
+        row -= 3;
+    }
+    level.room(room)?;
+    Some(Position {
+        room,
+        tile: row as u8 * 10 + column as u8,
+    })
+}
+
+impl State<'_> {
+    fn sign(&self) -> i16 {
+        if self.left { -1 } else { 1 }
+    }
+
+    fn tile(&self, col: i16, row: i8) -> Tile {
+        position(self.level, self.room, col, row)
+            .and_then(|pos| self.level.tile(pos))
+            .unwrap_or(Tile {
+                kind: 20,
+                flags: 0,
+                modifier: 0,
+            })
+    }
+
+    fn relative(&self, ahead: i16, above: i8) -> Tile {
+        self.tile(column(self.foot_x) + ahead * self.sign(), self.row - above)
+    }
+
+    fn distance(&self) -> i16 {
+        edge_distance(self.foot_x, self.left)
+    }
+
+    fn barrier(&self, col: i16, tile: Tile) -> Option<i16> {
+        // Distances are measured from the front of the current pose.
+        let (near, far) = match tile.kind {
+            4 if tile.modifier / 4 + 7 >= 43 => return None,
+            4 | 7 | 12 => (10, 0),
+            13 => (0, 10),
+            18 => (-1, 13),
+            20 => (0, 0),
+            _ => return None,
+        };
+        let start = 65 + 14 * col;
+        let front = self.x
+            + self.sign()
+                * match self.frame {
+                    51 => -1,
+                    52 => 1,
+                    _ => 0,
+                };
+        let gap = if self.left {
+            front - (start + 13 - far)
+        } else {
+            start + near - front
+        };
+        (gap >= 0).then_some(gap)
+    }
+
+    fn step_limit(&self) -> (i16, Limit) {
+        let col = column(self.foot_x);
+        let next = self.relative(1, 0);
+        let current = self.relative(0, 0);
+        let barrier = if let Some(distance) = self.barrier(col, current) {
+            Some((distance, current.kind))
+        } else if next.kind == 12 && !self.left {
+            return (self.distance(), Limit::Edge);
+        } else {
+            self.barrier(col + self.sign(), next)
+                .map(|d| (d, next.kind))
+        };
+        if let Some((distance, kind)) = barrier {
+            if distance < 14 {
+                return (distance, Limit::Wall(kind));
+            }
+        } else if !floor(next.kind)
+            || next.kind == 11
+            || (matches!(next.kind, 6 | 10 | 22) && self.distance() != 0)
+        {
+            return (self.distance(), Limit::Edge);
+        }
+        (11, Limit::Clear)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Limit {
+    Clear,
+    Wall(u8),
+    Edge,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Key {
+    #[default]
+    Free,
+    Pending,
+    Used,
+}
+
+impl Key {
+    fn update(&mut self, held: bool) {
+        // A release alone cannot cancel a press the animation hasn't used.
+        if *self == Self::Pending {
+            return;
+        }
+        if !held {
+            *self = Self::Free;
+        } else if *self == Self::Free {
+            *self = Self::Pending;
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct Keys {
+    forward: Key,
+    back: Key,
+    up: Key,
+    down: Key,
+    shift: Key,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Controls {
+    keys: Keys,
+    stepped: bool,
+    sheathed: bool,
+    /// Set when the Prince has a sword and an opponent is in sight.
+    pub opponent: Option<Opponent>,
+    /// Adjustment in world coordinates before the next animation frame.
+    pub offset_x: i16,
+    pub face_left: bool,
+    pub pickup: Option<Position>,
+    /// Against an incoming frame 153, advance the parry once immediately.
+    pub quick_parry: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Opponent {
+    /// Signed distance along the Prince's facing direction, including the
+    /// extra 13 units when approaching an opponent facing the other way.
+    pub distance: i16,
+    pub frame: u8,
+}
+
+impl Controls {
+    pub fn decide(&mut self, state: &State<'_>, mut input: Input) -> Option<u8> {
+        self.offset_x = 0;
+        self.face_left = false;
+        self.pickup = None;
+        self.quick_parry = false;
+        if input.left && input.right {
+            input.left = false;
+            input.right = false;
+        }
+        if input.up && input.down {
+            input.up = false;
+            input.down = false;
+        }
+        self.keys.forward.update(input.left);
+        self.keys.back.update(input.right);
+        self.keys.up.update(input.up);
+        self.keys.down.update(input.down);
+        self.keys.shift.update(input.shift);
+
+        // The game evaluates controls facing left and restores the physical
+        // key order before saving the latches for the next tick.
+        if !state.left {
+            std::mem::swap(&mut self.keys.forward, &mut self.keys.back);
+            std::mem::swap(&mut input.left, &mut input.right);
+        }
+        let choice = self.select(state, input);
+        if !state.left {
+            std::mem::swap(&mut self.keys.forward, &mut self.keys.back);
+        }
+        choice
+    }
+
+    fn select(&mut self, s: &State<'_>, held: Input) -> Option<u8> {
+        if matches!(s.action, 4 | 5) {
+            self.keys = Keys::default();
+            return None;
+        }
+        if s.sword {
+            return self.fight(s);
+        }
+        match s.frame {
+            15 | 50..=52 => self.standing(s, held),
+            48 if held.left && !held.shift && !held.up => Some(43),
+            0..=3 if held.left && held.up => self.jump(),
+            67..=69 if held.left || self.keys.forward == Key::Pending => self.jump(),
+            4..=14 => self.running(s, held),
+            87..=99 => self.hanging(s, held),
+            109 => {
+                if self.keys.shift == Key::Pending
+                    && let Some(seq) = self.collect(s)
+                {
+                    return Some(seq);
+                }
+                if !held.down {
+                    return Some(49);
+                }
+                if self.keys.forward == Key::Pending {
+                    self.keys.forward = Key::Used;
+                    return Some(79);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn standing(&mut self, s: &State<'_>, held: Input) -> Option<u8> {
+        if held.shift
+            && self.keys.shift == Key::Pending
+            && let Some(seq) = self.collect(s)
+        {
+            return Some(seq);
+        }
+        if self.opponent.is_none() {
+            self.sheathed = false;
+        }
+        if let Some(enemy) = self.opponent
+            && (!self.sheathed || held.shift)
+            && (-10..90).contains(&enemy.distance)
+        {
+            if (-6..0).contains(&enemy.distance) {
+                self.keys = Keys {
+                    back: Key::Used,
+                    ..Keys::default()
+                };
+                return Some(if s.distance() >= 2 { 89 } else { 5 });
+            }
+            self.keys = Keys {
+                forward: Key::Used,
+                shift: Key::Used,
+                ..Keys::default()
+            };
+            self.sheathed = false;
+            return Some(55);
+        }
+        if self.keys.forward == Key::Pending && !held.shift {
+            if self.keys.up == Key::Pending {
+                return self.jump();
+            }
+            return self.run(s);
+        }
+        if self.keys.back == Key::Pending {
+            self.keys = Keys {
+                back: Key::Used,
+                ..Keys::default()
+            };
+            return Some(5);
+        }
+        if self.keys.up == Key::Pending {
+            if s.exit_open && s.room != s.level.start.room {
+                for ahead in [0, -1, 1] {
+                    if s.relative(ahead, 0).kind == 16 {
+                        let col = column(s.foot_x) + ahead * s.sign();
+                        self.offset_x = 68 + 14 * col - s.x;
+                        self.face_left = true;
+                        return Some(70);
+                    }
+                }
+            }
+            if held.left {
+                return self.jump();
+            }
+            return Some(self.vertical(s));
+        }
+        if self.keys.down == Key::Pending {
+            return self.duck(s);
+        }
+        if held.left {
+            if !held.shift {
+                return self.run(s);
+            }
+            if self.keys.forward == Key::Pending {
+                return Some(self.step(s));
+            }
+        }
+        None
+    }
+
+    fn run(&mut self, s: &State<'_>) -> Option<u8> {
+        let (distance, limit) = s.step_limit();
+        if let Limit::Wall(kind) = limit
+            && kind != 18
+            && distance < 8
+        {
+            return (self.keys.forward == Key::Pending).then(|| self.step(s));
+        }
+        Some(1)
+    }
+
+    fn step(&mut self, s: &State<'_>) -> u8 {
+        self.keys.forward = Key::Used;
+        self.keys.shift = Key::Used;
+        let (distance, limit) = s.step_limit();
+        if distance != 0 {
+            self.stepped = true;
+            return 28 + distance as u8;
+        }
+        if limit == Limit::Edge && self.stepped {
+            self.stepped = false;
+            return 44;
+        }
+        39
+    }
+
+    fn jump(&mut self) -> Option<u8> {
+        self.keys.forward = Key::Used;
+        self.keys.up = Key::Used;
+        Some(3)
+    }
+
+    fn running(&mut self, s: &State<'_>, held: Input) -> Option<u8> {
+        if !held.left && !held.right && matches!(s.frame, 7 | 11) {
+            self.keys = Keys {
+                forward: Key::Used,
+                ..Keys::default()
+            };
+            return Some(13);
+        }
+        if held.right {
+            self.keys = Keys {
+                back: Key::Used,
+                ..Keys::default()
+            };
+            return Some(6);
+        }
+        if held.up {
+            if self.keys.up != Key::Pending || s.frame < 7 {
+                return None;
+            }
+            // Look two tiles ahead. Early requests remain pending until a
+            // take-off position is in reach of the running jump sequence.
+            let probe = s.x + 4 * s.sign();
+            for ahead in 1..=2 {
+                let tile = s.tile(column(probe) + s.sign() * ahead, s.row);
+                if tile.kind == 2 || !floor(tile.kind) {
+                    let delta = edge_distance(probe, s.left) + 14 * (ahead - 2);
+                    if delta >= 2 {
+                        return None;
+                    }
+                    self.offset_x = (4 + if delta < -8 { -3 } else { delta }) * s.sign();
+                    break;
+                }
+            }
+            self.keys = Keys {
+                up: Key::Used,
+                ..Keys::default()
+            };
+            return Some(4);
+        }
+        if self.keys.down == Key::Pending {
+            self.keys.down = Key::Used;
+            return Some(26);
+        }
+        None
+    }
+}
+
+impl Controls {
+    fn duck(&mut self, s: &State<'_>) -> Option<u8> {
+        self.keys.down = Key::Used;
+        let distance = s.distance();
+        if !floor(s.relative(1, 0).kind) && distance < 3 {
+            self.offset_x = 5 * s.sign();
+            return None;
+        }
+        let here = s.relative(0, 0);
+        if distance >= 8
+            && grabbable(s.relative(-1, 0), here, s.left)
+            && !(s.left && here.kind == 4 && here.modifier < 24)
+        {
+            self.offset_x = (distance - 9) * s.sign();
+            return Some(68);
+        }
+        self.keys = Keys {
+            down: Key::Used,
+            ..Keys::default()
+        };
+        Some(50)
+    }
+
+    fn collect(&mut self, s: &State<'_>) -> Option<u8> {
+        let col = column(s.foot_x);
+        let mut target = col + s.sign();
+        if matches!(s.relative(0, 0).kind, 10 | 22) {
+            if !floor(s.relative(-1, 0).kind) {
+                return None;
+            }
+            self.offset_x = -14 * s.sign();
+            target = col;
+        }
+        let item = s.tile(target, s.row);
+        if !matches!(item.kind, 10 | 22) {
+            return None;
+        }
+        if s.frame != 109 {
+            if s.distance() > 0 {
+                self.offset_x += s.distance() * s.sign();
+            }
+            if !s.left {
+                self.offset_x -= if item.kind == 10 { 1 } else { 2 };
+            }
+            self.keys = Keys {
+                down: Key::Used,
+                ..Keys::default()
+            };
+            return Some(50);
+        }
+        self.keys.shift = Key::Used;
+        self.pickup = position(s.level, s.room, target, s.row);
+        Some(if item.kind == 22 { 91 } else { 78 })
+    }
+
+    fn vertical(&mut self, s: &State<'_>) -> u8 {
+        self.keys = Keys {
+            up: Key::Used,
+            ..Keys::default()
+        };
+        let above = s.relative(0, 1);
+        let distance = s.distance();
+        if grabbable(above, s.relative(1, 1), s.left) {
+            if distance < 4 && s.step_limit().1 == Limit::Edge {
+                self.offset_x = distance * s.sign();
+                return 8;
+            }
+            self.offset_x = (distance - 4) * s.sign();
+            return 24;
+        }
+        if distance >= 6 && grabbable(s.relative(-1, 1), above, s.left) {
+            if !floor(s.relative(-1, 0).kind) {
+                self.offset_x = (distance - 10) * s.sign();
+                return 16;
+            }
+            self.offset_x = (distance - 18) * s.sign();
+            return 24;
+        }
+        let (limit, kind) = s.step_limit();
+        if matches!(kind, Limit::Wall(_)) && limit < 4 {
+            self.offset_x = (limit - 3) * s.sign();
+        }
+        let head = (s.foot_x + self.offset_x - 64).div_euclid(14);
+        let ceiling = s.tile(head, s.row - 1);
+        if floor(ceiling.kind) || ceiling.kind == 20 {
+            14
+        } else {
+            28
+        }
+    }
+
+    fn hanging(&mut self, s: &State<'_>, held: Input) -> Option<u8> {
+        let ledge = s.relative(0, 1);
+        if held.up {
+            self.keys = Keys {
+                shift: Key::Used,
+                up: Key::Used,
+                ..Keys::default()
+            };
+            return Some(
+                if (!s.left && matches!(ledge.kind, 13 | 18))
+                    || (s.left && ledge.kind == 4 && ledge.modifier < 24)
+                {
+                    73
+                } else {
+                    10
+                },
+            );
+        }
+        let here = s.relative(0, 0);
+        let blocked = here.kind == 20 || (s.left && matches!(here.kind, 7 | 12));
+        if held.shift {
+            if s.action != 6 && blocked {
+                return Some(25);
+            }
+            if floor(ledge.kind) {
+                return None;
+            }
+        }
+        self.keys = Keys {
+            down: Key::Used,
+            ..Keys::default()
+        };
+        if !floor(here.kind) && !floor(s.relative(-1, 0).kind) {
+            return Some(23);
+        }
+        if blocked {
+            self.offset_x = -7 * s.sign();
+        }
+        Some(11)
+    }
+
+    fn fight(&mut self, s: &State<'_>) -> Option<u8> {
+        if s.action >= 2 {
+            return None;
+        }
+        let enemy = match self.opponent {
+            Some(enemy) if enemy.distance < 90 => enemy,
+            _ => return (s.frame == 171).then_some(92),
+        };
+        if enemy.distance < -4 {
+            return Some(60);
+        }
+        if self.keys.shift == Key::Pending {
+            let attack = match s.frame {
+                157 | 158 | 170 | 171 | 165 => Some(75),
+                150 | 161 => Some(66),
+                _ => None,
+            };
+            if attack.is_some() {
+                self.keys.shift = Key::Used;
+                return attack;
+            }
+        } else if s.frame == 161 {
+            return Some(57);
+        }
+        let ready = matches!(s.frame, 158 | 170 | 171);
+        if self.keys.down == Key::Pending && ready {
+            self.keys.down = Key::Used;
+            self.sheathed = true;
+            return Some(93);
+        }
+        if self.keys.up == Key::Pending {
+            if s.frame == 167 {
+                self.keys.up = Key::Used;
+                return Some(61);
+            }
+            if (ready || matches!(s.frame, 168 | 165)) && enemy.frame != 168 {
+                self.keys.up = Key::Used;
+                self.quick_parry = enemy.frame == 153;
+                return Some(62);
+            }
+        } else if ready && self.keys.forward == Key::Pending {
+            self.keys.forward = Key::Used;
+            return Some(86);
+        } else if ready && self.keys.back == Key::Pending {
+            self.keys.back = Key::Used;
+            return Some(57);
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RIGHT: Input = Input {
+        left: false,
+        right: true,
+        up: false,
+        down: false,
+        shift: false,
+    };
+    const DIAGONAL: Input = Input { up: true, ..RIGHT };
+    const CAREFUL: Input = Input {
+        shift: true,
+        ..RIGHT
+    };
+
+    fn level(changes: &[(usize, u8)]) -> Level {
+        let mut bytes = [0u8; 2304];
+        bytes[10..20].fill(1);
+        bytes[2112] = 1;
+        bytes[2136..2160].fill(30);
+        for &(at, value) in changes {
+            bytes[at] = value;
+        }
+        Level::parse(&bytes).unwrap()
+    }
+
+    fn standing(level: &Level) -> State<'_> {
+        State {
+            frame: 15,
+            action: 0,
+            left: false,
+            x: 77,
+            y: 118,
+            foot_x: 74,
+            row: 1,
+            room: 1,
+            sword: false,
+            exit_open: false,
+            level,
+        }
+    }
+
+    #[test]
+    fn first_stride_allows_standing_jump_then_waits_for_takeoff() {
+        let level = level(&[(14, 0)]);
+        let mut state = standing(&level);
+        let mut controls = Controls::default();
+        assert_eq!(controls.decide(&state, DIAGONAL), Some(3));
+        controls = Controls::default();
+        assert_eq!(controls.decide(&state, RIGHT), Some(1));
+        state.action = 1;
+        state.frame = 4;
+        assert_eq!(controls.decide(&state, DIAGONAL), None);
+        state.frame = 7;
+        state.x = 91;
+        assert_eq!(controls.decide(&state, DIAGONAL), None);
+        state.frame = 11;
+        state.x = 103;
+        assert_eq!(controls.decide(&state, DIAGONAL), Some(4));
+        assert_eq!(controls.offset_x, 3);
+        assert_eq!(controls.decide(&state, DIAGONAL), None);
+        assert_eq!(controls.offset_x, 0);
+    }
+
+    #[test]
+    fn releasing_a_run_stops_only_on_a_plant_frame() {
+        let level = level(&[]);
+        let mut state = standing(&level);
+        let mut controls = Controls::default();
+        assert_eq!(controls.decide(&state, RIGHT), Some(1));
+        for frame in [5, 6, 8, 9, 10] {
+            state.frame = frame;
+            assert_eq!(controls.decide(&state, Input::default()), None);
+        }
+        state.frame = 11;
+        assert_eq!(controls.decide(&state, Input::default()), Some(13));
+    }
+
+    #[test]
+    fn buffered_press_survives_release_and_step_requires_a_new_press() {
+        let level = level(&[(11, 0)]);
+        let mut state = standing(&level);
+        let mut controls = Controls::default();
+        state.frame = 130;
+        assert_eq!(controls.decide(&state, RIGHT), None);
+        state.frame = 15;
+        assert_eq!(controls.decide(&state, Input::default()), Some(1));
+
+        controls = Controls::default();
+        assert_eq!(controls.decide(&state, CAREFUL), Some(32));
+        state.x += 4;
+        state.foot_x += 4;
+        assert_eq!(controls.decide(&state, CAREFUL), None);
+        assert_eq!(controls.decide(&state, Input::default()), None);
+        assert_eq!(controls.decide(&state, CAREFUL), Some(44));
+    }
+
+    #[test]
+    fn hanging_requires_shift_until_climbing() {
+        let level = level(&[(0, 1), (10, 0)]);
+        let mut state = standing(&level);
+        state.frame = 87;
+        let mut controls = Controls::default();
+        let grip = Input {
+            shift: true,
+            ..Input::default()
+        };
+        assert_eq!(controls.decide(&state, grip), None);
+        assert_eq!(
+            controls.decide(&state, Input { up: true, ..grip }),
+            Some(10)
+        );
+        assert_eq!(controls.decide(&state, Input::default()), Some(23));
+    }
+
+    #[test]
+    fn sword_pickup_and_drawing_have_distinct_sequences() {
+        let level = level(&[(11, 22)]);
+        let mut state = standing(&level);
+        let mut controls = Controls::default();
+        let shift = Input {
+            shift: true,
+            ..Input::default()
+        };
+        assert_eq!(controls.decide(&state, shift), Some(50));
+        assert_eq!(controls.pickup, None);
+        state.frame = 109;
+        assert_eq!(controls.decide(&state, shift), Some(91));
+        assert_eq!(controls.pickup, Some(Position { room: 1, tile: 11 }));
+        state.frame = 15;
+        controls.opponent = Some(Opponent {
+            distance: 45,
+            frame: 171,
+        });
+        assert_eq!(controls.decide(&state, Input::default()), Some(55));
+        assert_eq!(controls.pickup, None);
+        state.sword = true;
+        state.frame = 171;
+        assert_eq!(controls.decide(&state, Input::default()), None);
+        assert_eq!(controls.decide(&state, shift), Some(75));
+        controls.opponent.as_mut().unwrap().frame = 153;
+        assert_eq!(
+            controls.decide(
+                &state,
+                Input {
+                    up: true,
+                    ..Input::default()
+                }
+            ),
+            Some(62)
+        );
+        assert!(controls.quick_parry);
+        assert_eq!(controls.decide(&state, Input::default()), None);
+        assert!(!controls.quick_parry);
+    }
+
+    #[test]
+    fn linked_room_coordinates_and_missing_boundaries() {
+        let level = level(&[(1952, 2), (1958, 3)]);
+        assert_eq!(
+            position(&level, 1, -1, -1),
+            Some(Position { room: 3, tile: 29 })
+        );
+        assert_eq!(position(&level, 1, 10, 0), None);
+        assert_eq!(column(64), -1);
+        assert_eq!(edge_distance(64, false), 0);
+        assert_eq!(edge_distance(65, true), 0);
+    }
+}

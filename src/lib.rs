@@ -1,6 +1,7 @@
 pub mod actor;
 pub mod assets;
 pub mod audio;
+pub mod control;
 pub mod data;
 pub mod graphics;
 pub mod hfs;
