@@ -210,6 +210,15 @@ pub struct Opponent {
 }
 
 impl Controls {
+    // Movement changes clear directional presses. Shift has its own latch,
+    // so holding an attack through recovery cannot start another strike.
+    fn cleared_directions(&self) -> Keys {
+        Keys {
+            shift: self.keys.shift,
+            ..Keys::default()
+        }
+    }
+
     pub fn decide(&mut self, state: &State<'_>, mut input: Input) -> Option<u8> {
         self.offset_x = 0;
         self.face_left = false;
@@ -244,7 +253,7 @@ impl Controls {
 
     fn select(&mut self, s: &State<'_>, held: Input) -> Option<u8> {
         if matches!(s.action, 4 | 5) {
-            self.keys = Keys::default();
+            self.keys = self.cleared_directions();
             return None;
         }
         if s.sword {
@@ -293,7 +302,7 @@ impl Controls {
             if (-6..0).contains(&enemy.distance) {
                 self.keys = Keys {
                     back: Key::Used,
-                    ..Keys::default()
+                    ..self.cleared_directions()
                 };
                 return Some(if s.distance() >= 2 { 89 } else { 5 });
             }
@@ -314,7 +323,7 @@ impl Controls {
         if self.keys.back == Key::Pending {
             self.keys = Keys {
                 back: Key::Used,
-                ..Keys::default()
+                ..self.cleared_directions()
             };
             return Some(5);
         }
@@ -384,14 +393,14 @@ impl Controls {
         if !held.left && !held.right && matches!(s.frame, 7 | 11) {
             self.keys = Keys {
                 forward: Key::Used,
-                ..Keys::default()
+                ..self.cleared_directions()
             };
             return Some(13);
         }
         if held.right {
             self.keys = Keys {
                 back: Key::Used,
-                ..Keys::default()
+                ..self.cleared_directions()
             };
             return Some(6);
         }
@@ -415,7 +424,7 @@ impl Controls {
             }
             self.keys = Keys {
                 up: Key::Used,
-                ..Keys::default()
+                ..self.cleared_directions()
             };
             return Some(4);
         }
@@ -445,7 +454,7 @@ impl Controls {
         }
         self.keys = Keys {
             down: Key::Used,
-            ..Keys::default()
+            ..self.cleared_directions()
         };
         Some(50)
     }
@@ -473,7 +482,7 @@ impl Controls {
             }
             self.keys = Keys {
                 down: Key::Used,
-                ..Keys::default()
+                ..self.cleared_directions()
             };
             return Some(50);
         }
@@ -485,7 +494,7 @@ impl Controls {
     fn vertical(&mut self, s: &State<'_>) -> u8 {
         self.keys = Keys {
             up: Key::Used,
-            ..Keys::default()
+            ..self.cleared_directions()
         };
         let above = s.relative(0, 1);
         let distance = s.distance();
@@ -548,7 +557,7 @@ impl Controls {
         }
         self.keys = Keys {
             down: Key::Used,
-            ..Keys::default()
+            ..self.cleared_directions()
         };
         if !floor(here.kind) && !floor(s.relative(-1, 0).kind) {
             return Some(23);
