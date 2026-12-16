@@ -43,7 +43,7 @@ pub struct Session {
     pacer: Pacer,
     ticks: u64,
     trial: Option<Trial>,
-    trial_passed: bool,
+    trial_level: Option<u8>,
     colours: ColourCycle,
 }
 
@@ -73,7 +73,7 @@ impl Session {
             pacer: Pacer::default(),
             ticks: 0,
             trial: None,
-            trial_passed: false,
+            trial_level: Some(2),
             colours: ColourCycle::default(),
         })
     }
@@ -133,14 +133,13 @@ impl Session {
     }
 
     pub fn new_game(&mut self, data: &GameData) -> Result<(), String> {
-        self.game.replace(Game::start_seeded(
-            data,
-            1,
-            3,
-            Clock::default(),
-            self.seed(),
-        )?);
-        self.trial = None;
+        let game = Game::start_seeded(data, 1, 3, Clock::default(), self.seed())?;
+        if self.trial_level == Some(1) {
+            self.begin_trial(data, game.snapshot(), game.entry_seed)?;
+        } else {
+            self.game.replace(game);
+            self.trial = None;
+        }
         self.defeat_time = 0;
         self.hud.enter(&self.game);
         self.saved = false;
@@ -148,15 +147,28 @@ impl Session {
         Ok(())
     }
 
+    fn begin_trial(
+        &mut self,
+        data: &GameData,
+        destination: SaveGame,
+        seed: u32,
+    ) -> Result<(), String> {
+        let (trial, game) = Trial::begin(data, destination, seed)?;
+        // CODE 2 keeps this level across defeat and New Game. Opening a
+        // different file moves the challenge until the first successful exit.
+        self.trial_level = Some(destination.level);
+        self.trial = Some(trial);
+        self.game.replace(game);
+        Ok(())
+    }
+
     pub fn open(&mut self, data: &GameData, save: SaveGame) -> Result<(), String> {
         save.encode()?;
         let seed = self.seed();
-        if self.trial_passed {
-            self.game.replace(Game::restore_seeded(data, save, seed)?);
+        if self.trial_level.is_some() {
+            self.begin_trial(data, save, seed)?;
         } else {
-            let (trial, game) = Trial::begin(data, save, seed)?;
-            self.trial = Some(trial);
-            self.game.replace(game);
+            self.game.replace(Game::restore_seeded(data, save, seed)?);
         }
         self.defeat_time = 0;
         self.hud.enter(&self.game);
@@ -300,7 +312,7 @@ impl Session {
                     self.game
                         .replace(trial.resume_seeded(data, self.game.environment.seed)?);
                     self.trial = None;
-                    self.trial_passed = true;
+                    self.trial_level = None;
                     self.hud.enter(&self.game);
                     let scene = Scene::before(self.game.number, self.game.clock.minutes());
                     self.set_mode(scene.map_or(Mode::Playing, Mode::Cinema));
@@ -329,11 +341,8 @@ impl Session {
             Status::ReturnToTitle => self.title(),
             Status::Playing if previous != self.game.number => {
                 self.saved = false;
-                if self.game.number == 2 && !self.trial_passed {
-                    let (trial, game) =
-                        Trial::begin(data, self.game.snapshot(), self.game.entry_seed)?;
-                    self.game.replace(game);
-                    self.trial = Some(trial);
+                if self.trial_level == Some(self.game.number) {
+                    self.begin_trial(data, self.game.snapshot(), self.game.entry_seed)?;
                     self.set_mode(Mode::Playing);
                 } else if let Some(scene) =
                     Scene::before(self.game.number, self.game.clock.minutes())
@@ -439,6 +448,99 @@ impl Session {
 mod tests {
     use super::*;
     use crate::data::fixture;
+
+    fn trial_data() -> GameData {
+        let mut data = crate::trial::tests::challenge(1);
+        let mut globals = data.animations.table(0x69e8, 0x69e8).to_vec();
+        // The second frame of the synthetic entrance reaches the stairs.
+        let offset = globals.len() - 0x800;
+        globals[offset..offset + 3].copy_from_slice(&[102, 0xf1, 102]);
+        let runs = globals
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .filter(|w| **w == [0, 0])
+            .count();
+        data.animations = crate::sequence::Animations::parse(&globals, &vec![0; 2 * runs]).unwrap();
+        data
+    }
+
+    fn one_step(session: &mut Session, data: &GameData) {
+        for _ in 0..6 {
+            session.tick(data, Input::default()).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_failed_challenge_keeps_the_level_but_new_game_resets_the_destination() {
+        let data = trial_data();
+        for level in [1, 5] {
+            let mut session = Session::new(&data, HighScores::default()).unwrap();
+            let save = SaveGame {
+                level,
+                hp: 6,
+                remaining: 1200,
+                kills: 12,
+                deaths: 5,
+                checkpoint: false,
+            };
+            session.open(&data, save).unwrap();
+            assert!(session.in_trial());
+            session.game.status = Status::Dead;
+            session.game.player.frame = 185;
+            session.game.player.hp = 0;
+            for _ in 0..43 {
+                one_step(&mut session, &data);
+            }
+            assert_eq!(session.mode, Mode::Cinema(Scene::Opening));
+            session.new_game(&data).unwrap();
+            for n in 1..level {
+                assert_eq!(session.game.number, n);
+                assert!(!session.in_trial());
+                one_step(&mut session, &data);
+                session.skip(&data).unwrap();
+            }
+            assert!(session.in_trial());
+            assert!(!session.saved);
+            one_step(&mut session, &data);
+            assert_eq!(session.game.number, level);
+            assert_eq!(session.game.player.hp, 3);
+            assert_eq!(session.game.kills, 0);
+            assert_eq!(session.game.deaths, 0);
+            assert_eq!(
+                session.game.clock.steps(),
+                Clock::default().steps() - u16::from(level - 1)
+            );
+            session.open(&data, save).unwrap();
+            assert!(!session.in_trial());
+            assert_eq!(session.game.snapshot(), save);
+        }
+    }
+
+    #[test]
+    fn reopening_a_save_after_failure_keeps_the_saved_destination() {
+        let data = trial_data();
+        let mut session = Session::new(&data, HighScores::default()).unwrap();
+        let save = SaveGame {
+            level: 5,
+            hp: 6,
+            remaining: 1200,
+            kills: 12,
+            deaths: 5,
+            checkpoint: false,
+        };
+        session.open(&data, SaveGame { level: 1, ..save }).unwrap();
+        session.title();
+        let seed = session.seed();
+        session.open(&data, save).unwrap();
+        assert_eq!(session.trial_level, Some(5));
+        let (_, expected) = Trial::begin(&data, save, seed).unwrap();
+        assert_eq!(session.game.environment.seed, expected.environment.seed);
+        one_step(&mut session, &data);
+        assert_eq!(session.trial_level, None);
+        assert_eq!(session.game.snapshot(), save);
+        assert!(session.saved);
+    }
 
     #[test]
     fn time_up_waits_for_the_level_heading_or_the_final_second_reminder() {
@@ -609,7 +711,7 @@ mod tests {
             deaths: 5,
             checkpoint: false,
         };
-        s.trial_passed = true;
+        s.trial_level = None;
         s.open(&data, save).unwrap();
         assert_eq!(s.game.snapshot(), save);
         assert!(s.saved);

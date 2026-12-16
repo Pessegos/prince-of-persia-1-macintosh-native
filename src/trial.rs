@@ -307,11 +307,11 @@ impl Trial {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::data::fixture;
 
-    fn challenge(initial: u8) -> GameData {
+    pub(crate) fn challenge(initial: u8) -> GameData {
         let mut data = fixture(&[102]);
         let mut globals = data.animations.table(0x69e8, 0x69e8).to_vec();
         let end = globals.len();
