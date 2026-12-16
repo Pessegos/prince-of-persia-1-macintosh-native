@@ -447,17 +447,21 @@ impl Environment {
                 if *m == 0 {
                     sounds.push(mixer::OPEN_EXIT);
                 }
-                *m += 1;
-                if *m < 43 {
+                if *m < 42 {
+                    *m += 1;
                     return Some(OpenExit);
                 }
                 sounds.push(mixer::STOP);
                 self.exit_open = true;
-                if self.number == 4
-                    && let Some(mirror) = level.tile_mut(Position { room: 4, tile: 4 })
-                {
-                    mirror.kind = 13;
-                    mirror.flags = 0;
+                if self.number == 4 {
+                    // The mirror lookup changes the current tile before
+                    // the last door height is written back in this level.
+                    if let Some(mirror) = level.tile_mut(Position { room: 4, tile: 4 }) {
+                        mirror.kind = 13;
+                        mirror.flags = 0;
+                    }
+                } else {
+                    *m = 43;
                 }
                 None
             }
@@ -741,6 +745,19 @@ mod tests {
         }
         assert_eq!(level.tile(GATE).unwrap().modifier, 0);
         assert!(env.exit_open);
+    }
+
+    #[test]
+    fn installing_the_mirror_leaves_the_door_one_pixel_lower() {
+        let mut level = Level::parse(&fixture()).unwrap();
+        let mut env = Environment::new(&mut level, 4);
+        env.press_plate(&mut level, PLATE);
+        for _ in 0..43 {
+            env.tick(&mut level, None, None, &mut Vec::new());
+        }
+        assert!(env.exit_open);
+        assert_eq!(level.tile(EXIT).unwrap().modifier, 42);
+        assert_eq!(level.tile(Position { room: 4, tile: 4 }).unwrap().kind, 13);
     }
 
     #[test]
