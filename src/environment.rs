@@ -2,6 +2,7 @@
 //! animation state read by collision checks and by the room renderer.
 
 use crate::level::{Level, Position, ROOMS};
+use crate::mixer;
 
 #[derive(Clone, Copy, Debug)]
 enum Motion {
@@ -413,12 +414,13 @@ impl Environment {
             }
             OpenExit if tile.kind == 16 => {
                 if *m == 0 {
-                    sounds.push(5015);
+                    sounds.push(mixer::OPEN_EXIT);
                 }
                 *m += 1;
                 if *m < 43 {
                     return Some(OpenExit);
                 }
+                sounds.push(mixer::STOP);
                 self.exit_open = true;
                 if self.number == 4
                     && let Some(mirror) = level.tile_mut(Position { room: 4, tile: 4 })
@@ -660,7 +662,14 @@ mod tests {
             );
         }
         assert_eq!(sounds.iter().filter(|&&id| id == 5003).count(), 1);
-        assert_eq!(sounds.iter().filter(|&&id| id == 5015).count(), 1);
+        assert_eq!(
+            sounds
+                .iter()
+                .copied()
+                .filter(|&id| id < 0)
+                .collect::<Vec<_>>(),
+            [mixer::OPEN_EXIT, mixer::STOP]
+        );
         assert!(sounds.contains(&5007));
         for _ in 0..238 {
             env.tick(&mut level, None, None, &mut sounds);

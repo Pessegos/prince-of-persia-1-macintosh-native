@@ -1,0 +1,389 @@
+//! One shared Macintosh output channel. The game arbitrates requests once per
+//! simulation step. The audio callback only advances the selected recording.
+use crate::{audio::Sound, data::GameData, music::Player};
+
+pub const RATE: u32 = 48_000;
+pub const STOP: i16 = -1;
+pub const OPEN_EXIT: i16 = -2;
+const TICK: u64 = RATE as u64 / 60;
+const CUES: usize = 58;
+
+#[derive(Clone, Copy, Debug)]
+struct Cue {
+    id: i16,
+    priority: u8,
+    interruptible: bool,
+}
+
+impl Cue {
+    fn lookup(data: &GameData, id: i16) -> Option<Self> {
+        // CODE 4 changes two global table entries just before requesting
+        // sound 15. Closing the entrance plays the same sample once.
+        if matches!(id, 5015 | OPEN_EXIT) {
+            return Some(Self {
+                id: 5015,
+                priority: if id == OPEN_EXIT { 1 } else { 110 },
+                interruptible: id != OPEN_EXIT,
+            });
+        }
+        let index = usize::try_from(id.checked_sub(5000)?).ok()?;
+        if index >= CUES {
+            return None;
+        }
+        let globals = &data.animations;
+        Some(Self {
+            id,
+            priority: globals.table(0x470e, CUES)[index],
+            interruptible: globals.table(0x4748, CUES)[index] != 0,
+        })
+    }
+
+    fn music(self) -> bool {
+        matches!(self.id, 5024..=5037 | 5039..=5043 | 5050 | 5052..=5057)
+    }
+}
+
+#[derive(Debug)]
+struct Effect {
+    cue: Cue,
+    position: u64,
+    rate: u64,
+    end: usize,
+    repeat: usize,
+    repeats: u8,
+    busy_frames: u64,
+}
+
+impl Effect {
+    fn new(cue: Cue, sound: &Sound) -> Option<Self> {
+        // CODE 2 takes just the integer word of the 16.16 rate. It counts
+        // down whole ticks per queued buffer independently of the audio tail.
+        let rate = u64::from(sound.rate as u16);
+        if rate == 0 || sound.samples.is_empty() {
+            return None;
+        }
+        let mut end = sound.samples.len();
+        let mut repeat = 0;
+        let mut repeats = 0;
+        if cue.id == 5015
+            && !cue.interruptible
+            && let Some(range) = &sound.loop_range
+            && !range.is_empty()
+            && range.end <= end
+        {
+            // The exit gate queues the attack once and the sustain twelve
+            // more times. The end of the animation can stop it earlier.
+            end = range.end;
+            repeat = range.len();
+            repeats = 12;
+        }
+        let ticks = |count: usize| count as u64 * 60 / rate;
+        Some(Self {
+            cue,
+            position: 0,
+            rate,
+            end,
+            repeat,
+            repeats,
+            busy_frames: (ticks(end) + ticks(repeat) * u64::from(repeats)) * TICK,
+        })
+    }
+
+    fn mix(&mut self, sound: &Sound, out: &mut [f32]) -> bool {
+        if self.end > sound.samples.len() {
+            return false;
+        }
+        let denominator = u64::from(RATE);
+        self.busy_frames = self.busy_frames.saturating_sub(out.len() as u64);
+        for dst in out {
+            let i = (self.position / denominator) as usize;
+            let next = if i + 1 < self.end {
+                i + 1
+            } else if self.repeats != 0 {
+                self.end - self.repeat
+            } else {
+                i
+            };
+            let a = f32::from(sound.samples[i]);
+            let b = f32::from(sound.samples[next]);
+            let t = (self.position % denominator) as f32 / RATE as f32;
+            *dst += (a + (b - a) * t - 128.0) / 128.0;
+            self.position += self.rate;
+            while self.position >= self.end as u64 * denominator {
+                if self.repeats == 0 {
+                    return false;
+                }
+                self.position -= self.repeat as u64 * denominator;
+                self.repeats -= 1;
+            }
+        }
+        true
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Mixer {
+    mute_sounds: bool,
+    mute_music: bool,
+    pending: Option<Cue>,
+    effect: Option<Effect>,
+    cooldown: u64,
+    music: Option<Player>,
+    music_frames: u64,
+}
+
+impl Mixer {
+    pub fn set_enabled(&mut self, sounds: bool, music: bool) {
+        self.mute_sounds = !sounds;
+        self.mute_music = !music;
+        if !sounds {
+            self.effect = None;
+            self.cooldown = 0;
+        }
+        if !music {
+            self.music = None;
+        }
+        self.pending = self
+            .pending
+            .filter(|cue| if cue.music() { music } else { sounds });
+    }
+
+    pub fn stop(&mut self) {
+        self.pending = None;
+        self.effect = None;
+        self.cooldown = 0;
+        self.music = None;
+    }
+
+    pub fn busy(&self) -> bool {
+        self.music.is_some() || self.effect.as_ref().is_some_and(|s| s.busy_frames != 0)
+    }
+
+    pub fn music_ticks(&self) -> u32 {
+        if self.music.is_some() {
+            (self.music_frames / TICK) as u32
+        } else {
+            0
+        }
+    }
+
+    /// Queue the sounds for one gameplay step, even if the list is empty.
+    pub fn trigger(&mut self, data: &GameData, cues: &[i16]) {
+        for &id in cues {
+            if id == STOP {
+                self.stop();
+            } else if let Some(cue) = Cue::lookup(data, id) {
+                self.queue(cue);
+            }
+        }
+        if let Some(cue) = self.take_pending() {
+            self.start(data, cue, false);
+        }
+    }
+
+    // CODE 3 keeps a single pending request. Lower numbers have priority,
+    // with the last request winning ties. The music driver clears the queue.
+    fn queue(&mut self, cue: Cue) {
+        if self.music.is_none() && self.pending.is_none_or(|old| cue.priority <= old.priority) {
+            self.pending = Some(cue);
+        }
+    }
+
+    fn take_pending(&mut self) -> Option<Cue> {
+        let next = self.pending?;
+        if let Some(active) = &self.effect
+            && active.busy_frames != 0
+            && (!active.cue.interruptible || next.priority > active.cue.priority)
+        {
+            return None;
+        }
+        self.pending.take()
+    }
+
+    /// Direct playback for title cards and cutscenes, using the full score.
+    pub fn play(&mut self, data: &GameData, id: i16) {
+        if let Some(cue) = Cue::lookup(data, id) {
+            self.start(data, cue, true);
+        }
+    }
+
+    fn start(&mut self, data: &GameData, cue: Cue, full: bool) {
+        if cue.music() {
+            let arrangement = cue.id - if full { 3000 } else { 4000 };
+            if !self.mute_music
+                && let Some(player) = data.music.start(arrangement, RATE)
+            {
+                self.stop();
+                self.music = Some(player);
+                self.music_frames = 0;
+            }
+        } else if !self.mute_sounds
+            && self.music.is_none()
+            && let Some(sound) = data.sounds.get(&cue.id)
+            && let Some(effect) = Effect::new(cue, sound)
+            && (effect.repeats != 0 || self.cooldown == 0)
+        {
+            // Ordinary effects are spaced at least three Macintosh ticks apart.
+            self.cooldown = if effect.repeats != 0 { 0 } else { 3 * TICK };
+            self.effect = Some(effect);
+        }
+    }
+
+    pub fn mix(&mut self, data: &GameData, out: &mut [f32]) {
+        self.cooldown = self.cooldown.saturating_sub(out.len() as u64);
+        if let Some(music) = &mut self.music {
+            music.mix(&data.music, &data.sounds, out);
+            self.music_frames += out.len() as u64;
+            if music.finished() {
+                self.music = None;
+            }
+        } else if let Some(effect) = &mut self.effect
+            && !data
+                .sounds
+                .get(&effect.cue.id)
+                .is_some_and(|s| effect.mix(s, out))
+        {
+            self.effect = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{data, music::Music, resource::Resources};
+
+    fn sample(rate: f64, samples: Vec<u8>) -> Sound {
+        Sound {
+            rate,
+            samples,
+            loop_range: None,
+            base_note: 60,
+        }
+    }
+
+    fn cue(id: i16, priority: u8, interruptible: bool) -> Cue {
+        Cue {
+            id,
+            priority,
+            interruptible,
+        }
+    }
+
+    #[test]
+    fn one_pending_slot_keeps_the_best_request_and_prefers_later_ties() {
+        let mut mixer = Mixer::default();
+        mixer.queue(cue(5005, 55, true));
+        mixer.queue(cue(5006, 48, false));
+        mixer.queue(cue(5007, 48, true));
+        mixer.queue(cue(5008, 75, true));
+        assert_eq!(mixer.take_pending().unwrap().id, 5007);
+        assert!(mixer.take_pending().is_none());
+    }
+
+    #[test]
+    fn priority_can_interrupt_an_effect_or_wait_for_busy_ticks() {
+        let sound = sample(12000.75, vec![160; 1300]);
+        let mut mixer = Mixer {
+            effect: Effect::new(cue(5003, 40, true), &sound),
+            ..Mixer::default()
+        };
+        mixer.queue(cue(5008, 41, true));
+        assert!(mixer.take_pending().is_none());
+        mixer.queue(cue(5009, 40, true));
+        assert_eq!(mixer.take_pending().unwrap().id, 5009);
+        mixer.queue(cue(5008, 41, true));
+        let active = mixer.effect.as_mut().unwrap();
+        assert_eq!(active.rate, 12000);
+        assert!(active.mix(&sound, &mut [0.0; 4800]));
+        assert!(!mixer.busy());
+        assert_eq!(mixer.take_pending().unwrap().id, 5008);
+    }
+
+    #[test]
+    fn closing_plays_once_and_opening_queues_the_loop_twelve_times() {
+        let mut data = data::fixture(&[]);
+        let mut sound = sample(f64::from(RATE), vec![32, 64, 192, 224]);
+        sound.loop_range = Some(1..3);
+        data.sounds.insert(5015, sound);
+        let mut mixer = Mixer::default();
+        let mut out = [0.0; 28];
+        mixer.trigger(&data, &[5015]);
+        mixer.mix(&data, &mut out);
+        assert_eq!(out[..5], [-0.75, -0.5, 0.5, 0.75, 0.0]);
+        out.fill(0.0);
+        mixer.trigger(&data, &[OPEN_EXIT]);
+        mixer.mix(&data, &mut out);
+        assert_eq!(out[0], -0.75);
+        assert_eq!(out[1..27], [-0.5, 0.5].repeat(13));
+        assert_eq!(out[27], 0.0);
+        assert!(mixer.effect.is_none());
+    }
+
+    #[test]
+    fn stop_interrupts_an_uninterruptible_effect_and_clears_the_queue() {
+        let mut data = data::fixture(&[]);
+        data.sounds.insert(5000, sample(24000.5, vec![64; 2400]));
+        data.sounds.insert(5014, sample(24000.5, vec![192; 2400]));
+        let mut mixer = Mixer::default();
+        mixer.trigger(&data, &[5000]);
+        mixer.trigger(&data, &[5014]);
+        let mut out = [0.0; 3];
+        mixer.mix(&data, &mut out);
+        assert_eq!(out, [-0.5; 3]);
+        mixer.trigger(&data, &[STOP, 5014]);
+        assert!(mixer.pending.is_none());
+        mixer.mix(&data, &mut out);
+        assert_eq!(out, [0.0; 3]);
+        mixer.set_enabled(false, true);
+        mixer.trigger(&data, &[5000]);
+        assert!(!mixer.busy());
+    }
+
+    #[test]
+    fn callbacks_preserve_fractional_sample_position_and_retrigger_delay() {
+        let mut data = data::fixture(&[]);
+        data.sounds.insert(5001, sample(24000.8, vec![64, 192]));
+        let mut mixer = Mixer::default();
+        mixer.play(&data, 5001);
+        let mut out = [0.0; 5];
+        mixer.mix(&data, &mut out[..1]);
+        mixer.mix(&data, &mut out[1..]);
+        assert_eq!(out, [-0.5, 0.0, 0.5, 0.5, 0.0]);
+        mixer.play(&data, 5001);
+        assert!(mixer.effect.is_none());
+        mixer.mix(&data, &mut [0.0; 2395]);
+        mixer.play(&data, 5001);
+        assert!(mixer.effect.is_some());
+    }
+
+    #[test]
+    fn music_owns_the_channel_until_it_finishes_or_is_disabled() {
+        let mut data = data::fixture(&[]);
+        let song = [0, 1, 0, 1, 0, 0, 0, 0, 0, 4, 0, 4, 0, 0, 0, 0, 0, 0];
+        let midi = b"MThd\0\0\0\x06\0\0\0\x01\x01\xe0MTrk\0\0\0\x04\x11\xff\x2f\0";
+        data.music = Music::decode(&Resources::from([
+            ((*b"SONG", 1025), song.as_slice()),
+            ((*b"SONG", 2025), song.as_slice()),
+            ((*b"MIDI", 1), midi.as_slice()),
+        ]))
+        .unwrap();
+        data.sounds.insert(5000, sample(12000.0, vec![192; 2400]));
+        let mut mixer = Mixer::default();
+        mixer.trigger(&data, &[5025]);
+        mixer.mix(&data, &mut [0.0; 800]);
+        assert_eq!(mixer.music_ticks(), 1);
+        mixer.trigger(&data, &[5000]);
+        let mut out = [0.0; 800];
+        mixer.mix(&data, &mut out);
+        assert_eq!(out, [0.0; 800]);
+        mixer.trigger(&data, &[]);
+        assert!(!mixer.busy());
+        mixer.play(&data, 5025);
+        assert!(mixer.busy());
+        mixer.set_enabled(true, false);
+        assert!(!mixer.busy());
+        mixer.trigger(&data, &[5000]);
+        assert!(mixer.busy());
+    }
+}

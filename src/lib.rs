@@ -9,6 +9,7 @@ pub mod game;
 pub mod graphics;
 pub mod hfs;
 pub mod level;
+pub mod mixer;
 pub mod music;
 pub mod occlusion;
 pub mod physics;
