@@ -158,6 +158,15 @@ impl Performer {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct Chamber {
+    princess: Option<Performer>,
+    visitor: Option<Performer>,
+    flame: usize,
+    glass: usize,
+    sand: Option<usize>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Cinema {
     pub sounds: Vec<i16>,
@@ -175,11 +184,8 @@ pub struct Cinema {
     queued: Option<i16>,
     scores: bool,
     name_prompt: bool,
-    princess: Option<Performer>,
-    visitor: Option<Performer>,
-    flame: usize,
-    glass: usize,
-    sand: Option<usize>,
+    chamber: Chamber,
+    flash_frame: Option<Chamber>,
     flash: u8,
     done: bool,
 }
@@ -202,11 +208,8 @@ impl Cinema {
             queued: None,
             scores: false,
             name_prompt: false,
-            princess: None,
-            visitor: None,
-            flame: 0,
-            glass: 0,
-            sand: None,
+            chamber: Chamber::default(),
+            flash_frame: None,
             flash: 0,
             done: false,
         }
@@ -245,6 +248,7 @@ impl Cinema {
         }
         self.music_ticks = self.music_ticks.saturating_add(1);
         if self.ticks > 0 {
+            self.flash_frame = None;
             self.ticks -= 1;
             return Ok(false);
         }
@@ -254,7 +258,6 @@ impl Cinema {
         }
         let chamber = self.picture == Picture::Chamber;
         self.effect = Effect::Cut;
-        self.flash = self.flash.saturating_sub(1);
         let waiting = audio_busy
             && match self.wait {
                 Wait::Frames => false,
@@ -275,8 +278,15 @@ impl Cinema {
                 Scene::Interlude { level, minutes } => self.interlude(a, level, minutes, cue)?,
             };
         }
+        if self.flash > 0 {
+            // The palette changes one tick before the new picture appears.
+            // Retain the outgoing poses so a redraw repeats the same flash.
+            self.flash_frame = Some(self.chamber.clone());
+            self.flash -= 1;
+            self.chamber.glass = 1;
+        }
         if chamber && self.picture == Picture::Chamber {
-            for actor in [&mut self.visitor, &mut self.princess]
+            for actor in [&mut self.chamber.visitor, &mut self.chamber.princess]
                 .into_iter()
                 .flatten()
             {
@@ -297,8 +307,8 @@ impl Cinema {
             self.colours.advance(&data.palette, &mut self.seed);
         }
         if self.picture == Picture::Chamber {
-            self.flame = (self.flame + 1) % 3;
-            self.sand = self.sand.map(|s| (s + 1) % 3);
+            self.chamber.flame = (self.chamber.flame + 1) % 3;
+            self.chamber.sand = self.chamber.sand.map(|s| (s + 1) % 3);
         }
         self.ticks = self.effect.duration().max(6) - 1;
         Ok(self.done)
@@ -315,12 +325,20 @@ impl Cinema {
     }
 
     fn princess(&mut self, a: &Animations, sequence: u8) -> Result<(), String> {
-        self.princess.as_mut().ok_or("Missing Princess")?.cursor = a.start(sequence)?;
+        self.chamber
+            .princess
+            .as_mut()
+            .ok_or("Missing Princess")?
+            .cursor = a.start(sequence)?;
         Ok(())
     }
 
     fn visitor(&mut self, a: &Animations, sequence: u8) -> Result<(), String> {
-        self.visitor.as_mut().ok_or("Missing visitor")?.cursor = a.start(sequence)?;
+        self.chamber
+            .visitor
+            .as_mut()
+            .ok_or("Missing visitor")?
+            .cursor = a.start(sequence)?;
         Ok(())
     }
 
@@ -369,12 +387,12 @@ impl Cinema {
             }
             10 => {
                 self.picture(Chamber, Effect::CROSS);
-                self.princess = Some(Performer::enter(a, 94, 120, 166, true, false)?);
+                self.chamber.princess = Some(Performer::enter(a, 94, 120, 166, true, false)?);
                 1
             }
             11 => {
                 self.play(5050);
-                self.visitor = Some(Performer::enter(a, 95, 198, 166, true, false)?);
+                self.chamber.visitor = Some(Performer::enter(a, 95, 198, 166, true, false)?);
                 2
             }
             12 => self.until_music_ends(5),
@@ -417,19 +435,18 @@ impl Cinema {
                 self.until_music_tick(17, 950)
             }
             24 => {
-                self.glass = 1;
                 self.flash = 5;
                 self.until_music_ends(9)
             }
             25 => {
                 self.visitor(a, 100)?;
                 self.play(5056);
-                self.sand = Some(0);
+                self.chamber.sand = Some(0);
                 6
             }
             26 => 24,
             27 => {
-                self.glass = 2;
+                self.chamber.glass = 2;
                 self.until_music_tick(9, 350)
             }
             28 => {
@@ -484,8 +501,8 @@ impl Cinema {
         cue: u8,
     ) -> Result<u8, String> {
         if cue == 0 {
-            self.glass = hourglass(minutes);
-            self.sand = Some(0);
+            self.chamber.glass = hourglass(minutes);
+            self.chamber.sand = Some(0);
             let mouse = matches!(level, 8 | 9);
             self.picture(
                 Picture::Chamber,
@@ -504,11 +521,11 @@ impl Cinema {
                 12 if minutes <= 5 => (94, 146, 166, true),
                 _ => (94, 120, 166, false),
             };
-            self.princess = Some(Performer::enter(a, sequence, x, y, left, false)?);
+            self.chamber.princess = Some(Performer::enter(a, sequence, x, y, left, false)?);
         }
         Ok(match (level, cue) {
             (8, 0) => {
-                self.visitor = Some(Performer::enter(a, 106, 144, 166, true, true)?);
+                self.chamber.visitor = Some(Performer::enter(a, 106, 144, 166, true, true)?);
                 20
             }
             (8, 1) => {
@@ -523,7 +540,7 @@ impl Cinema {
             (8, 3) => self.until_music_ends(0),
             (9, 0) => 0,
             (9, 1) => {
-                self.visitor = Some(Performer::enter(a, 105, 210, 166, true, true)?);
+                self.chamber.visitor = Some(Performer::enter(a, 105, 210, 166, true, true)?);
                 5
             }
             (9, 2) => {
@@ -553,12 +570,12 @@ impl Cinema {
         Ok(match cue {
             0 => {
                 self.picture(Chamber, Cut);
-                self.princess = Some(Performer::enter(a, 109, 118, 164, true, false)?);
+                self.chamber.princess = Some(Performer::enter(a, 109, 118, 164, true, false)?);
                 self.queued = Some(5026);
                 4
             }
             1 => {
-                self.visitor = Some(Performer::enter(a, 1, 198, 164, true, true)?);
+                self.chamber.visitor = Some(Performer::enter(a, 1, 198, 164, true, true)?);
                 12
             }
             2 => {
@@ -570,11 +587,11 @@ impl Cinema {
                 1
             }
             4 => {
-                self.visitor = None;
+                self.chamber.visitor = None;
                 self.until_music_ends(39)
             }
             5 => {
-                self.visitor = Some(Performer::enter(a, 105, 208, 164, true, true)?);
+                self.chamber.visitor = Some(Performer::enter(a, 105, 208, 164, true, true)?);
                 14
             }
             6 => {
@@ -630,7 +647,7 @@ impl Cinema {
         match cue {
             0 => {
                 self.picture(Picture::Chamber, Effect::IN);
-                self.glass = 7;
+                self.chamber.glass = 7;
                 self.queued = Some(5036);
                 2
             }
@@ -680,7 +697,7 @@ impl Cinema {
         }
         self.colours
             .fade(&mut screen.palette, &data.palette_low, brightness);
-        if self.flash > 0 && self.ticks == 5 {
+        if self.flash_frame.is_some() {
             screen.palette[2] = screen.palette[7];
         }
     }
@@ -737,9 +754,10 @@ impl Cinema {
             Scores => blit(50, 4, 46, 40, false),
             Epilogue => blit(40, 4, 48, 50, false),
             Chamber => {
-                blit(960, 13 + self.flame, 156, 242, false);
-                blit(960, 13 + (self.flame + 2) % 3, 580, 242, false);
-                let mut actors = [&self.princess, &self.visitor];
+                let chamber = self.flash_frame.as_ref().unwrap_or(&self.chamber);
+                blit(960, 13 + chamber.flame, 156, 242, false);
+                blit(960, 13 + (chamber.flame + 2) % 3, 580, 242, false);
+                let mut actors = [&chamber.princess, &chamber.visitor];
                 if matches!(self.scene, Scene::Interlude { level: 8 | 9, .. }) {
                     actors.reverse();
                 }
@@ -756,11 +774,11 @@ impl Cinema {
                         blit(bank, pose.sprite, x, y, !actor.left);
                     }
                 }
-                if self.glass > 0 {
-                    blit(960, 2 + self.glass, 304, 336, false);
+                if chamber.glass > 0 {
+                    blit(960, 2 + chamber.glass, 304, 336, false);
                 }
                 blit(960, 2, 480, 334, false);
-                if let Some(sand) = self.sand {
+                if let Some(sand) = chamber.sand {
                     blit(960, 10 + sand, 320, 328, false);
                 }
             }
@@ -848,6 +866,38 @@ mod tests {
     }
 
     #[test]
+    fn the_hourglass_appears_after_the_first_flash() {
+        let mut data = fixture(&[]);
+        data.palette[2] = [1; 3];
+        data.palette[7] = [250; 3];
+        let mut screen = Screen::new(data.palette);
+        let mut film = Cinema::start(Scene::Opening);
+        film.cue = 24;
+        film.picture = Picture::Chamber;
+        for i in 0..5 {
+            let flame = film.chamber.flame;
+            film.tick(&data, false).unwrap();
+            let previous = film.flash_frame.as_ref().unwrap();
+            assert_eq!(previous.glass, usize::from(i != 0));
+            assert_eq!(previous.flame, flame);
+            assert_ne!(film.chamber.flame, flame);
+            for _ in 0..2 {
+                film.render(&data, &mut screen);
+                assert_eq!(screen.palette[2], [250; 3]);
+            }
+            for _ in 1..6 {
+                film.tick(&data, false).unwrap();
+                assert!(film.flash_frame.is_none());
+                assert_eq!(film.chamber.glass, 1);
+                film.render(&data, &mut screen);
+                assert_eq!(screen.palette[2], [1; 3]);
+            }
+        }
+        film.tick(&data, false).unwrap();
+        assert!(film.flash_frame.is_none());
+    }
+
+    #[test]
     fn a_chamber_cycles_colours_on_picture_changes_including_the_last() {
         let data = fixture(&[]);
         let mut film = Cinema::start(Scene::TimeUp);
@@ -876,13 +926,13 @@ mod tests {
             assert!(!film.tick(&data, !film.sounds.is_empty()).unwrap());
         }
         assert_eq!(film.sounds, [5036]);
-        assert_eq!(film.glass, 7);
-        assert!(film.sand.is_none());
-        let flame = film.flame;
+        assert_eq!(film.chamber.glass, 7);
+        assert!(film.chamber.sand.is_none());
+        let flame = film.chamber.flame;
         for _ in 0..6 {
             film.tick(&data, true).unwrap();
         }
-        assert_ne!(film.flame, flame);
+        assert_ne!(film.chamber.flame, flame);
         assert!((0..220).any(|_| film.tick(&data, false).unwrap()));
         assert!(film.tick(&data, false).unwrap());
     }
