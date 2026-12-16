@@ -27,11 +27,12 @@ use std::{
 };
 
 use crate::{
-    dialogs::{Files, Pick, TITLE, choose, report},
+    dialogs::{Files, Outcome, Pick, TITLE, choose, report},
     menu::{Command, Menu},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+const SAMPLES_PER_TICK: usize = RATE as usize / 60;
 
 pub fn launch(dir: &Path, image: Option<&Path>, smoke: bool) -> std::result::Result<(), String> {
     run(dir, image, smoke).map_err(|error| {
@@ -53,8 +54,15 @@ fn open_audio(sdl: &sdl3::Sdl) -> Result<AudioStreamOwner> {
         .audio()?
         .open_playback_device(&spec)?
         .open_device_stream(Some(&spec))?;
-    stream.resume()?;
     Ok(stream)
+}
+
+// Keep two ticks in reserve so a device callback spanning more than one
+// tick can finish before the next batch of samples arrives.
+fn prime_audio(stream: &AudioStreamOwner) -> Result<()> {
+    stream.clear()?;
+    stream.put_data_f32(&[0.0; SAMPLES_PER_TICK * 2])?;
+    Ok(())
 }
 
 fn keys(pump: &sdl3::EventPump) -> Input {
@@ -116,6 +124,8 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
         present(&mut canvas, &pixels)?;
         if let Some(stream) = &stream {
             stream.put_data_f32(&[0.0; 480])?;
+            stream.resume()?;
+            stream.pause()?;
         }
         pump.pump_events();
         let _ = keys(&pump);
@@ -169,6 +179,10 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     let mut stopped = false;
     let mut typing = false;
     let mut pending = Input::default();
+    if let Some(stream) = &stream {
+        prime_audio(stream)?;
+        stream.resume()?;
+    }
     let start = Instant::now();
     let mut last = 0;
     let mut smoke_ticks = 0;
@@ -314,25 +328,20 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     stream.pause()?;
                 }
                 match files.command(action, &data, &mut session, canvas.window(), &mut pump) {
-                    Ok(true) => return Ok(()),
+                    Ok(Outcome::Quit) => return Ok(()),
+                    Ok(Outcome::ResetAudio) => {
+                        if let Some(stream) = &stream {
+                            prime_audio(stream)?;
+                        }
+                    }
                     Err(message) => report(canvas.window(), &message),
-                    _ => (),
+                    Ok(Outcome::Continue) => (),
                 }
-                if let Some(stream) = &stream {
-                    if matches!(
-                        action,
-                        Command::Restart
-                            | Command::End
-                            | Command::Open
-                            | Command::New
-                            | Command::Music
-                            | Command::Sounds
-                    ) {
-                        stream.clear()?;
-                    }
-                    if !stopped {
-                        stream.resume()?;
-                    }
+                if let Some(stream) = &stream
+                    && !stopped
+                    && !session.paused
+                {
+                    stream.resume()?;
                 }
                 last = ticks(start);
                 pending = Input::default();
@@ -378,7 +387,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 }
                 // Scenes wait for cues to finish even if the device could
                 // not open and the player later enabled sound in the menu.
-                let mut samples = [0.0; RATE as usize / 60];
+                let mut samples = [0.0; SAMPLES_PER_TICK];
                 session.mixer.mix(&data, &mut samples);
                 if smoke {
                     has_audio |= samples.iter().any(|&v| v != 0.0);

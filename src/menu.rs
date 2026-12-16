@@ -31,8 +31,8 @@ impl Command {
             return matches!(self, Quit | About);
         }
         match self {
-            Save | SaveAs | End => session.active(),
-            Restart | Level | Time => session.mode == Mode::Playing,
+            End => session.active(),
+            Save | SaveAs | Restart | Level | Time => session.mode == Mode::Playing,
             Pause => session.mode != Mode::EnterName,
             _ => true,
         }

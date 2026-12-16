@@ -85,6 +85,12 @@ pub struct Files<'a> {
     pub current: Option<PathBuf>,
 }
 
+pub enum Outcome {
+    Continue,
+    ResetAudio,
+    Quit,
+}
+
 impl Files<'_> {
     fn save(
         &mut self,
@@ -109,6 +115,7 @@ impl Files<'_> {
         self.current = Some(path);
         session.saved = true;
         session.hud.saved();
+        session.paused = false;
         Ok(true)
     }
 
@@ -164,31 +171,47 @@ impl Files<'_> {
         session: &mut Session,
         window: &Window,
         pump: &mut EventPump,
-    ) -> Result<bool, String> {
+    ) -> Result<Outcome, String> {
         use Command::*;
         if !action.enabled(session) {
-            return Ok(false);
+            return Ok(Outcome::Continue);
         }
         if matches!(action, New | End | Open | Quit) && !self.confirm(session, window, pump)? {
-            return Ok(false);
+            return Ok(Outcome::Continue);
         }
         match action {
             About => show_simple_message_box(MessageBoxFlag::INFORMATION, TITLE, concat!(
                 "Prince of Persia Macintosh Native ", env!("CARGO_PKG_VERSION"),
                 "\n\nA native Rust implementation of the Macintosh game by Jordan Mechner.\n\nUse the arrow keys to move and Shift to step carefully, grab, pick up items or strike."
             ), window).map_err(|e| e.to_string())?,
-            New => {session.new_game(data)?; self.current = None;}
-            End => {session.title(); self.current = None;}
+            New => {
+                session.new_game(data)?;
+                self.current = None;
+                return Ok(Outcome::ResetAudio);
+            }
+            End => {
+                session.title();
+                self.current = None;
+                return Ok(Outcome::ResetAudio);
+            }
             Open => {
                 if let Some(path) = choose(window, pump, Pick::Open(self.dir))? {
                     let save = SaveGame::read(&path)?;
                     session.open(data, save)?;
                     self.current = Some(path);
+                    return Ok(Outcome::ResetAudio);
                 }
             }
-            Save | SaveAs => {self.save(session, window, pump, action == SaveAs)?;}
-            Quit => return Ok(true),
-            Pause => session.paused = !session.paused,
+            Save | SaveAs => {
+                self.save(session, window, pump, action == SaveAs)?;
+            }
+            Quit => return Ok(Outcome::Quit),
+            Pause => {
+                session.paused = !session.paused;
+                if session.paused && session.mixer.pause() {
+                    return Ok(Outcome::ResetAudio);
+                }
+            }
             Sounds | Music => {
                 let options = pop1mac::save::Options {
                     sounds: session.sounds ^ (action == Sounds),
@@ -196,11 +219,21 @@ impl Files<'_> {
                 };
                 options.write(&self.dir.join("OPTS"))?;
                 session.audio(options.sounds, options.music);
+                return Ok(Outcome::ResetAudio);
             }
-            Level => session.hud.show_level(&session.game),
-            Time => session.hud.show_time(&session.game),
-            Restart => session.retry(data)?,
+            Level | Time => {
+                if action == Level {
+                    session.hud.show_level(&session.game);
+                } else {
+                    session.hud.show_time(&session.game);
+                }
+                session.paused = false;
+            }
+            Restart => {
+                session.retry(data)?;
+                return Ok(Outcome::ResetAudio);
+            }
         }
-        Ok(false)
+        Ok(Outcome::Continue)
     }
 }
