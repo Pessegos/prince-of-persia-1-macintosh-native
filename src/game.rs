@@ -605,7 +605,7 @@ impl Game {
         if falling && self.player.frame == 80 {
             self.grab_delay = 12;
         }
-        let contact = physics::contact(&self.player, &world);
+        let contact = self.physics.contact;
         let guard_world = Terrain {
             floating: false,
             ..world
@@ -616,10 +616,7 @@ impl Game {
         if self.combat.lethal_hit {
             self.kills = self.kills.saturating_add(1);
         }
-        let guard_contact = self
-            .combat
-            .foe()
-            .and_then(|guard| physics::contact(guard, &guard_world));
+        let guard_contact = self.combat.floor_contact();
         if self.room_delay == 0 {
             let room = self.player.room;
             self.physics.transition(&world, &mut self.player);

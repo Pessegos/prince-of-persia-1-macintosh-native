@@ -16,6 +16,7 @@ const WALL: Tile = Tile {
 #[derive(Clone, Debug, Default)]
 pub struct Physics {
     previous: Option<Bounds>,
+    pub(crate) contact: Option<Position>,
     screamed: bool,
 }
 
@@ -283,6 +284,10 @@ impl Physics {
         actor.animate(animations, world.floating, events)?;
         actor.accelerate(world.floating);
         let bounds = actor.bounds(world.data, world.guard_bank);
+        // CODE 3 computes the foot column before a landing, wall impact
+        // or sword hit can advance the actor to a second pose.
+        let col = world.col(actor);
+        let supported = supported_pose(actor, animations);
         // The Mac keeps the pre-impact bounds for the wall check below.
         if guard.is_some_and(|foe| crate::combat::blocks_path(actor, foe)) {
             actor.y = baseline(actor.row);
@@ -323,6 +328,7 @@ impl Physics {
             }
             _ => (),
         }
+        self.contact = contact_at(actor, world, col, supported);
         let tile = world.ahead(actor, 0);
         if tile.kind == 2 && actor.hp > 0 {
             let state = spike_state(tile.modifier);
@@ -378,12 +384,25 @@ fn supported_pose(actor: &Actor, animations: &Animations) -> bool {
 }
 
 pub fn contact(actor: &Actor, world: &Terrain<'_>) -> Option<Position> {
-    let column = world.col(actor);
+    contact_at(
+        actor,
+        world,
+        world.col(actor),
+        supported_pose(actor, &world.data.animations),
+    )
+}
+
+fn contact_at(
+    actor: &Actor,
+    world: &Terrain<'_>,
+    column: i16,
+    supported: bool,
+) -> Option<Position> {
     let above = matches!(actor.frame,87..=99|135..=140);
     if above || actor.frame == 79 && world.tile(actor, column, actor.row - 1).kind == 11 {
         return position(world.level, actor.room, column, actor.row - 1);
     }
-    if matches!(actor.action, 0 | 1 | 5 | 7) && supported_pose(actor, &world.data.animations) {
+    if matches!(actor.action, 0 | 1 | 5 | 7) && supported {
         position(world.level, actor.room, column, actor.row)
     } else {
         None
@@ -393,6 +412,35 @@ pub fn contact(actor: &Actor, world: &Terrain<'_>) -> Option<Position> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_landing_checks_the_column_under_the_falling_pose() {
+        let data = crate::data::fixture(&[106, 107]);
+        let world = Terrain {
+            data: &data,
+            level: &data.levels[1],
+            guard_bank: 1750,
+            floating: false,
+        };
+        let mut actor = Actor::new(
+            Role::Prince,
+            Position { room: 1, tile: 21 },
+            true,
+            3,
+            data.animations.start(7).unwrap(),
+        );
+        actor.frame = 107;
+        actor.action = 5;
+        actor.x = 89;
+        // The fall and landing put the foot two units apart, straddling
+        // the edge of a plate in the palace.
+        let fall = column(actor.x + 2);
+        let landing = column(actor.x + 4);
+        assert_eq!(contact_at(&actor, &world, fall, true).unwrap().tile, 21);
+        assert_eq!(contact_at(&actor, &world, landing, true).unwrap().tile, 22);
+        assert_eq!(contact_at(&actor, &world, landing, false), None);
+    }
+
     #[test]
     fn gate_clearance_depends_on_pose_height() {
         let gate = Tile {

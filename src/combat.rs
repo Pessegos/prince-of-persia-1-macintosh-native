@@ -93,6 +93,10 @@ impl Combat {
         self.current.as_ref().map(|duel| &duel.guard)
     }
 
+    pub(crate) fn floor_contact(&self) -> Option<Position> {
+        self.current.as_ref()?.physics.contact
+    }
+
     pub(crate) fn blocker(&self) -> Option<&Actor> {
         self.current
             .as_ref()
