@@ -1,7 +1,10 @@
 //! Movement decisions at the current animation frame, before the next
 //! sequence step. The keyboard has both held keys and buffered presses.
 
-use crate::level::{Level, Position, Tile};
+use crate::{
+    actor::Bounds,
+    level::{Level, Position, Tile},
+};
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Input {
@@ -19,6 +22,7 @@ pub struct State<'a> {
     pub x: i16,
     pub y: i16,
     pub foot_x: i16,
+    pub bounds: Bounds,
     pub row: i8,
     pub room: u8,
     pub sword: bool,
@@ -99,7 +103,7 @@ impl State<'_> {
     fn barrier(&self, col: i16, tile: Tile) -> Option<i16> {
         // Distances are measured from the front of the current pose.
         let (near, far) = match tile.kind {
-            4 if tile.modifier / 4 + 7 >= 43 => return None,
+            4 if i16::from(tile.modifier / 4) + 7 >= self.bounds.height => return None,
             4 | 7 | 12 => (10, 0),
             13 => (0, 10),
             18 => (-1, 13),
@@ -107,17 +111,12 @@ impl State<'_> {
             _ => return None,
         };
         let start = 65 + 14 * col;
-        let front = self.x
-            + self.sign()
-                * match self.frame {
-                    51 => -1,
-                    52 => 1,
-                    _ => 0,
-                };
+        // CODE 4, $19f8 uses the sprite's collision edges. At the left
+        // room boundary a half-pixel pose can round past the actor's x.
         let gap = if self.left {
-            front - (start + 13 - far)
+            self.bounds.hit_left() - (start + 13 - far)
         } else {
-            start + near - front
+            start + near - self.bounds.hit_right()
         };
         (gap >= 0).then_some(gap)
     }
@@ -659,12 +658,37 @@ mod tests {
             x: 77,
             y: 118,
             foot_x: 74,
+            bounds: Bounds {
+                left: 73,
+                right: 77,
+                height: 43,
+                inset: 0,
+            },
             row: 1,
             room: 1,
             sword: false,
             exit_open: false,
             level,
         }
+    }
+
+    #[test]
+    fn a_gate_across_the_room_boundary_limits_the_step_from_the_pose_edge() {
+        let level = level(&[(19, 4), (1956, 1)]);
+        let state = State {
+            room: 2,
+            x: 57,
+            foot_x: 54,
+            bounds: Bounds {
+                left: 54,
+                right: 58,
+                height: 43,
+                inset: 0,
+            },
+            ..standing(&level)
+        };
+        assert_eq!(state.step_limit(), (3, Limit::Wall(4)));
+        assert_eq!(Controls::default().decide(&state, RIGHT), Some(31));
     }
 
     #[test]

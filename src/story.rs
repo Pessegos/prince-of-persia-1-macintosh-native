@@ -465,6 +465,7 @@ impl Story {
                 x: shadow.x,
                 y: shadow.y,
                 foot_x: shadow.foot(anim),
+                bounds: shadow.bounds(data, guard_bank(self.number)),
                 row: shadow.row,
                 room: shadow.room,
                 sword: shadow.sword,

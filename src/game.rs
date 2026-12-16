@@ -272,6 +272,7 @@ impl Game {
             x: p.x,
             y: p.y,
             foot_x: p.foot(&data.animations),
+            bounds: p.bounds(data, guard_bank(self.number)),
             row: p.row,
             room: p.room,
             sword: p.sword,
