@@ -4,12 +4,16 @@ use std::time::Duration;
 
 #[derive(Default)]
 pub struct Pacer {
-    last_tick: u128,
+    last_tick: u64,
 }
 
 impl Pacer {
     pub fn ready(&mut self, elapsed: Duration, sword_drawn: bool) -> bool {
         let tick = elapsed.as_nanos() * 60 / 1_000_000_000;
+        self.ready_tick(tick as u64, sword_drawn)
+    }
+
+    pub fn ready_tick(&mut self, tick: u64, sword_drawn: bool) -> bool {
         // The wait loop continues while elapsed ticks <= 5 (6 in combat).
         let step = if sword_drawn { 7 } else { 6 };
         if tick < self.last_tick + step {

@@ -21,5 +21,6 @@ pub mod save;
 pub mod scenery;
 pub mod screen;
 pub mod sequence;
+pub mod session;
 pub mod story;
 pub mod timing;
