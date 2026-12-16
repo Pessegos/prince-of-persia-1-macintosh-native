@@ -4,6 +4,7 @@
 use crate::{
     environment::Environment,
     level::{Level, Position, Tile},
+    occlusion::{Overlap, Overlaps},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +32,8 @@ pub struct Fill {
 pub struct Scenery {
     pub back_fills: Vec<Fill>,
     pub back: Vec<Draw>,
+    /// Slabs and ledges interleaved with actors in cell order.
+    pub(crate) middle: Vec<(i16, Draw)>,
     pub front_fills: Vec<Fill>,
     pub front: Vec<Draw>,
 }
@@ -54,49 +57,68 @@ const EMPTY: Tile = Tile {
 /// Render an initialized level. The room above contributes a narrow strip
 /// along the ceiling. At an unlinked top edge this strip is solid flooring.
 pub fn room(level: &Level, number: u8, palace: bool, tick: u32) -> Scenery {
-    draw_room(level, number, palace, tick, None, None)
+    draw_room(
+        level,
+        number,
+        palace,
+        tick,
+        None,
+        None,
+        &Overlaps::default(),
+    )
 }
 
 /// During play the simulation owns all animation phases.
-pub fn player_room(
+pub(crate) fn player_room(
     level: &Level,
     number: u8,
     palace: bool,
     env: &Environment,
     player_tile: Option<u8>,
+    mut overlaps: Overlaps,
 ) -> Scenery {
-    let mut list = draw_room(level, number, palace, 0, Some(env), player_tile);
     let bank = if palace { 2200 } else { 1200 };
+    let mut falling = Vec::new();
     for slab in env.falling_slabs() {
         let x = i16::from(slab.position.tile % 10) * 64;
         let y = if slab.position.room == 0 {
             continue;
-        } else if slab.position.room == number {
+        } else if slab.position.room == number && slab.y < 210 {
             slab.y
         } else if level
             .room(number)
-            .is_some_and(|r| r.up == slab.position.room)
+            .is_some_and(|r| r.up == slab.position.room && slab.y >= 174)
         {
-            slab.y - 192
+            slab.y - 189
         } else if level
             .room(number)
-            .is_some_and(|r| r.down == slab.position.room)
+            .is_some_and(|r| r.down == slab.position.room && slab.y < 18)
         {
             slab.y + 192
         } else {
             continue;
         };
-        for (slot, dx, dy) in [(41, 0, -6), (43, 0, 0), (42, 64, -2)] {
-            list.back.push(Draw {
-                bank,
-                slot,
-                x: x + dx,
-                y: 2 * y + dy,
-                clip_top: 0,
-                clip_right: 0,
-            });
+        falling.push((overlaps.slab(x / 64, y), x, y));
+    }
+    let mut list = draw_room(level, number, palace, 0, Some(env), player_tile, &overlaps);
+    // A detached slab retains the last tilted pose of the loose floor.
+    falling.sort_by_key(|&(_, _, y)| -y);
+    for (order, x, y) in falling {
+        for (slot, dx, dy) in [(70, 0, -6), (74, 0, 0), (72, 64, -2)] {
+            list.middle.push((
+                order,
+                Draw {
+                    bank,
+                    slot,
+                    x: x + dx,
+                    y: 2 * y + dy,
+                    clip_top: 0,
+                    clip_right: 0,
+                },
+            ));
         }
     }
+    list.middle.sort_by_key(|&(order, _)| order);
     list
 }
 
@@ -107,6 +129,7 @@ fn draw_room(
     tick: u32,
     env: Option<&Environment>,
     player_tile: Option<u8>,
+    overlaps: &Overlaps,
 ) -> Scenery {
     let mut list = Scenery::default();
     let Some(current) = level.room(number) else {
@@ -126,7 +149,7 @@ fn draw_room(
         }
         tile
     };
-    for band in 0..4 {
+    for (band, cells) in overlaps.0.iter().enumerate() {
         let ceiling = band == 3;
         let row = if ceiling { 2 } else { 2 - band };
         let id = if ceiling { current.up } else { number };
@@ -145,7 +168,7 @@ fn draw_room(
         } else {
             left.and_then(|r| level.room(r.down))
         };
-        for col in 0..10 {
+        for (col, &overlap) in cells.iter().enumerate() {
             let index = row * 10 + col;
             let tile = at(id, index, FLOOR);
             let previous = if col > 0 {
@@ -181,6 +204,15 @@ fn draw_room(
                 let bottom = gate_bottom(previous.modifier);
                 list.front.push(cell.shape(51, 0, bottom - 2));
                 cell.bars(&mut list.front, bottom);
+            }
+            if let Some(overlap) = overlap {
+                let second_left = if col > 1 {
+                    at(id, index - 2, FLOOR)
+                } else {
+                    at(left_id, row * 10 + 9, WALL)
+                };
+                let order = (band * 10 + col) as i16;
+                cell.overlap(&mut list, order, overlap, second_left, &colours[row], col);
             }
             cell.paint(&mut list, &colours[row][..], col, id == level.start.room);
             if !ceiling {
@@ -243,6 +275,59 @@ impl Cell {
             draw.clip_right = (self.x + 32) * 2;
         }
         draw
+    }
+
+    fn overlap(
+        &self,
+        list: &mut Scenery,
+        order: i16,
+        overlap: Overlap,
+        second_left: Tile,
+        colours: &[[u8; 11]],
+        col: usize,
+    ) {
+        let kind = self.tile.kind;
+        // A ledge extends across its own tile and the joint to its right.
+        // While climbing, the hand-shaped cutout replaces the usual surface.
+        let mut edge = Scenery::default();
+        if !self.ceiling {
+            if self.previous.kind != 0 {
+                if overlap != Overlap::Ledge || kind == 0 || col == 0 || second_left.kind != 0 {
+                    return;
+                }
+                if self.previous.kind == 1 && kind != 20 {
+                    edge.back.push(self.shape(42, 0, 2));
+                }
+            }
+            if let Overlap::Climb(slot) = overlap
+                && matches!(kind, 1 | 3..=8 | 11 | 16 | 18 | 19 | 25)
+            {
+                edge.back
+                    .push(self.shape(usize::from(slot), 0, i16::from(kind == 5)));
+            } else {
+                self.surface(&mut edge);
+                match kind {
+                    2 => self.objects(&mut edge),
+                    10 => edge.back.extend(self.bubbles()),
+                    22 => edge.back.push(self.draw(
+                        150,
+                        if self.tile.modifier == 1 { 11 } else { 10 },
+                        0,
+                        -3,
+                    )),
+                    _ => {}
+                }
+            }
+        }
+        if kind != 11 {
+            self.base(&mut edge, colours, col);
+        }
+        if self.ceiling {
+            list.front.extend(edge.back.into_iter().take(1));
+        } else {
+            list.middle
+                .extend(edge.back.into_iter().map(|draw| (order, draw)));
+        }
     }
 
     fn paint(&self, list: &mut Scenery, colours: &[[u8; 11]], col: usize, entrance: bool) {
@@ -673,6 +758,29 @@ mod tests {
     }
 
     #[test]
+    fn a_falling_slab_passes_behind_the_ceiling_and_the_next_ledge() {
+        let mut bytes = fixture();
+        bytes[4] = 1;
+        let mut level = Level::parse(&bytes).unwrap();
+        let env = Environment::new(&mut level, 2);
+        let mut overlaps = Overlaps::default();
+        assert_eq!(overlaps.slab(3, 17), 23);
+        let scene = player_room(&level, 1, false, &env, None, overlaps);
+        let ledge: Vec<_> = scene
+            .middle
+            .iter()
+            .map(|(order, d)| (*order, d.slot, d.x, d.y))
+            .collect();
+        assert_eq!(ledge, [(24, 41, 256, 124), (24, 43, 256, 130)]);
+        assert!(
+            scene
+                .front
+                .iter()
+                .any(|d| (d.slot, d.x, d.y) == (43, 256, 4))
+        );
+    }
+
+    #[test]
     fn pillar_splits_around_the_player_and_reaches_the_row_above() {
         let mut bytes = fixture();
         bytes[13] = 3;
@@ -699,8 +807,8 @@ mod tests {
         bytes[11] = 4;
         let mut level = Level::parse(&bytes).unwrap();
         let env = Environment::new(&mut level, 2);
-        let gate = player_room(&level, 1, false, &env, Some(11));
-        let clear = player_room(&level, 1, false, &env, Some(12));
+        let gate = player_room(&level, 1, false, &env, Some(11), Overlaps::default());
+        let clear = player_room(&level, 1, false, &env, Some(12), Overlaps::default());
         assert_eq!(gate.back, clear.back);
         assert!(
             gate.front

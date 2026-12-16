@@ -22,6 +22,20 @@ pub const FULL: Clip = Clip {
     ..VIEW
 };
 
+// The Mac temporarily substitutes these indices for the thirteen colours
+// of the Prince's costume when blitting the shadow. Scenery and weapons
+// retain their original colours even where they meet the silhouette.
+const SHADOW: [u8; 13] = [5, 6, 7, 23, 24, 25, 16, 17, 3, 4, 5, 18, 19];
+
+fn visible_health(actor: &Actor, level: u8, blink: bool) -> u8 {
+    match actor.role {
+        Role::Mouse | Role::Skeleton => 0,
+        Role::Shadow if level != 12 => 0,
+        _ if actor.hp == 1 && blink && level != 15 => 0,
+        _ => actor.hp,
+    }
+}
+
 pub struct Screen {
     pub pixels: Vec<u8>,
     pub palette: Palette,
@@ -43,6 +57,10 @@ impl Screen {
 
     /// The anchor is the registration point, not the top left of the shape.
     pub fn blit(&mut self, sprite: &Sprite, x: i16, y: i16, mirror: bool, clip: Clip) {
+        self.paint(sprite, x, y, mirror, clip, false);
+    }
+
+    fn paint(&mut self, sprite: &Sprite, x: i16, y: i16, mirror: bool, clip: Clip, shadow: bool) {
         let w = sprite.width as i32;
         let h = sprite.height as i32;
         let x = i32::from(x)
@@ -73,7 +91,11 @@ impl Screen {
                 };
                 let colour = source[col];
                 if colour != TRANSPARENT {
-                    *pixel = colour;
+                    *pixel = if shadow && (90..=102).contains(&colour) {
+                        SHADOW[usize::from(colour - 90)]
+                    } else {
+                        colour
+                    };
                 }
             }
         }
@@ -117,40 +139,78 @@ impl Screen {
         }
     }
 
-    fn draw_actor(&mut self, data: &GameData, game: &Game, actor: &Actor) {
+    fn draw_actor(&mut self, data: &GameData, game: &Game, actor: &Actor, reflection: bool) {
         let Some(pose) = actor.pose(&data.animations) else {
             return;
         };
         let guard = guard_bank(game.number);
         let bounds = actor.bounds(data, guard);
-        let clip = occlusion::clip(&game.level, actor, bounds, pose, palace(game.number));
+        let mut clip = occlusion::clip(&game.level, actor, bounds, pose, palace(game.number));
+        if game.number == 4 && actor.room == 4 && actor.role == Role::Shadow {
+            clip = occlusion::mirror(clip, reflection);
+        }
         let (x, y) = pose.anchor(actor.x, actor.y, actor.left);
         let bank = if pose.bank == 5 { guard } else { 400 };
-        if let Some(sprite) = data.sprite(bank, pose.sprite) {
-            self.blit(sprite, x, y, !actor.left, clip);
-        }
-        if (actor.sword
-            || (229..238).contains(&actor.frame)
-            || (actor.role == Role::Shadow && actor.hp != 0))
+        let shadow = (actor.role == Role::Shadow && !reflection)
+            || (actor.role == Role::Prince && game.story.merging());
+        // A living guard holds the sword even in his idle pose.
+        if !reflection
+            && (actor.sword
+                || (229..238).contains(&actor.frame)
+                || (actor.role == Role::Guard && actor.hp != 0))
             && let Some((slot, dx, dy)) = data.animations.sword(pose)
             && let Some(sword) = data.sprite(700, slot)
         {
             self.blit(sword, x + dx * actor.facing(), y + dy, !actor.left, clip);
         }
+        if let Some(sprite) = data.sprite(bank, pose.sprite) {
+            self.paint(sprite, x, y, !actor.left, clip, shadow);
+        }
+    }
+
+    fn impact(&mut self, data: &GameData, game: &Game, actor: &Actor) {
+        if actor.frame == 178 {
+            return;
+        }
+        let Some(pose) = actor.pose(&data.animations) else {
+            return;
+        };
+        let prince = actor.role == Role::Prince;
+        let (bank, slot) = if prince {
+            (400, 219)
+        } else {
+            (guard_bank(game.number), 2)
+        };
+        let Some(sprite) = data.sprite(bank, slot) else {
+            return;
+        };
+        let (dx, dy) = match actor.frame {
+            185 | 106..=110 => (5, 4),
+            177 => (-5, 0),
+            _ if prince => (5, -15),
+            _ => (5, -11),
+        };
+        // Apply the offset before conversion to the eight-sevenths grid.
+        let half = i16::from((pose.flags & 128 != 0) == actor.left);
+        let x = 2 * (actor.x - 58) + half + actor.facing() * (2 * i16::from(pose.dx) + dx);
+        let y = actor.y + i16::from(pose.dy) + dy;
+        self.blit(sprite, x * 8 / 7 * 2, y * 2, !actor.left, VIEW);
     }
 
     fn health(&mut self, data: &GameData, game: &Game, enemy: Option<&Actor>) {
-        for i in 0..game.player.max_hp {
-            let slot = if i < game.player.hp { 217 } else { 218 };
+        let blink = game.clock.within_minute().is_multiple_of(2);
+        let player = &game.player;
+        let hp = visible_health(player, game.number, blink);
+        for i in 0..player.max_hp {
+            let slot = if i < hp { 217 } else { 218 };
             if let Some(icon) = data.sprite(400, slot) {
                 self.blit(icon, 8 + 16 * i16::from(i), 396, false, FULL);
             }
         }
         if let Some(foe) = enemy
-            && foe.role == Role::Guard
             && let Some(icon) = data.sprite(guard_bank(game.number), 1)
         {
-            for i in 0..foe.hp {
+            for i in 0..visible_health(foe, game.number, blink) {
                 self.blit(icon, 616 - 16 * i16::from(i), 396, false, FULL);
             }
         }
@@ -169,30 +229,51 @@ impl Screen {
         let col = column(player.foot(&data.animations));
         let tile = ((0..10).contains(&col) && (0..3).contains(&player.row))
             .then(|| player.row as u8 * 10 + col as u8);
+        let shadow = game.story.shadow().filter(|a| a.room == player.room);
+        let enemy = foe.or(shadow);
+        let mut overlaps = occlusion::Overlaps::default();
+        let mut actors = [
+            (Some(player), false),
+            (enemy, false),
+            (game.story.mouse(), false),
+            (game.story.reflection(), true),
+        ]
+        .map(|(actor, reflection)| {
+            let actor = actor.filter(|a| a.room == player.room)?;
+            let pose = actor.pose(&data.animations)?;
+            let bounds = actor.bounds(data, guard_bank(game.number));
+            let order = overlaps.actor(actor, bounds, pose);
+            Some((order, actor, reflection))
+        });
+        actors.sort_by_key(|actor| actor.map(|(order, _, _)| order));
         let list = scenery::player_room(
             &game.level,
             player.room,
             palace(game.number),
             &game.environment,
             tile,
+            overlaps,
         );
         self.layer(data, &list.back_fills, &list.back);
-        for actor in [
-            game.story.reflection(),
-            game.story.mouse(),
-            game.story.shadow(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if actor.room == player.room {
-                self.draw_actor(data, game, actor);
+        let mut middle = list.middle.into_iter().peekable();
+        for (order, actor, reflection) in actors.into_iter().flatten() {
+            while let Some((_, draw)) = middle.next_if(|&(cell, _)| cell <= order) {
+                self.layer(data, &[], &[draw]);
             }
+            self.draw_actor(data, game, actor, reflection);
         }
-        if let Some(foe) = foe {
-            self.draw_actor(data, game, foe);
+        if game.player_hurt {
+            self.impact(data, game, player);
+            self.palette[2] = self.palette[9];
         }
-        self.draw_actor(data, game, player);
+        if game.guard_hurt
+            && let Some(actor) = enemy
+        {
+            self.impact(data, game, actor);
+        }
+        for (_, draw) in middle {
+            self.layer(data, &[], &[draw]);
+        }
         self.layer(data, &list.front_fills, &list.front);
         if game.flipped {
             let (top, bottom) = self.pixels[..384 * WIDTH].split_at_mut(192 * WIDTH);
@@ -205,13 +286,47 @@ impl Screen {
                 a.swap_with_slice(b);
             }
         }
-        self.health(data, game, foe);
+        self.health(data, game, enemy);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shadow_only_replaces_the_costume_colours() {
+        let mut screen = Screen::new([[0; 3]; 256]);
+        let sprite = Sprite {
+            width: 5,
+            height: 1,
+            x: 0,
+            y: 0,
+            pixels: vec![89, 90, TRANSPARENT, 102, 103],
+        };
+        screen.paint(&sprite, 5, 0, true, VIEW, true);
+        assert_eq!(&screen.pixels[..5], &[103, 19, 1, 5, 89]);
+        screen.blit(&sprite, 0, 0, false, VIEW);
+        assert_eq!(&screen.pixels[..5], &[89, 90, 1, 102, 103]);
+    }
+
+    #[test]
+    fn the_last_heart_blinks_and_only_the_duelling_shadow_has_a_meter() {
+        let mut actor = Game::new(&crate::data::fixture(&[15])).unwrap().player;
+        actor.hp = 1;
+        assert_eq!(visible_health(&actor, 4, true), 0);
+        assert_eq!(visible_health(&actor, 4, false), 1);
+        assert_eq!(visible_health(&actor, 15, true), 1);
+        actor.role = Role::Shadow;
+        assert_eq!(visible_health(&actor, 4, false), 0);
+        assert_eq!(visible_health(&actor, 12, false), 1);
+        actor.role = Role::Guard;
+        actor.hp = 0;
+        assert_eq!(visible_health(&actor, 4, false), 0);
+        actor.hp = 3;
+        assert_eq!(visible_health(&actor, 4, true), 3);
+    }
+
     #[test]
     fn clips_both_facings_and_preserves_masked_pixels() {
         let mut screen = Screen::new([[0; 3]; 256]);

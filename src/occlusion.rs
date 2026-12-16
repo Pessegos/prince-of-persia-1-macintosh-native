@@ -28,6 +28,107 @@ fn column(x: i16) -> i16 {
     (x - 58).div_euclid(14)
 }
 
+// In level four the glass shows a normal reflection. After it breaks, the
+// shadow emerges eight pixels further to the right, with its own palette.
+pub fn mirror(clip: Clip, reflection: bool) -> Clip {
+    if reflection {
+        Clip {
+            left: 264,
+            top: 6,
+            ..PLAYFIELD
+        }
+    } else {
+        Clip {
+            left: 272,
+            right: 640,
+            ..clip
+        }
+    }
+}
+
+fn row(y: i16) -> i16 {
+    ((y + 60) / 63) % 4 - 1
+}
+
+/// Out-of-room objects precede the bottom row. The Mac then visits cells
+/// from left to right, bottom to top, drawing ledges before their actors.
+fn order(row: i16, col: i16) -> i16 {
+    if (0..3).contains(&row) && (0..10).contains(&col) {
+        (2 - row) * 10 + col
+    } else {
+        -1
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Overlap {
+    Ledge,
+    Climb(u8),
+}
+
+/// The fourth band is the bottom edge of the room above.
+#[derive(Default)]
+pub(crate) struct Overlaps(pub [[Option<Overlap>; 10]; 4]);
+
+impl Overlaps {
+    fn mark(&mut self, row: i16, col: i16, overlap: Overlap) {
+        if (0..10).contains(&col) && row < 3 {
+            let entry = &mut self.0[(2 - row.max(-1)) as usize][col as usize];
+            if *entry != Some(Overlap::Ledge) {
+                *entry = Some(overlap);
+            }
+        }
+    }
+
+    pub fn slab(&mut self, col: i16, y: i16) -> i16 {
+        self.mark(row(y), col + 1, Overlap::Ledge);
+        self.mark(row(y - 18), col + 1, Overlap::Ledge);
+        order(row(y), col)
+    }
+
+    /// Return the actor's draw order and mark the ledges that can pass
+    /// in front of this pose. Hanging frames have their own finger masks.
+    pub fn actor(&mut self, actor: &Actor, bounds: Bounds, frame: Frame) -> i16 {
+        let bottom = actor.y + i16::from(frame.dy);
+        let bottom_row = row(bottom);
+        let col = crate::control::column(frame.foot_x(actor.x, actor.left));
+        let airborne = matches!(actor.action, 2..=4 | 6);
+        let climbing = (137..=144).contains(&actor.frame);
+        if airborne || climbing || (actor.action == 5 && (102..=106).contains(&actor.frame)) {
+            let left = column(bounds.left) - i16::from(actor.sword && actor.left);
+            let right = column(bounds.right) + i16::from(actor.sword && !actor.left);
+            let head_row = row(head(bottom, bounds));
+            for x in left.max(0)..=right.min(9) {
+                if head_row < 0 {
+                    self.mark(head_row, x, Overlap::Ledge);
+                }
+                let overlap = match climbing {
+                    true if actor.left || x != col => continue,
+                    true => Overlap::Climb(actor.frame - 117),
+                    false => Overlap::Ledge,
+                };
+                if actor.action != 2 && bottom_row >= 0 {
+                    self.mark(bottom_row, x, overlap);
+                }
+                if head_row >= 0 && head_row != bottom_row {
+                    self.mark(head_row, x, overlap);
+                }
+            }
+        }
+        let shift = i16::from(airborne || (135..=148).contains(&actor.frame));
+        if actor.action == 1 {
+            order(bottom_row, column(bounds.left).max(0) - shift)
+        } else {
+            order(i16::from(actor.row), col - shift)
+        }
+    }
+}
+
+fn head(bottom: i16, bounds: Bounds) -> i16 {
+    let top = bottom - bounds.height + 1;
+    if top >= 192 { 0 } else { top }
+}
+
 pub fn clip(level: &Level, actor: &Actor, bounds: Bounds, frame: Frame, palace: bool) -> Clip {
     if (224..229).contains(&actor.frame) {
         return exit_clip(level, actor.room, palace);
@@ -74,11 +175,8 @@ struct Pose {
 impl Pose {
     fn clip(self, level: &Level, bounds: Bounds) -> Clip {
         let mut clip = PLAYFIELD;
-        let mut top = self.bottom - bounds.height + 1;
-        if top >= 192 {
-            top = 0;
-        }
-        let head_row = (((top + 60) / 63) % 4 - 1) as i8;
+        let top = head(self.bottom, bounds);
+        let head_row = row(top) as i8;
         let tile = |col, row| {
             position(level, self.room, col, row)
                 .and_then(|pos| level.tile(pos))
@@ -160,6 +258,42 @@ mod tests {
         height: 37,
         inset: 0,
     };
+
+    #[test]
+    fn shadow_emerges_beyond_the_edge_of_the_reflection() {
+        let glass = mirror(PLAYFIELD, true);
+        assert_eq!((glass.left, glass.top), (264, 6));
+        let shadow = mirror(
+            Clip {
+                right: 256,
+                ..PLAYFIELD
+            },
+            false,
+        );
+        assert_eq!((shadow.left, shadow.right), (272, 640));
+    }
+
+    #[test]
+    fn a_rightward_climb_draws_the_hand_mask_after_the_prince() {
+        let data = crate::data::fixture(&[15]);
+        let mut actor = crate::game::Game::new(&data).unwrap().player;
+        actor.frame = 139;
+        actor.action = 6;
+        actor.row = 1;
+        actor.left = false;
+        actor.x = 95;
+        actor.y = 95;
+        let frame = actor.pose(&data.animations).unwrap();
+        let mut overlaps = Overlaps::default();
+        assert_eq!(overlaps.actor(&actor, BOUNDS, frame), 11);
+        assert_eq!(overlaps.0[1][2], Some(Overlap::Climb(22)));
+        assert_eq!(overlaps.0[2][2], Some(Overlap::Climb(22)));
+        assert_eq!(overlaps.0[2][3], None);
+        actor.left = true;
+        let mut overlaps = Overlaps::default();
+        overlaps.actor(&actor, BOUNDS, frame);
+        assert_eq!(overlaps.0[1][2], None);
+    }
 
     #[test]
     fn ceiling_masks_both_shoulders_but_an_open_edge_allows_a_climb() {
