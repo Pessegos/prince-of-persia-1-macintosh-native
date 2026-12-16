@@ -37,6 +37,7 @@ pub(crate) struct Duel {
     recovery: u8,
     cautious: u8,
     parried: u8,
+    player_col: Option<i16>,
     player_was_armed: bool,
     pursuing: bool,
     alerted: bool,
@@ -209,6 +210,7 @@ impl Combat {
                     guard.row += rows;
                     guard.room = player.room;
                     duel.physics = Physics::default();
+                    duel.player_col = None;
                     self.rooms[slot] = None;
                     self.current = Some(duel);
                     return Ok(());
@@ -298,6 +300,7 @@ impl Combat {
                 recovery: 0,
                 cautious: 0,
                 parried: 0,
+                player_col: None,
                 player_was_armed: false,
                 // Falling in combat sets the pursuit flag (CODE 3, $499a).
                 // The skeleton keeps it when it reappears one room below.
@@ -324,10 +327,10 @@ impl Combat {
         let guard = &duel.guard;
         // CODE 3, $1924 checks the alive flag before $4d5c notices
         // the guard's last injury. Both demo fighters can still roll.
-        duel.sight = if self.lethal_hit && player.hp > 0 {
-            line_of_sight(world, player, guard)
+        duel.sight = if player.hp > 0 && (guard.hp > 0 || self.lethal_hit) {
+            duel.line_of_sight(world, player)
         } else {
-            sight(world, player, guard)
+            Sight::Hidden
         };
         // CODE 4, $0d24. A loose floor obstructs sight but still permits
         // footwork when the Prince is standing on it with his sword out.
@@ -346,7 +349,7 @@ impl Combat {
         self.player_alive = false;
         if let Some(duel) = self.current.as_mut() {
             duel.sight = if first && (duel.guard.hp > 0 || self.lethal_hit) {
-                line_of_sight(world, player, &duel.guard)
+                duel.line_of_sight(world, player)
             } else {
                 Sight::Hidden
             };
@@ -380,6 +383,7 @@ impl Combat {
             return Ok(());
         };
         let alive = duel.guard.hp > 0;
+        duel.player_col = player_impact.map(|(col, _)| col);
         if duel.player_was_armed && !player.sword && player.frame == 102 {
             duel.pursuing = true;
         }
@@ -449,7 +453,7 @@ impl Combat {
             && player.row == duel.guard.row
             && !matches!(player.frame, 0 | 219..=228)
         {
-            duel.resolve_at(world, player, player_impact, events)?;
+            duel.resolve(world, player, events)?;
         }
         self.lethal_hit = alive && duel.guard.role == Role::Guard && duel.guard.hp == 0;
         Ok(())
@@ -512,36 +516,6 @@ fn guard_chomper(level: &Level, guard: &Actor, foot_col: i16, bounds: Bounds) ->
     None
 }
 
-fn sight(world: &Terrain<'_>, player: &Actor, guard: &Actor) -> Sight {
-    if player.hp == 0 || guard.hp == 0 {
-        return Sight::Hidden;
-    }
-    line_of_sight(world, player, guard)
-}
-
-fn line_of_sight(world: &Terrain<'_>, player: &Actor, guard: &Actor) -> Sight {
-    if player.row != guard.row || player.room != guard.room || matches!(player.frame, 0 | 219..=228)
-    {
-        return Sight::Hidden;
-    }
-    let a = column(player.foot(&world.data.animations));
-    let b = column(guard.foot(&world.data.animations));
-    let mut result = Sight::Clear;
-    for col in a.min(b)..=a.max(b) {
-        let t = tile(world, guard, col);
-        match t.kind {
-            18 if col == a.min(b) => continue,
-            4 if col == a.max(b) => continue,
-            7 | 12 | 20 => return Sight::Hidden,
-            11 | 18 => result = Sight::Obstructed,
-            4 if t.modifier < 112 => result = Sight::Obstructed,
-            k if !floor(k) => result = Sight::Obstructed,
-            _ => {}
-        }
-    }
-    result
-}
-
 // The Macintosh generator mixes the two words, multiplies, then folds the
 // previous low word into the result. Comparisons use a roll from 0 to 255.
 #[derive(Clone, Debug)]
@@ -572,6 +546,7 @@ impl Duel {
             recovery: 0,
             cautious: 0,
             parried: 0,
+            player_col: None,
             player_was_armed: false,
             pursuing: false,
             alerted: false,
@@ -579,7 +554,44 @@ impl Duel {
     }
 
     pub(crate) fn observe(&mut self, world: &Terrain<'_>, player: &Actor) {
-        self.sight = sight(world, player, &self.guard);
+        self.sight = if player.hp > 0 && self.guard.hp > 0 {
+            self.line_of_sight(world, player)
+        } else {
+            Sight::Hidden
+        };
+    }
+
+    fn line_of_sight(&self, world: &Terrain<'_>, player: &Actor) -> Sight {
+        let guard = &self.guard;
+        if player.row != guard.row
+            || player.room != guard.room
+            || matches!(player.frame, 0 | 219..=228)
+        {
+            return Sight::Hidden;
+        }
+        // CODE 3, $1952. A recoil changes the visible pose but sight still
+        // uses the column recorded earlier in that movement step.
+        let a = self
+            .player_col
+            .unwrap_or_else(|| column(player.foot(&world.data.animations)));
+        let b = self.physics.impact.map_or_else(
+            || column(guard.foot(&world.data.animations)),
+            |(col, _)| col,
+        );
+        let mut result = Sight::Clear;
+        for col in a.min(b)..=a.max(b) {
+            let t = tile(world, guard, col);
+            match t.kind {
+                18 if col == a.min(b) => continue,
+                4 if col == a.max(b) => continue,
+                7 | 12 | 20 => return Sight::Hidden,
+                11 | 18 => result = Sight::Obstructed,
+                4 if t.modifier < 112 => result = Sight::Obstructed,
+                k if !floor(k) => result = Sight::Obstructed,
+                _ => {}
+            }
+        }
+        result
     }
 
     pub(crate) fn visible(&self) -> bool {
@@ -840,7 +852,7 @@ fn hurt(
     world: &Terrain<'_>,
     actor: &mut Actor,
     pose: Option<Frame>,
-    body: Option<(i16, Bounds)>,
+    impact_col: Option<i16>,
     events: &mut Vec<Event>,
 ) -> Result<(), String> {
     let anim = &world.data.animations;
@@ -856,7 +868,7 @@ fn hurt(
     // before a bump or trap could change the current pose.
     let impact = pose.map_or(foot, |p| p.foot_x(actor.x, actor.left));
     let distance = edge_distance(impact, actor.left);
-    let col = body.map_or_else(|| column(foot), |(col, _)| col);
+    let col = impact_col.unwrap_or_else(|| column(foot));
     let behind = tile(world, actor, col - actor.facing());
     let seq = if actor.hp == 0 && behind.kind == 0 && distance >= 4 {
         actor.x += (distance - 20) * actor.facing();
@@ -894,16 +906,6 @@ impl Duel {
         player: &mut Actor,
         events: &mut Vec<Event>,
     ) -> Result<(), String> {
-        self.resolve_at(world, player, None, events)
-    }
-
-    fn resolve_at(
-        &mut self,
-        world: &Terrain<'_>,
-        player: &mut Actor,
-        player_impact: Option<(i16, Bounds)>,
-        events: &mut Vec<Event>,
-    ) -> Result<(), String> {
         let guard_hit = react(world, &mut self.guard, player, events)?;
         if guard_hit == Strike::Parry {
             self.parried = 4;
@@ -912,10 +914,16 @@ impl Duel {
         let pose = self.guard.pose(&world.data.animations);
         // The Prince's blow has priority when both would connect.
         if player_hit == Strike::Hit {
-            hurt(world, &mut self.guard, pose, self.physics.impact, events)?;
+            hurt(
+                world,
+                &mut self.guard,
+                pose,
+                self.physics.impact.map(|(col, _)| col),
+                events,
+            )?;
             self.recovery = world.data.animations.table(0x56a0, 12)[self.spawn.skill];
         } else if guard_hit == Strike::Hit {
-            hurt(world, player, pose, player_impact, events)?;
+            hurt(world, player, pose, self.player_col, events)?;
         }
         Ok(())
     }
@@ -973,15 +981,33 @@ mod tests {
         player.frame = 50;
         player.x = 141;
         assert_eq!(column(player.foot(&data.animations)), 5);
-        hurt(
-            &world,
-            &mut player,
-            None,
-            Some((6, Bounds::default())),
-            &mut vec![],
-        )
-        .unwrap();
+        hurt(&world, &mut player, None, Some(6), &mut vec![]).unwrap();
         assert_eq!((player.hp, player.row, player.x), (0, 2, 155));
+    }
+
+    #[test]
+    fn a_recoil_can_leave_the_guard_looking_at_the_wall_for_one_step() {
+        let data = crate::data::fixture(&[160]);
+        let mut level = data.levels[1].clone();
+        level.tile_mut(Position { room: 1, tile: 19 }).unwrap().kind = 20;
+        let world = Terrain {
+            data: &data,
+            level: &level,
+            guard_bank: 1750,
+            floating: false,
+        };
+        let cursor = data.animations.start(7).unwrap();
+        let pos = Position { room: 1, tile: 18 };
+        let mut player = Actor::new(Role::Prince, pos, true, 1, cursor);
+        player.frame = 160;
+        player.sword = true;
+        player.x = 177;
+        let guard = Actor::new(Role::Guard, pos, false, 3, cursor);
+        let mut duel = Duel::shadow(guard);
+        duel.player_col = Some(9);
+        assert_eq!(duel.line_of_sight(&world, &player), Sight::Hidden);
+        duel.player_col = Some(8);
+        assert_eq!(duel.line_of_sight(&world, &player), Sight::Clear);
     }
 
     #[test]
@@ -1361,7 +1387,10 @@ mod tests {
                 guard_bank: 1750,
                 floating: false,
             };
-            assert_eq!(sight(&world, &player, &guard), expected);
+            assert_eq!(
+                Duel::shadow(guard.clone()).line_of_sight(&world, &player),
+                expected
+            );
         }
     }
 
