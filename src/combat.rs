@@ -331,7 +331,7 @@ impl Combat {
         if duel.guard.hp > 0 && (duel.guard.sword || self.jaffar_delay == 0) {
             let noise = events
                 .iter()
-                .any(|e| matches!(e, Event::Sound(5008 | 5016 | 5017 | 5023)));
+                .any(|e| matches!(e, Event::Noise | Event::Sound(5008 | 5016 | 5017 | 5023)));
             if let Some(seq) = duel.choose(world, player, &mut self.random, noise)
                 && !matches!(duel.guard.action, 4 | 5)
             {

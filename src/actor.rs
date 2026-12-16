@@ -78,6 +78,8 @@ pub struct Actor {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
     Sound(i16),
+    /// Alert a nearby guard without playing a sound sample.
+    Noise,
     Shake(u8, i8),
     UseItem,
     NextLevel,
@@ -166,6 +168,7 @@ impl Actor {
                     self.vx = vx.into();
                     self.vy = vy.into();
                 }
+                Sound(0) => events.push(Event::Noise),
                 Sound(1) => events.push(Event::Sound(5023)),
                 Sound(2) => events.push(Event::Sound(5008)),
                 Sound(3) => events.push(Event::Sound(5018)),
@@ -198,6 +201,23 @@ impl Actor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_silent_animation_cue_still_alerts_the_guard() {
+        let data = crate::data::fixture(&[0xf2, 0, 158]);
+        let mut actor = Actor::new(
+            Role::Prince,
+            Position { room: 1, tile: 7 },
+            true,
+            3,
+            data.animations.start(7).unwrap(),
+        );
+        let mut events = Vec::new();
+        actor.animate(&data.animations, false, &mut events).unwrap();
+        assert_eq!(events, [Event::Noise]);
+        assert_eq!(actor.frame, 158);
+    }
+
     #[test]
     fn mirrors_the_box_before_applying_the_pose_inset() {
         let pose = Frame {

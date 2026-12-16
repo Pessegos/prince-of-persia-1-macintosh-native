@@ -611,6 +611,7 @@ impl Game {
         for event in events {
             match event {
                 Event::Sound(id) => self.sounds.push(id),
+                Event::Noise => {}
                 Event::UseItem => self.consume(),
                 Event::Shake(room, row) => self.environment.shake(&mut self.level, room, row),
                 Event::ExitMusic => match self.number {
