@@ -135,6 +135,33 @@ fn alt(modifiers: Mod) -> bool {
         && !modifiers.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD)
 }
 
+/// Whether a key pressed during a scene skips it. The Mac skips on any key
+/// held in its KeyMap but ignores the whole keyboard while Command is down
+/// (CODE 3 $0a3a). Alt and the Command or Windows key carry the port's
+/// commands, so they play that part here, while Ctrl is a game key like
+/// Shift. Volume, media and other keys the system acts on were never part
+/// of the game's keyboard.
+fn skips_scene(scancode: Option<Scancode>, modifiers: Mod) -> bool {
+    use Scancode::*;
+    if alt(modifiers) || modifiers.intersects(Mod::LGUIMOD | Mod::RGUIMOD) {
+        return false;
+    }
+    match scancode {
+        Some(LAlt | RAlt | LGui | RGui) => false,
+        Some(PrintScreen | Mute | VolumeUp | VolumeDown) => false,
+        // From Mode on: AltGr on some layouts, media, browser and phone keys.
+        Some(code) => code.to_i32() < Mode.to_i32(),
+        None => true,
+    }
+}
+
+/// Whether a click lands on the game's picture. The menu bar and the bars
+/// around the picture belong to the port, as the Mac's menu bar and desktop
+/// lie outside the game's window.
+fn inside_game(x: i16, y: i16) -> bool {
+    (0..WIDTH as i16).contains(&x) && (menu::ROW..HEIGHT as i16).contains(&y)
+}
+
 /// The port's command keys, Alt and a letter as in the PoP2 port. On macOS
 /// Command still gives the Mac's own four.
 fn shortcut(key: Keycode, modifiers: Mod) -> Option<Command> {
@@ -543,6 +570,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     if click
                         && !was_open
                         && !menu.active()
+                        && inside_game(x, y)
                         && !session.paused
                         && session.mode != Mode::Playing
                     {
@@ -633,19 +661,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                         flash = None;
                         pending = Input::default();
                     } else if session.mode != Mode::Playing {
-                        if !session.paused
-                            && !matches!(
-                                scancode,
-                                Some(
-                                    Scancode::LCtrl
-                                        | Scancode::RCtrl
-                                        | Scancode::LAlt
-                                        | Scancode::RAlt
-                                        | Scancode::LGui
-                                        | Scancode::RGui
-                                )
-                            )
-                        {
+                        if !session.paused && skips_scene(scancode, keymod) {
                             skip_scene(&data, &mut session, &mut files, stream.as_ref())?;
                         }
                     } else if key == Keycode::Space
@@ -1085,6 +1101,62 @@ mod tests {
         if cfg!(target_os = "macos") {
             assert_eq!(shortcut(Keycode::Q, Mod::LGUIMOD), Some(Command::Quit));
             assert_eq!(shortcut(Keycode::R, Mod::LGUIMOD), None);
+        }
+    }
+
+    #[test]
+    fn scenes_skip_on_game_keys_and_not_on_the_ports_own() {
+        use Scancode::*;
+        let alt = Mod::LALTMOD;
+        // The game's keyboard, Shift and Ctrl included, as in the Mac's KeyMap.
+        for code in [Left, Up, Space, Return, A, LShift, RShift, LCtrl, F1, Kp5] {
+            assert!(skips_scene(Some(code), Mod::NOMOD), "{code:?}");
+        }
+        // AltGr types a character rather than giving a command.
+        assert!(skips_scene(Some(E), Mod::LCTRLMOD | Mod::RALTMOD));
+        // Alt alone, Alt+Enter, Alt+T, Alt+F4 and Alt with a key of no command.
+        for (code, keymod) in [
+            (LAlt, alt),
+            (RAlt, Mod::RALTMOD),
+            (Return, alt),
+            (T, alt),
+            (F4, alt),
+            (X, Mod::RALTMOD),
+        ] {
+            assert!(!skips_scene(Some(code), keymod), "Alt {code:?}");
+        }
+        // Command on the Mac, the Windows key elsewhere.
+        for (code, keymod) in [(LGui, Mod::LGUIMOD), (Q, Mod::LGUIMOD), (Tab, Mod::RGUIMOD)] {
+            assert!(!skips_scene(Some(code), keymod), "Gui {code:?}");
+        }
+        for code in [
+            VolumeUp,
+            VolumeDown,
+            Mute,
+            MediaPlayPause,
+            MediaNextTrack,
+            PrintScreen,
+            Mode,
+            Sleep,
+            AcHome,
+        ] {
+            assert!(!skips_scene(Some(code), Mod::NOMOD), "{code:?}");
+        }
+    }
+
+    #[test]
+    fn clicks_on_the_menu_bar_or_around_the_picture_leave_scenes_alone() {
+        for (x, y) in [(0, menu::ROW), (320, 200), (639, 399)] {
+            assert!(inside_game(x, y), "{x},{y}");
+        }
+        for (x, y) in [
+            (600, 0),
+            (320, menu::ROW - 1),
+            (-1, 200),
+            (640, 200),
+            (320, 400),
+        ] {
+            assert!(!inside_game(x, y), "{x},{y}");
         }
     }
 

@@ -233,7 +233,8 @@ const GROUPS: [(&str, MenuItems); 5] = [
         ],
     ),
 ];
-const ROW: i16 = 23;
+/// The height of the menu bar and of each menu item.
+pub const ROW: i16 = 23;
 
 #[derive(Default)]
 pub struct Menu {
