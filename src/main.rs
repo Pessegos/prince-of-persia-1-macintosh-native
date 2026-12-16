@@ -1,7 +1,6 @@
 use pop1mac::{
     assets::{self, Assets},
-    audio, graphics,
-    level::Level,
+    data::GameData,
 };
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -28,30 +27,9 @@ fn run() -> Result<(), String> {
         (Some("check"), None, None) => {
             let bytes = assets::load(&dir)?;
             let assets = Assets::parse(&bytes)?;
-            for id in 0..=15 {
-                Level::parse(assets.app.get(b"LEVL", id)?)?;
-            }
-
-            let mut sprites = 0;
-            let mut sounds = 0;
-            let color = &assets.color;
-            graphics::palette(assets.app.get(b"clut", 2000)?)?;
-            for (kind, id) in color.resources.keys() {
-                if kind == b"SHPD" {
-                    let bank = graphics::decode_bank(
-                        color.data,
-                        color.get(kind, *id)?,
-                        color.get(b"SHPT", *id)?,
-                    )?;
-                    sprites += bank.iter().flatten().count();
-                }
-            }
-            for ((kind, _), data) in &assets.app.resources {
-                if kind == b"snd " || kind == b"csnd" {
-                    audio::decode(*kind, data)?;
-                    sounds += 1;
-                }
-            }
+            let data = GameData::decode(&assets)?;
+            let sprites = data.sprite_count();
+            let sounds = data.sounds.len();
             let count: usize = [&assets.app, &assets.color, &assets.lc, &assets.monochrome]
                 .iter()
                 .map(|f| f.resources.len())

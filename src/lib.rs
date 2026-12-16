@@ -1,5 +1,6 @@
 pub mod assets;
 pub mod audio;
+pub mod data;
 pub mod graphics;
 pub mod hfs;
 pub mod level;
