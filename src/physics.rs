@@ -401,10 +401,12 @@ fn contact_at(
     supported: bool,
 ) -> Option<Position> {
     let above = matches!(actor.frame,87..=99|135..=140);
-    if above || actor.frame == 79 && world.tile(actor, column, actor.row - 1).kind == 11 {
+    let grounded = matches!(actor.action, 0 | 1 | 5 | 7);
+    if above || grounded && actor.frame == 79 && world.tile(actor, column, actor.row - 1).kind == 11
+    {
         return position(world.level, actor.room, column, actor.row - 1);
     }
-    if matches!(actor.action, 0 | 1 | 5 | 7) && supported {
+    if grounded && supported {
         position(world.level, actor.room, column, actor.row)
     } else {
         None

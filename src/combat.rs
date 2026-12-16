@@ -125,7 +125,7 @@ impl Combat {
     /// counter as a successful hit. It starts counting down this step.
     pub(crate) fn sheathe(&mut self) {
         if let Some(duel) = self.current.as_mut() {
-            duel.recovery = 9;
+            duel.sheathe();
         }
     }
 
@@ -562,17 +562,37 @@ impl Duel {
         self.sight == Sight::Clear
     }
 
+    pub(crate) fn sheathe(&mut self) {
+        self.recovery = 9;
+    }
+
     pub(crate) fn fight(
         &mut self,
         world: &Terrain<'_>,
         player: &Actor,
         combat: &mut Combat,
+        sheathed: bool,
     ) -> Option<u8> {
+        // CODE 3, $3ec0. Redrawing cancels the invitation to merge,
+        // but the shadow keeps the rest of the same recovery interval.
+        if sheathed && self.recovery > 1 {
+            self.advance_timers(player);
+            return matches!(self.guard.frame, 158 | 170 | 171).then_some(92);
+        }
         self.choose(world, player, &mut combat.random, false)
     }
 
     fn chance(&self, anim: &Animations, offset: usize, rng: &mut Random) -> bool {
         anim.table(offset, 12)[self.spawn.skill] > rng.roll()
+    }
+
+    fn advance_timers(&mut self, player: &Actor) {
+        self.recovery = self.recovery.saturating_sub(1);
+        self.cautious = self.cautious.saturating_sub(1);
+        self.parried = self.parried.saturating_sub(1);
+        if matches!(player.frame, 151 | 162) {
+            self.cautious = 14;
+        }
     }
 
     fn choose(
@@ -585,12 +605,7 @@ impl Duel {
         // The demonstration reads these same timers on the Prince's
         // turn. Only his opponent advances them.
         if self.guard.role != Role::Prince {
-            self.recovery = self.recovery.saturating_sub(1);
-            self.cautious = self.cautious.saturating_sub(1);
-            self.parried = self.parried.saturating_sub(1);
-            if matches!(player.frame, 151 | 162) {
-                self.cautious = 14;
-            }
+            self.advance_timers(player);
         }
         let anim = &world.data.animations;
         let guard = &mut self.guard;

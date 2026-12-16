@@ -627,7 +627,7 @@ impl Game {
             &world,
             &mut self.player,
             input.shift,
-            self.combat.blocker(),
+            self.combat.blocker().or_else(|| self.story.blocker()),
             &mut events,
         )?;
         if events.contains(&Event::Sound(5009)) {
@@ -650,6 +650,15 @@ impl Game {
             events.push(Event::Noise);
         }
         self.player_traps(data, &mut events)?;
+        events.retain(|&event| {
+            if let Event::Shake(direction) = event {
+                self.environment.queue_shake(direction);
+                return false;
+            }
+            true
+        });
+        self.environment
+            .shake_after_movement(&mut self.level, self.player.room, self.player.row);
         let guard_world = Terrain {
             data,
             level: &self.level,
@@ -704,7 +713,7 @@ impl Game {
                 Event::Chomped(pos) => self.mark_chomper(pos),
                 Event::Noise => {}
                 Event::UseItem => self.consume(),
-                Event::Shake(room, row) => self.environment.shake(&mut self.level, room, row),
+                Event::Shake(direction) => self.environment.queue_shake(direction),
                 Event::ExitMusic => match self.number {
                     4 => self.sounds.push(5032),
                     13 | 15 => (),

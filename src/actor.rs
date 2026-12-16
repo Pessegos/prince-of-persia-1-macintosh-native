@@ -81,7 +81,7 @@ pub enum Event {
     /// Alert a nearby guard without playing a sound sample.
     Noise,
     Chomped(Position),
-    Shake(u8, i8),
+    Shake(i8),
     UseItem,
     NextLevel,
     ExitMusic,
@@ -174,9 +174,7 @@ impl Actor {
                 Sound(2) => events.push(Event::Sound(5008)),
                 Sound(3) => events.push(Event::Sound(5018)),
                 Sound(4) => events.push(Event::ExitMusic),
-                Shake(delta) => {
-                    events.push(Event::Shake(self.room, self.row - i8::from(delta > 0)))
-                }
+                Shake(delta) => events.push(Event::Shake(delta)),
                 NextLevel => events.push(Event::NextLevel),
                 Item(1) => events.push(Event::UseItem),
                 Sound(_) | Item(_) => {}

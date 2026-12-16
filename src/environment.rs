@@ -32,6 +32,7 @@ pub struct Environment {
     room: u8,
     row: u8,
     player_alive: bool,
+    pending_shake: i8,
     active: Vec<(Position, Motion)>,
     slabs: Vec<Slab>,
     pub(crate) seed: u32,
@@ -53,6 +54,7 @@ impl Environment {
             room: 0,
             row: 3,
             player_alive: true,
+            pending_shake: 0,
             active: Vec::new(),
             slabs: Vec::new(),
             seed,
@@ -291,6 +293,19 @@ impl Environment {
             }
             128..=254 => tile.modifier = 143,
             _ => {}
+        }
+    }
+
+    pub(crate) fn queue_shake(&mut self, direction: i8) {
+        self.pending_shake = direction;
+    }
+
+    // CODE 3, $1670. The sequence records only the direction. The Prince's
+    // position after movement determines which row of loose tiles shakes.
+    pub(crate) fn shake_after_movement(&mut self, level: &mut Level, room: u8, row: i8) {
+        let direction = std::mem::take(&mut self.pending_shake);
+        if direction != 0 {
+            self.shake(level, room, row - i8::from(direction > 0));
         }
     }
 
@@ -813,6 +828,27 @@ mod tests {
         retry.creak(&mut sounds);
         assert_ne!(sounds[0], sounds[2]);
         assert_eq!(retry.last_creak, sounds[2]);
+    }
+
+    #[test]
+    fn a_shake_uses_the_final_row_once_and_the_latest_direction() {
+        let mut bytes = fixture();
+        bytes[4] = 11;
+        bytes[14] = 11;
+        let mut level = Level::parse(&bytes).unwrap();
+        let mut env = Environment::new(&mut level, 2);
+        env.queue_shake(-1);
+        env.queue_shake(1);
+        env.shake_after_movement(&mut level, 1, 2);
+        env.shake_after_movement(&mut level, 1, 1);
+        assert_eq!(
+            level.tile(Position { room: 1, tile: 4 }).unwrap().modifier,
+            0
+        );
+        assert_eq!(
+            level.tile(Position { room: 1, tile: 14 }).unwrap().modifier,
+            128
+        );
     }
 
     #[test]

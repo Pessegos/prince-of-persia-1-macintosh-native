@@ -35,7 +35,6 @@ pub struct Story {
     mouse: Option<Actor>,
     mouse_delay: u8,
     sheathed: bool,
-    response: u8,
     reunion: i8,
     bridge: Vec<Position>,
     defeated: bool,
@@ -56,7 +55,6 @@ impl Story {
             mouse: None,
             mouse_delay: 1,
             sheathed: false,
-            response: 0,
             reunion: 0,
             bridge: Vec::new(),
             defeated: false,
@@ -92,8 +90,15 @@ impl Story {
     pub fn sheathe(&mut self) {
         if self.number == 12 {
             self.sheathed = true;
-            self.response = 9;
+            if let Some(shadow) = self.shadow.as_mut() {
+                shadow.sheathe();
+            }
         }
+    }
+
+    pub(crate) fn blocker(&self) -> Option<&Actor> {
+        let duel = self.shadow.as_ref()?;
+        (self.number == 12 && self.active && duel.visible()).then_some(&duel.guard)
     }
 
     pub fn opponent(&self, player: &Actor) -> Option<Opponent> {
@@ -125,6 +130,9 @@ impl Story {
 
     pub fn before(&mut self, player: &Actor, level: &mut Level) {
         self.room = player.room;
+        if player.sword {
+            self.sheathed = false;
+        }
         if self.number == 4 && player.room == 4 {
             self.mirror_approach = Some(player.clone());
         }
@@ -418,17 +426,10 @@ impl Story {
                     self.active = true;
                     decide = false;
                 } else if duel.guard.sword {
-                    self.response = self.response.saturating_sub(1);
                     decide = false;
-                    if self.sheathed && self.response > 0 {
-                        if matches!(duel.guard.frame, 158 | 170 | 171) {
-                            choice = Some(92);
-                        }
-                    } else {
-                        combat.sync(env);
-                        choice = duel.fight(&world, player, combat);
-                        combat.sync(env);
-                    }
+                    combat.sync(env);
+                    choice = duel.fight(&world, player, combat, self.sheathed);
+                    combat.sync(env);
                 } else {
                     let dist = distance(&duel.guard, player);
                     if player.sword || !self.sheathed {
@@ -521,7 +522,7 @@ impl Story {
         for event in events {
             match event {
                 Event::Sound(id) => sounds.push(id),
-                Event::Shake(room, row) => env.shake(level, room, row),
+                Event::Shake(direction) => env.queue_shake(direction),
                 _ => {}
             }
         }
@@ -673,6 +674,52 @@ mod tests {
         assert_eq!(Scene::new(12, 13).enter(23), Transition::Next);
         assert_eq!(Scene::new(13, 13).enter(23), Transition::Stay);
         assert_eq!(Scene::new(14, 1).enter(5), Transition::Complete);
+    }
+
+    #[test]
+    fn redrawing_while_the_shadow_is_busy_cancels_the_reunion() {
+        let mut scene = Scene::new(12, 15);
+        for tile in 0..10 {
+            replace(&mut scene.level, Position { room: 15, tile }, 1);
+        }
+        scene.player.frame = 15;
+        scene.player.x = 94;
+        let mut shadow = scene.player.clone();
+        shadow.role = Role::Shadow;
+        shadow.left = false;
+        shadow.x = 92;
+        shadow.frame = 210;
+        shadow.sword = true;
+        let mut duel = Duel::shadow(shadow);
+        let world = terrain(&scene.data, &scene.level, 12);
+        duel.observe(&world, &scene.player);
+        scene.story.shadow = Some(duel);
+        assert!(scene.story.blocker().is_none());
+        scene.story.active = true;
+        let guard = scene.story.blocker().unwrap();
+        assert!(crate::combat::blocks_path(&scene.player, guard));
+
+        scene.story.sheathe();
+        let duel = scene.story.shadow.as_mut().unwrap();
+        assert_eq!(
+            duel.fight(&world, &scene.player, &mut scene.combat, true),
+            None
+        );
+        duel.guard.frame = 158;
+        assert_eq!(
+            duel.clone()
+                .fight(&world, &scene.player, &mut scene.combat, true),
+            Some(92)
+        );
+        scene.player.sword = true;
+        scene.story.before(&scene.player, &mut scene.level);
+        assert!(!scene.story.sheathed);
+        let world = terrain(&scene.data, &scene.level, 12);
+        let duel = scene.story.shadow.as_mut().unwrap();
+        assert_eq!(
+            duel.fight(&world, &scene.player, &mut scene.combat, false),
+            None
+        );
     }
 
     #[test]
