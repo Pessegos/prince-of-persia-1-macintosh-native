@@ -105,7 +105,7 @@ pub(crate) fn fixture(script: &[u8]) -> GameData {
     // Entrance, recoil and fall sequences use the same synthetic script.
     let mut globals = vec![0; 0x69e8];
     let end = globals.len();
-    for sequence in [5, 7, 51, 65, 81, 85, 88] {
+    for sequence in [5, 7, 22, 51, 65, 81, 85, 88] {
         globals[end - 0x74 + sequence] = 1;
     }
     globals[end - 0x318..end - 0x314].copy_from_slice(&(-0x800_i32).to_be_bytes());

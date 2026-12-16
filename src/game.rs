@@ -496,12 +496,33 @@ impl Game {
         {
             self.player.frame = 185;
         }
+        // CODE 4, $3182. A falling floor can dislodge the Prince from
+        // spikes. The collision uses the column from before the impact.
+        if self.player.frame == 177
+            && let Some((col, _)) = self.physics.impact
+        {
+            let p = &mut self.player;
+            if self
+                .environment
+                .hit_slabs(p.room, col, p.y, p.frame, p.action)
+            {
+                p.x -= 12 * p.facing();
+                p.y = baseline(p.row);
+                p.select(&data.animations, 22)?;
+                p.animate(&data.animations, false, &mut events)?;
+            }
+        }
         if !matches!(self.player.frame, 177 | 178 | 185) {
             if matches!(self.player.frame, 15 | 158 | 166 | 171) {
                 self.player.select(&data.animations, 71)?;
             }
-            self.physics
-                .advance(&world, &mut self.player, false, &mut events)?;
+            self.physics.advance_with_guard(
+                &world,
+                &mut self.player,
+                false,
+                self.combat.blocker(),
+                &mut events,
+            )?;
             let room = self.player.room;
             self.physics.transition(&world, &mut self.player);
             if self.player.room != room {
@@ -561,6 +582,8 @@ impl Game {
             self.environment
                 .hold_plate(&mut self.level, pos, &mut self.sounds);
         }
+        self.environment
+            .follow(&mut self.level, self.player.room, self.player.row);
         // The new pose can reach a second trap even after a fatal landing.
         if self.player.room != 0 {
             let bounds = self.player.bounds(data, guard_bank(self.number));
@@ -893,6 +916,30 @@ mod tests {
             }
             assert_eq!(game.flash_colour(), None);
         }
+    }
+
+    #[test]
+    fn a_falling_floor_can_knock_the_prince_off_spikes() {
+        let data = fixture(&[185]);
+        let mut game = Game::new(&data).unwrap();
+        let slab = Position { room: 1, tile: 4 };
+        game.level.tile_mut(slab).unwrap().kind = 11;
+        game.environment.contact(&mut game.level, slab, &mut vec![]);
+        game.status = Status::Dead;
+        game.player.hp = 0;
+        game.player.row = 1;
+        game.player.y = baseline(1);
+        game.player.x = 112;
+        game.player.left = true;
+        game.player.frame = 177;
+        game.player.action = 1;
+        game.physics.impact = Some((4, Bounds::default()));
+        for _ in 0..15 {
+            game.step(&data, Input::default()).unwrap();
+        }
+        assert_eq!((game.player.frame, game.player.x), (185, 124));
+        assert_eq!(game.status, Status::Dead);
+        assert_eq!(game.death_age, Some(7));
     }
 
     #[test]

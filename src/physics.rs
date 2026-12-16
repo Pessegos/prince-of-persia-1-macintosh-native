@@ -148,7 +148,7 @@ impl Terrain<'_> {
             if !floor(self.ahead(actor, 1).kind) && self.edge(actor) < 3 {
                 actor.x -= 3 * actor.facing();
             }
-            if self.edge(actor) >= 12 {
+            if actor.hp > 0 && self.edge(actor) >= 12 {
                 spike_col -= actor.facing();
             }
         }
@@ -538,6 +538,39 @@ fn contact_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dead_fighter_can_land_on_spikes_but_does_not_catch_those_behind() {
+        let data = crate::data::fixture(&[185]);
+        for (hp, tile, impaled) in [(0, 12, false), (0, 13, true), (1, 12, true)] {
+            let mut level = data.levels[1].clone();
+            let spikes = Position { room: 1, tile };
+            *level.tile_mut(spikes).unwrap() = Tile {
+                kind: 2,
+                flags: 0,
+                modifier: 1,
+            };
+            let world = Terrain {
+                data: &data,
+                level: &level,
+                guard_bank: 1750,
+                floating: false,
+            };
+            let mut actor = Actor::new(
+                Role::Prince,
+                spikes,
+                false,
+                hp,
+                data.animations.start(7).unwrap(),
+            );
+            actor.x = 107;
+            actor.frame = 106;
+            actor.vy = 30;
+            let mut events = Vec::new();
+            world.land(&mut actor, &mut events).unwrap();
+            assert_eq!(events.contains(&Event::Impaled(spikes)), impaled);
+        }
+    }
 
     #[test]
     fn a_landing_checks_the_column_under_the_falling_pose() {
