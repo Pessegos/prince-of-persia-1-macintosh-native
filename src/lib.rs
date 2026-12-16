@@ -3,6 +3,7 @@ pub mod assets;
 pub mod audio;
 pub mod control;
 pub mod data;
+pub mod environment;
 pub mod graphics;
 pub mod hfs;
 pub mod level;
