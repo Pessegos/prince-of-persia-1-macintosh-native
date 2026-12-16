@@ -85,3 +85,36 @@ impl GameData {
         self.banks.values().flatten().flatten().count()
     }
 }
+
+#[cfg(test)]
+pub(crate) fn fixture(script: &[u8]) -> GameData {
+    let mut bytes = vec![0; 2304];
+    bytes[10..30].fill(1);
+    bytes[2112..2115].copy_from_slice(&[1, 4, 255]);
+    bytes[2136..2160].fill(30);
+    let level = Level::parse(&bytes).unwrap();
+
+    // A single synthetic entrance script, no media or external game files.
+    let mut globals = vec![0; 0x69e8];
+    let end = globals.len();
+    globals[end - 0x74 + 7] = 1;
+    globals[end - 0x318..end - 0x314].copy_from_slice(&(-0x800_i32).to_be_bytes());
+    globals[end - 0x800..end - 0x800 + script.len()].copy_from_slice(script);
+    let counts = vec![
+        0;
+        2 * globals
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .filter(|w| **w == [0, 0])
+            .count()
+    ];
+    GameData {
+        levels: vec![level; 2],
+        animations: Animations::parse(&globals, &counts).unwrap(),
+        palette: [[0; 3]; 256],
+        guard_colours: vec![],
+        sounds: BTreeMap::new(),
+        banks: BTreeMap::new(),
+    }
+}
