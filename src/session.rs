@@ -259,8 +259,33 @@ impl Session {
         if self.paused || self.mode == Mode::EnterName {
             return Ok(false);
         }
+        if !matches!(self.mode, Mode::Cinema(_)) {
+            self.ticks += 1;
+            if !self.pacer.ready_tick(self.ticks, self.game.player.sword) {
+                return Ok(false);
+            }
+        }
+        self.advance(data, input, self.mixer.busy())
+    }
+
+    /// Tab runs one picture and stays paused. Return true when the sound
+    /// device should drop the remainder of an interrupted effect.
+    pub fn single_step(&mut self, data: &GameData, input: Input) -> Result<bool, String> {
+        if self.mode == Mode::EnterName || self.in_trial() {
+            return Ok(false);
+        }
+        self.paused = true;
+        self.ticks = 0;
+        self.pacer = Pacer::default();
+        let interrupted = self.mixer.pause();
+        // CODE 2, $104a. Suspended music reports idle for this step.
+        self.advance(data, input, false)?;
+        Ok(interrupted)
+    }
+
+    fn advance(&mut self, data: &GameData, input: Input, audio_busy: bool) -> Result<bool, String> {
         if let Mode::Cinema(scene) = self.mode {
-            let done = self.cinema.tick(data, self.mixer.busy())?;
+            let done = self.cinema.tick(data, audio_busy)?;
             for sound in self.cinema.sounds.drain(..) {
                 self.mixer.play(data, sound);
             }
@@ -286,12 +311,8 @@ impl Session {
             }
             return Ok(true);
         }
-        self.ticks += 1;
-        if !self.pacer.ready_tick(self.ticks, self.game.player.sword) {
-            return Ok(false);
-        }
         if self.mode == Mode::Demo {
-            if self.demo.tick(data, &mut self.game, self.mixer.busy())? {
+            if self.demo.tick(data, &mut self.game, audio_busy)? {
                 self.title();
             } else {
                 self.mixer.trigger(data, &self.game.sounds);
@@ -304,7 +325,7 @@ impl Session {
             if trial.prompt() {
                 return Ok(false);
             }
-            trial.step(data, &mut self.game, input, self.mixer.busy())?;
+            trial.step(data, &mut self.game, input, audio_busy)?;
             self.mixer.trigger(data, &self.game.sounds);
             trial.after_audio(self.mixer.busy());
             match self.game.status {
@@ -326,7 +347,7 @@ impl Session {
         }
         let previous = self.game.number;
         self.game
-            .step_with_notice(data, input, self.mixer.busy(), self.hud.idle())?;
+            .step_with_notice(data, input, audio_busy, self.hud.idle())?;
         self.mixer.trigger(data, &self.game.sounds);
         if self.game.number == 13 && self.game.combat.defeated {
             // CODE 3 $565e freezes the clock, requests the time display
@@ -737,6 +758,29 @@ mod tests {
         assert_eq!(s.game.clock, Clock::default());
         assert!(s.tick(&data, Input::default()).unwrap());
         assert_eq!(s.game.steps, 1);
+    }
+
+    #[test]
+    fn tab_advances_one_pose_then_waits_for_a_full_step_on_resume() {
+        let data = fixture(&[102, 103, 104, 105, 106]);
+        let mut session = Session::new(&data, HighScores::default()).unwrap();
+        session.new_game(&data).unwrap();
+        let start = session.game.clock.steps();
+        for expected in [1, 2] {
+            for _ in 0..5 {
+                assert!(!session.tick(&data, Input::default()).unwrap());
+            }
+            session.single_step(&data, Input::default()).unwrap();
+            assert!(session.paused);
+            assert_eq!(session.game.steps, expected);
+            assert_eq!(session.game.clock.steps(), start - expected as u16);
+        }
+        session.paused = false;
+        for _ in 0..5 {
+            assert!(!session.tick(&data, Input::default()).unwrap());
+        }
+        assert!(session.tick(&data, Input::default()).unwrap());
+        assert_eq!(session.game.steps, 3);
     }
 
     #[test]

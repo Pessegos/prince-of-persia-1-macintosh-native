@@ -65,11 +65,34 @@ fn prime_audio(stream: &AudioStreamOwner) -> Result<()> {
     Ok(())
 }
 
-fn keys(pump: &sdl3::EventPump) -> Input {
+fn shortcut(key: Keycode, modifiers: Mod) -> Option<Command> {
+    let command = if cfg!(target_os = "macos") {
+        Mod::LGUIMOD | Mod::RGUIMOD
+    } else {
+        Mod::LCTRLMOD | Mod::RCTRLMOD
+    };
+    if !modifiers.intersects(command) {
+        return None;
+    }
+    match key {
+        Keycode::N => Some(Command::New),
+        Keycode::O => Some(Command::Open),
+        Keycode::S => Some(Command::Save),
+        Keycode::Q => Some(Command::Quit),
+        _ => None,
+    }
+}
+
+fn keys(pump: &sdl3::EventPump, mut input: Input) -> Input {
     let keyboard = pump.keyboard_state();
-    let mut input = Input::default();
+    let control = keyboard.is_scancode_pressed(Scancode::LCtrl)
+        || keyboard.is_scancode_pressed(Scancode::RCtrl);
     for code in keyboard.pressed_scancodes() {
-        if matches!(code, Scancode::LGui | Scancode::RGui) {
+        if matches!(code, Scancode::LGui | Scancode::RGui)
+            || (!cfg!(target_os = "macos")
+                && control
+                && matches!(code, Scancode::N | Scancode::O | Scancode::S | Scancode::Q))
+        {
             return Input::default();
         }
         latch(&mut input, code);
@@ -128,7 +151,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             stream.pause()?;
         }
         pump.pump_events();
-        let _ = keys(&pump);
+        let _ = keys(&pump, Input::default());
         if !dir.join(assets::FILE_NAME).exists() {
             println!("Video, audio and keyboard ready.");
             return Ok(());
@@ -252,8 +275,13 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     let click = matches!(event, Event::MouseButtonDown { .. });
                     let was_open = menu.active();
                     action = menu.pointer(&data.font, x, y, click);
-                    if click && !was_open && !menu.active() && !session.active() {
-                        session.skip(&data)?;
+                    if click
+                        && !was_open
+                        && !menu.active()
+                        && !session.paused
+                        && session.mode != Mode::Playing
+                    {
+                        skip_scene(&data, &mut session, &mut files, stream.as_ref())?;
                     }
                 }
                 Event::KeyDown {
@@ -263,18 +291,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     repeat: false,
                     ..
                 } => {
-                    let command = keymod
-                        .intersects(Mod::LCTRLMOD | Mod::RCTRLMOD | Mod::LGUIMOD | Mod::RGUIMOD);
-                    if command {
-                        action = match key {
-                            Keycode::N => Some(Command::New),
-                            Keycode::O => Some(Command::Open),
-                            Keycode::S => Some(Command::Save),
-                            Keycode::Q => Some(Command::Quit),
-                            Keycode::R => Some(Command::Restart),
-                            _ => None,
-                        };
-                    } else if typing {
+                    if typing {
                         match key {
                             Keycode::Backspace => {
                                 session.name.pop();
@@ -287,6 +304,8 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                             }
                             _ => (),
                         }
+                    } else if let Some(command) = shortcut(key, keymod) {
+                        action = Some(command);
                     } else if session.prompt() {
                         continue;
                     } else if menu.active() {
@@ -303,18 +322,37 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                         menu.toggle();
                     } else if key == Keycode::F10 {
                         menu.select();
-                    } else if session.mode != Mode::Playing {
-                        session.skip(&data)?;
-                        if session.mode == Mode::Playing {
-                            files.current = None;
-                        }
-                    } else if matches!(key, Keycode::Escape | Keycode::Grave | Keycode::P) {
+                    } else if matches!(key, Keycode::Escape | Keycode::Grave) {
                         action = Some(Command::Pause);
+                    } else if key == Keycode::Tab && !session.in_trial() {
+                        if session.single_step(&data, keys(&pump, pending))?
+                            && let Some(stream) = &stream
+                        {
+                            prime_audio(stream)?;
+                        }
+                        flash = None;
+                        pending = Input::default();
+                    } else if session.mode != Mode::Playing {
+                        if !session.paused
+                            && !matches!(
+                                scancode,
+                                Some(
+                                    Scancode::LCtrl
+                                        | Scancode::RCtrl
+                                        | Scancode::LGui
+                                        | Scancode::RGui
+                                )
+                            )
+                        {
+                            skip_scene(&data, &mut session, &mut files, stream.as_ref())?;
+                        }
+                    } else if key == Keycode::Space
+                        && (session.paused || session.game.status != Status::Dead)
+                    {
+                        action = Some(Command::Time);
                     } else if !session.paused {
                         if session.game.status == Status::Dead {
                             pending.shift = true;
-                        } else if key == Keycode::Space {
-                            action = Some(Command::Time);
                         } else if let Some(code) = scancode {
                             latch(&mut pending, code);
                         }
@@ -372,12 +410,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
         if !stopped {
             for _ in 0..count {
                 dirty |= flash.take().is_some();
-                let mut input = keys(&pump);
-                input.left |= pending.left;
-                input.right |= pending.right;
-                input.up |= pending.up;
-                input.down |= pending.down;
-                input.shift |= pending.shift;
+                let input = keys(&pump, pending);
                 if session.tick(&data, input)? {
                     pending = Input::default();
                     dirty = true;
@@ -446,6 +479,26 @@ fn ticks(start: Instant) -> u64 {
     (start.elapsed().as_nanos() * 60 / 1_000_000_000) as u64
 }
 
+fn skip_scene(
+    data: &GameData,
+    session: &mut Session,
+    files: &mut Files<'_>,
+    stream: Option<&AudioStreamOwner>,
+) -> Result<()> {
+    let previous = session.mode;
+    let active = session.active();
+    session.skip(data)?;
+    if !active && session.mode == Mode::Playing {
+        files.current = None;
+    }
+    if previous != session.mode
+        && let Some(stream) = stream
+    {
+        prime_audio(stream)?;
+    }
+    Ok(())
+}
+
 fn submit_score(session: &mut Session, dir: &Path) -> std::result::Result<(), String> {
     let mut updated = session.scores.clone();
     if !session.name.trim().is_empty() && updated.insert(session.score()?)? {
@@ -488,6 +541,27 @@ fn logical_point(size: (u32, u32), x: f32, y: f32) -> (i16, i16) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn file_shortcuts_leave_the_diagonal_jump_key_available() {
+        let control = Mod::LCTRLMOD;
+        let command = Mod::LGUIMOD;
+        let modifier = if cfg!(target_os = "macos") {
+            command
+        } else {
+            control
+        };
+        assert_eq!(shortcut(Keycode::N, modifier), Some(Command::New));
+        assert_eq!(shortcut(Keycode::O, modifier), Some(Command::Open));
+        assert_eq!(shortcut(Keycode::S, modifier), Some(Command::Save));
+        assert_eq!(shortcut(Keycode::Q, modifier), Some(Command::Quit));
+        assert_eq!(shortcut(Keycode::R, modifier), None);
+        assert_eq!(shortcut(Keycode::S, Mod::NOMOD), None);
+        if cfg!(target_os = "macos") {
+            assert_eq!(shortcut(Keycode::S, control), None);
+            assert_eq!(shortcut(Keycode::O, control), None);
+        }
+    }
+
     #[test]
     fn diagonals_latch_both_axes_and_keypad_zero_grabs() {
         let mut keys = Input::default();
