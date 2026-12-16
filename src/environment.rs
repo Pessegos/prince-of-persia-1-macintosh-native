@@ -165,12 +165,34 @@ impl Environment {
             return;
         }
         self.row = row;
+        self.start_chompers(level, pos.room, row as i8);
+    }
+
+    // Passing through empty air changes the current row without starting
+    // its chompers. They start on landing or on an explicit sequence step.
+    pub(crate) fn follow(&mut self, level: &mut Level, room: u8, row: i8) {
+        let row = if (0..3).contains(&row) { row as u8 } else { 3 };
+        if self.room != room {
+            self.enter(
+                level,
+                Position {
+                    room,
+                    tile: row * 10,
+                },
+            );
+        } else {
+            self.row = row;
+        }
+    }
+
+    pub(crate) fn start_chompers(&mut self, level: &mut Level, room: u8, row: i8) {
+        if !(0..3).contains(&row) {
+            return;
+        }
+        let row = row as u8;
         let mut phase = 15;
         for tile in row * 10..row * 10 + 10 {
-            let p = Position {
-                room: pos.room,
-                tile,
-            };
+            let p = Position { room, tile };
             if let Some(t) = level
                 .tile_mut(p)
                 .filter(|t| t.kind == 18 && !matches!(t.modifier & 127, 1..=5))
@@ -698,6 +720,25 @@ mod tests {
         bytes[1440] = 0x20 | 5;
         bytes[1441] = 0x80 | 0x40 | 4;
         bytes
+    }
+
+    #[test]
+    fn falling_through_a_row_starts_the_chompers_only_on_landing() {
+        let mut bytes = fixture();
+        let pos = Position { room: 1, tile: 16 };
+        bytes[16] = 18;
+        let mut level = Level::parse(&bytes).unwrap();
+        let mut env = Environment::new(&mut level, 8);
+        env.follow(&mut level, 1, 1);
+        let mut sounds = vec![];
+        env.tick(&mut level, None, None, &mut sounds);
+        assert_eq!(level.tile(pos).unwrap().modifier, 0);
+        env.start_chompers(&mut level, 1, 1);
+        for expected in [15, 1, 2] {
+            assert_eq!(level.tile(pos).unwrap().modifier, expected);
+            env.tick(&mut level, None, None, &mut sounds);
+        }
+        assert_eq!(sounds, [5047]);
     }
 
     #[test]

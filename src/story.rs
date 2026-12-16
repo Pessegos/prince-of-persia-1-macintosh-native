@@ -570,6 +570,7 @@ impl Story {
             match event {
                 Event::Sound(id) => sounds.push(id),
                 Event::Shake(direction) => env.queue_shake(direction),
+                Event::StartChompers(room, row) => env.start_chompers(level, room, row),
                 _ => {}
             }
         }

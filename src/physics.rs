@@ -76,6 +76,7 @@ impl Terrain<'_> {
     fn start_fall(&self, actor: &mut Actor, events: &mut Vec<Event>) -> Result<(), String> {
         actor.sword = false;
         actor.row += 1;
+        events.push(Event::StartChompers(actor.room, actor.row));
         let frame = actor.frame;
         let sequence = match frame {
             13 => 19,
@@ -136,6 +137,7 @@ impl Terrain<'_> {
         let col = self.col(actor);
         let mut spike_col = col;
         if self.tile(actor, col, actor.row).kind != 2 {
+            events.push(Event::StartChompers(actor.room, actor.row));
             if !floor(self.ahead(actor, 1).kind) && self.edge(actor) < 3 {
                 actor.x -= 3 * actor.facing();
             }
@@ -176,6 +178,9 @@ impl Terrain<'_> {
     }
 
     fn impale(&self, actor: &mut Actor, col: i16, events: &mut Vec<Event>) -> Result<(), String> {
+        if let Some(pos) = position(self.level, actor.room, col, actor.row) {
+            events.push(Event::Impaled(pos));
+        }
         // The trap can belong to a neighbouring room. Its local column
         // determines the impact pose before the next room is selected.
         actor.x = 68 + 14 * col.rem_euclid(10) + 8 * actor.facing();

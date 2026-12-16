@@ -379,7 +379,7 @@ impl Game {
 
     // Both actors can raise spikes. The Mac searches below their full
     // silhouettes, including the first floor across a room boundary.
-    fn spikes(&mut self, room: u8, top: i8, bounds: Bounds, impaled: bool) {
+    fn spikes(&mut self, room: u8, top: i8, bounds: Bounds) {
         let last = column(bounds.right);
         if last < 0 {
             return;
@@ -395,9 +395,6 @@ impl Game {
                 if tile.kind == 2 {
                     self.environment
                         .spikes(&mut self.level, pos, &mut self.sounds);
-                    if impaled {
-                        self.level.tile_mut(pos).unwrap().modifier = 255;
-                    }
                 }
                 if control::floor(tile.kind) || pos.room != room {
                     break;
@@ -429,12 +426,7 @@ impl Game {
                     }
                 }
             }
-            self.spikes(
-                self.player.room,
-                self.player.row,
-                bounds,
-                self.player.frame == 177,
-            );
+            self.spikes(self.player.room, self.player.row, bounds);
         }
         Ok(())
     }
@@ -555,10 +547,22 @@ impl Game {
             self.environment
                 .hold_plate(&mut self.level, pos, &mut self.sounds);
         }
+        // The new pose can reach a second trap even after a fatal landing.
+        if self.player.room != 0 {
+            let bounds = self.player.bounds(data, guard_bank(self.number));
+            self.spikes(self.player.room, self.player.row, bounds);
+        }
+        if let Some((_, bounds)) = self.combat.impact()
+            && let Some(foe) = self.combat.foe()
+        {
+            self.spikes(foe.room, foe.row, bounds);
+        }
         for event in events {
             match event {
                 Event::Sound(id) => self.sounds.push(id),
-                Event::Chomped(pos) => self.mark_chomper(pos),
+                Event::Chomped(_) | Event::Impaled(_) | Event::StartChompers(_, _) => {
+                    self.trap_event(event)
+                }
                 _ => {}
             }
         }
@@ -573,9 +577,21 @@ impl Game {
         Ok(())
     }
 
-    fn mark_chomper(&mut self, pos: Position) {
-        if let Some(tile) = self.level.tile_mut(pos) {
-            tile.modifier |= 128;
+    fn trap_event(&mut self, event: Event) {
+        match event {
+            Event::StartChompers(room, row) => {
+                self.environment.start_chompers(&mut self.level, room, row)
+            }
+            Event::Chomped(pos) | Event::Impaled(pos) => {
+                if let Some(tile) = self.level.tile_mut(pos) {
+                    tile.modifier |= if matches!(event, Event::Chomped(_)) {
+                        128
+                    } else {
+                        255
+                    };
+                }
+            }
+            _ => {}
         }
     }
 
@@ -716,7 +732,7 @@ impl Game {
         if let Some((_, bounds)) = self.combat.impact()
             && let Some(foe) = self.combat.foe()
         {
-            self.spikes(foe.room, foe.row, bounds, foe.frame == 177);
+            self.spikes(foe.room, foe.row, bounds);
         }
         if self.room_delay == 0 {
             let world = Terrain {
@@ -744,15 +760,14 @@ impl Game {
             self.environment
                 .contact(&mut self.level, pos, &mut self.sounds);
         }
-        let pos = Position {
-            room: self.player.room,
-            tile: self.player.row.clamp(0, 2) as u8 * 10,
-        };
-        self.environment.enter(&mut self.level, pos);
+        self.environment
+            .follow(&mut self.level, self.player.room, self.player.row);
         for event in events {
             match event {
                 Event::Sound(id) => self.sounds.push(id),
-                Event::Chomped(pos) => self.mark_chomper(pos),
+                Event::Chomped(_) | Event::Impaled(_) | Event::StartChompers(_, _) => {
+                    self.trap_event(event)
+                }
                 Event::Noise => {}
                 Event::UseItem => self.consume(),
                 Event::Shake(direction) => self.environment.queue_shake(direction),
@@ -847,6 +862,27 @@ mod tests {
     }
 
     #[test]
+    fn a_fatal_landing_leaves_neighbouring_spikes_free_to_rise() {
+        let data = fixture(&[177]);
+        let mut game = Game::new(&data).unwrap();
+        let hit = Position { room: 1, tile: 14 };
+        let adjacent = Position { room: 1, tile: 13 };
+        for pos in [hit, adjacent] {
+            game.level.tile_mut(pos).unwrap().kind = 2;
+        }
+        game.trap_event(Event::Impaled(hit));
+        game.status = Status::Dead;
+        game.player.hp = 0;
+        game.player.row = 1;
+        game.player.x = 110;
+        game.step(&data, Input::default()).unwrap();
+        assert_eq!(game.sounds, [5049]);
+        game.step(&data, Input::default()).unwrap();
+        assert_eq!(game.level.tile(hit).unwrap().modifier, 255);
+        assert_eq!(game.level.tile(adjacent).unwrap().modifier, 1);
+    }
+
+    #[test]
     fn spikes_react_across_the_lower_room_edge_until_a_floor_intervenes() {
         let data = fixture(&[102]);
         let mut game = Game::new(&data).unwrap();
@@ -865,7 +901,6 @@ mod tests {
                 right: 81,
                 ..Bounds::default()
             },
-            false,
         );
         assert_eq!(game.sounds, [5049]);
         game.environment

@@ -81,6 +81,8 @@ pub enum Event {
     /// Alert a nearby guard without playing a sound sample.
     Noise,
     Chomped(Position),
+    Impaled(Position),
+    StartChompers(u8, i8),
     Shake(i8),
     UseItem,
     NextLevel,
@@ -162,8 +164,10 @@ impl Actor {
                 MoveX(dx) => self.x += self.facing() * i16::from(dx),
                 MoveY(dy) => self.y += i16::from(dy),
                 Flip => self.left = !self.left,
-                Up => self.row -= 1,
-                Down => self.row += 1,
+                Up | Down => {
+                    self.row += if matches!(command, Up) { -1 } else { 1 };
+                    events.push(Event::StartChompers(self.room, self.row));
+                }
                 Action(n) => self.action = n,
                 Fall(vx, vy) => {
                     self.vx = vx.into();
