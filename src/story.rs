@@ -64,10 +64,12 @@ impl Story {
     }
 
     pub fn shadow(&self) -> Option<&Actor> {
-        self.shadow
-            .as_ref()
-            .filter(|_| self.active)
-            .map(|d| &d.guard)
+        self.shadow_meter().filter(|_| self.active)
+    }
+
+    /// The health display appears before the shadow drops into view.
+    pub(crate) fn shadow_meter(&self) -> Option<&Actor> {
+        self.shadow.as_ref().map(|duel| &duel.guard)
     }
 
     pub fn mouse(&self) -> Option<&Actor> {

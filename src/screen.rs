@@ -286,7 +286,9 @@ impl Screen {
                 a.swap_with_slice(b);
             }
         }
-        self.health(data, game, enemy);
+        // The shadow's hearts appear on entering the room, before it drops
+        // into view. Its sprite and collision bounds still need an active pose.
+        self.health(data, game, foe.or_else(|| game.story.shadow_meter()));
     }
 }
 
