@@ -280,7 +280,11 @@ impl Trial {
     }
 
     pub fn render(&self, data: &GameData, game: &Game, screen: &mut Screen) {
-        self.question.draw(data, game.player.room, screen);
+        // CODE 3, $1438 draws the letters behind the Prince, including
+        // the frames where he bends down to pick up a bottle.
+        screen.render_scene(data, game, |screen| {
+            self.question.draw(data, game.player.room, screen);
+        });
         // CODE 4 gives this status line a much longer life than a level title.
         if self.show_reference && game.steps < 30_000 {
             data.font.center(screen, 399, &self.question.reference(), 0);

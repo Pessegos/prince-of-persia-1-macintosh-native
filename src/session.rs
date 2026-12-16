@@ -372,13 +372,13 @@ impl Session {
                 self.colours.apply(&mut screen.palette);
             }
             Mode::Playing => {
-                screen.render(data, &self.game);
-                self.colours.apply(&mut screen.palette);
                 if let Some(trial) = &self.trial {
                     trial.render(data, &self.game, screen);
                 } else {
+                    screen.render(data, &self.game);
                     self.hud.render(screen, data, &self.game, self.paused);
                 }
+                self.colours.apply(&mut screen.palette);
             }
         }
     }

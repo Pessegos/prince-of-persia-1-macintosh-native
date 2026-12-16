@@ -257,6 +257,15 @@ impl Screen {
     }
 
     pub fn render(&mut self, data: &GameData, game: &Game) {
+        self.render_scene(data, game, |_| {});
+    }
+
+    pub(crate) fn render_scene(
+        &mut self,
+        data: &GameData,
+        game: &Game,
+        backdrop: impl FnOnce(&mut Self),
+    ) {
         let foe = game.combat.foe();
         let variant = game.combat.colour();
         let player = &game.player;
@@ -299,6 +308,7 @@ impl Screen {
             overlaps,
         );
         self.layer(data, &list.back_fills, &list.back);
+        backdrop(self);
         let mut middle = list.middle.into_iter().peekable();
         for layer in actors.iter().flatten() {
             while let Some((_, draw)) = middle.next_if(|&(order, _)| order <= layer.order) {
