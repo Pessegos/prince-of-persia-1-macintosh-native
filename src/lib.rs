@@ -6,6 +6,7 @@ pub mod data;
 pub mod graphics;
 pub mod hfs;
 pub mod level;
+pub mod physics;
 pub mod resource;
 pub mod sequence;
 pub mod timing;
