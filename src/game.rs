@@ -723,8 +723,12 @@ impl Game {
             guard_bank: guard_bank(self.number),
             floating: false,
         };
-        self.combat
-            .tick(&guard_world, &mut self.player, &mut events)?;
+        self.combat.tick_with_impact(
+            &guard_world,
+            &mut self.player,
+            self.physics.impact,
+            &mut events,
+        )?;
         self.combat.sync(&mut self.environment);
         if self.combat.lethal_hit {
             self.kills = self.kills.saturating_add(1);

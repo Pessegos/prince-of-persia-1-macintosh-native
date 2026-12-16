@@ -55,6 +55,7 @@ pub struct Combat {
     pub(crate) lethal_hit: bool,
     pub(crate) defeated: bool,
     rising: bool,
+    player_alive: bool,
 }
 
 impl Combat {
@@ -87,6 +88,7 @@ impl Combat {
             lethal_hit: false,
             defeated: false,
             rising: false,
+            player_alive: false,
         }
     }
 
@@ -276,7 +278,11 @@ impl Combat {
             guard.x = spawn.x;
             guard.sword = spawn.role == Role::Skeleton;
             guard.animate(anim, false, &mut Vec::new())?;
-            guard.action = 1;
+            // CODE 3, $3d16. The skeleton keeps its rising action
+            // until the sequence itself switches it to sword control.
+            if !self.rising {
+                guard.action = 1;
+            }
             if spawn.corpse.is_some() {
                 // Death sequences may move during their first frame. The
                 // stored position already includes the original movement.
@@ -308,6 +314,7 @@ impl Combat {
         player: &Actor,
         has_sword: bool,
     ) -> Option<Opponent> {
+        self.player_alive = player.hp > 0;
         if let Err(error) = self.enter(world, player) {
             self.error = Some(error);
             return None;
@@ -336,6 +343,7 @@ impl Combat {
     /// Prince's last hit point ($4cb8). Both fighters still make their
     /// decisions on this step, including the demo's computer player.
     pub(crate) fn prepare_after_death(&mut self, world: &Terrain<'_>, player: &Actor, first: bool) {
+        self.player_alive = false;
         if let Some(duel) = self.current.as_mut() {
             duel.sight = if first && (duel.guard.hp > 0 || self.lethal_hit) {
                 line_of_sight(world, player, &duel.guard)
@@ -351,6 +359,16 @@ impl Combat {
         player: &mut Actor,
         events: &mut Vec<Event>,
     ) -> Result<(), String> {
+        self.tick_with_impact(world, player, None, events)
+    }
+
+    pub(crate) fn tick_with_impact(
+        &mut self,
+        world: &Terrain<'_>,
+        player: &mut Actor,
+        player_impact: Option<(i16, Bounds)>,
+        events: &mut Vec<Event>,
+    ) -> Result<(), String> {
         self.jaffar_delay = self.jaffar_delay.saturating_sub(1);
         // The hit takes health now. The guard notices zero health at the
         // start of the next step, when the victory cue can replace the hit.
@@ -361,7 +379,7 @@ impl Combat {
         let Some(duel) = self.current.as_mut() else {
             return Ok(());
         };
-        let alive = duel.guard.hp > 0 && duel.guard.role == Role::Guard;
+        let alive = duel.guard.hp > 0;
         if duel.player_was_armed && !player.sword && player.frame == 102 {
             duel.pursuing = true;
         }
@@ -423,15 +441,17 @@ impl Combat {
             self.current = None;
             return Ok(());
         }
-        if duel.guard.hp > 0
-            && player.hp > 0
+        // CODE 3, $3b48 and $39ce. Traps can remove the last hit point
+        // during movement. The fighters still resolve this step's blows.
+        if alive
+            && (self.player_alive || player.hp > 0)
             && player.room == duel.guard.room
             && player.row == duel.guard.row
             && !matches!(player.frame, 0 | 219..=228)
         {
-            duel.resolve(world, player, events)?;
+            duel.resolve_at(world, player, player_impact, events)?;
         }
-        self.lethal_hit = alive && duel.guard.hp == 0;
+        self.lethal_hit = alive && duel.guard.role == Role::Guard && duel.guard.hp == 0;
         Ok(())
     }
 }
@@ -820,6 +840,7 @@ fn hurt(
     world: &Terrain<'_>,
     actor: &mut Actor,
     pose: Option<Frame>,
+    body: Option<(i16, Bounds)>,
     events: &mut Vec<Event>,
 ) -> Result<(), String> {
     let anim = &world.data.animations;
@@ -831,10 +852,11 @@ fn hurt(
     let foot = actor.foot(anim);
     // At impact the Macintosh still has the guard's pose loaded when
     // measuring the distance to the edge, even if the Prince was hit.
-    // The column used to look behind the victim belongs to the victim.
+    // CODE 3, $3a32 looks behind the victim using the column stored
+    // before a bump or trap could change the current pose.
     let impact = pose.map_or(foot, |p| p.foot_x(actor.x, actor.left));
     let distance = edge_distance(impact, actor.left);
-    let col = column(foot);
+    let col = body.map_or_else(|| column(foot), |(col, _)| col);
     let behind = tile(world, actor, col - actor.facing());
     let seq = if actor.hp == 0 && behind.kind == 0 && distance >= 4 {
         actor.x += (distance - 20) * actor.facing();
@@ -872,6 +894,16 @@ impl Duel {
         player: &mut Actor,
         events: &mut Vec<Event>,
     ) -> Result<(), String> {
+        self.resolve_at(world, player, None, events)
+    }
+
+    fn resolve_at(
+        &mut self,
+        world: &Terrain<'_>,
+        player: &mut Actor,
+        player_impact: Option<(i16, Bounds)>,
+        events: &mut Vec<Event>,
+    ) -> Result<(), String> {
         let guard_hit = react(world, &mut self.guard, player, events)?;
         if guard_hit == Strike::Parry {
             self.parried = 4;
@@ -880,10 +912,10 @@ impl Duel {
         let pose = self.guard.pose(&world.data.animations);
         // The Prince's blow has priority when both would connect.
         if player_hit == Strike::Hit {
-            hurt(world, &mut self.guard, pose, events)?;
+            hurt(world, &mut self.guard, pose, self.physics.impact, events)?;
             self.recovery = world.data.animations.table(0x56a0, 12)[self.spawn.skill];
         } else if guard_hit == Strike::Hit {
-            hurt(world, player, pose, events)?;
+            hurt(world, player, pose, player_impact, events)?;
         }
         Ok(())
     }
@@ -892,6 +924,86 @@ impl Duel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chomper_does_not_cancel_a_strike_on_the_same_step() {
+        let data = crate::data::fixture(&[179, 154]);
+        let world = Terrain {
+            data: &data,
+            level: &data.levels[1],
+            guard_bank: 1750,
+            floating: false,
+        };
+        let cursor = data.animations.start(7).unwrap();
+        let pos = Position { room: 1, tile: 14 };
+        let mut player = Actor::new(Role::Prince, pos, false, 2, cursor);
+        player.x = 128;
+        player.frame = 133;
+        let mut guard = Actor::new(Role::Guard, pos, true, 3, cursor);
+        guard.animate(&data.animations, false, &mut vec![]).unwrap();
+        guard.sword = true;
+        guard.x = 141;
+        guard.frame = 153;
+        let mut combat = Combat::new(world.level, 4);
+        combat.current = Some(Duel::shadow(guard));
+        combat.prepare(&world, &player, true);
+        player.x = 126;
+        player.frame = 178;
+        player.hp = 0;
+        let mut events = vec![Event::Sound(5046)];
+        combat.tick(&world, &mut player, &mut events).unwrap();
+        assert_eq!((player.frame, player.hp), (179, 0));
+        assert_eq!(events, [Event::Sound(5046), Event::Sound(5013)]);
+    }
+
+    #[test]
+    fn a_fatal_strike_after_a_bump_uses_the_pre_impact_column() {
+        let data = crate::data::fixture(&[102]);
+        let mut level = data.levels[1].clone();
+        level.tile_mut(Position { room: 1, tile: 17 }).unwrap().kind = 0;
+        let world = Terrain {
+            data: &data,
+            level: &level,
+            guard_bank: 3750,
+            floating: false,
+        };
+        let cursor = data.animations.start(7).unwrap();
+        let pos = Position { room: 1, tile: 16 };
+        let mut player = Actor::new(Role::Prince, pos, true, 3, cursor);
+        player.frame = 50;
+        player.x = 141;
+        assert_eq!(column(player.foot(&data.animations)), 5);
+        hurt(
+            &world,
+            &mut player,
+            None,
+            Some((6, Bounds::default())),
+            &mut vec![],
+        )
+        .unwrap();
+        assert_eq!((player.hp, player.row, player.x), (0, 2, 155));
+    }
+
+    #[test]
+    fn the_skeleton_keeps_its_rising_action() {
+        let data = crate::data::fixture(&[0xf9, 5, 166]);
+        let mut level = data.levels[1].clone();
+        level.tile_mut(Position { room: 1, tile: 15 }).unwrap().kind = 21;
+        let world = Terrain {
+            data: &data,
+            level: &level,
+            guard_bank: 2750,
+            floating: false,
+        };
+        let cursor = data.animations.start(7).unwrap();
+        let pos = Position { room: 1, tile: 12 };
+        let player = Actor::new(Role::Prince, pos, false, 3, cursor);
+        let mut combat = Combat::new(&level, 3);
+        combat.exit_open = true;
+        combat.enter(&world, &player).unwrap();
+        let guard = combat.foe().unwrap();
+        assert_eq!((guard.role, guard.action), (Role::Skeleton, 5));
+    }
 
     #[test]
     fn successive_room_and_guard_choices_consume_one_stream() {
