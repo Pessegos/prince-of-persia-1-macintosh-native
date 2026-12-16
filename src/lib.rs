@@ -12,5 +12,6 @@ pub mod occlusion;
 pub mod physics;
 pub mod resource;
 pub mod scenery;
+pub mod screen;
 pub mod sequence;
 pub mod timing;
