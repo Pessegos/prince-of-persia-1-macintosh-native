@@ -99,14 +99,10 @@ try {
         # An icns holding the 512-pixel PNG as is (type ic09), without
         # resampling the pixel art.
         $png = [IO.File]::ReadAllBytes((Join-Path $repo 'icons/pop1.png'))
-        $icns = [IO.MemoryStream]::new()
-        $bigEndian = { param([int]$n) $b = [BitConverter]::GetBytes($n); [Array]::Reverse($b); $b }
-        $icns.Write([Text.Encoding]::ASCII.GetBytes('icns'))
-        $icns.Write((& $bigEndian (16 + $png.Length)))
-        $icns.Write([Text.Encoding]::ASCII.GetBytes('ic09'))
-        $icns.Write((& $bigEndian (8 + $png.Length)))
-        $icns.Write($png)
-        [IO.File]::WriteAllBytes((Join-Path $app 'Contents/Resources/pop1.icns'), $icns.ToArray())
+        $length = { param([int]$n) @((($n -shr 24) -band 255), (($n -shr 16) -band 255), (($n -shr 8) -band 255), ($n -band 255)) }
+        [byte[]]$icns = [Text.Encoding]::ASCII.GetBytes('icns') + (& $length (16 + $png.Length)) +
+            [Text.Encoding]::ASCII.GetBytes('ic09') + (& $length (8 + $png.Length)) + $png
+        [IO.File]::WriteAllBytes((Join-Path $app 'Contents/Resources/pop1.icns'), $icns)
         $plist = @"
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
