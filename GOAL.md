@@ -21,3 +21,9 @@ Once I can get into Level 2, I'll work through the rest of the game, including t
 The final test is a full playthrough from New Game to the ending, without skipping levels or using debug tools.
 
 The original Mac speed comes first. I'd also like to add a [DOS speed option](BACKLOG.md) later.
+
+## Building the port
+
+I'm using Rust and Cargo for both the importer and the game. The idea is to keep the game logic separate from the window and audio so I can replay the same inputs in tests. I'm considering SDL3 for graphics, sound and controller support.
+
+The Mac game is my reference whenever the versions differ. [Jordan Mechner's Apple II source](https://github.com/jmechner/Prince-of-Persia-Apple-II) and the [notes he wrote for the original porting teams](https://www.jordanmechner.com/downloads/popsource.pdf) help explain how the game works.
