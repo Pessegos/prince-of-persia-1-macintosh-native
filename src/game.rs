@@ -799,7 +799,7 @@ impl Game {
                 Event::Chomped(_) | Event::Impaled(_) | Event::StartChompers(_, _) => {
                     self.trap_event(event)
                 }
-                Event::Noise => {}
+                Event::Noise | Event::Pursuit(_) => {}
                 Event::UseItem => self.consume(),
                 Event::Shake(direction) => self.environment.queue_shake(direction),
                 Event::ExitMusic => match self.number {

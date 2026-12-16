@@ -83,6 +83,7 @@ pub enum Event {
     Chomped(Position),
     Impaled(Position),
     StartChompers(u8, i8),
+    Pursuit(bool),
     Shake(i8),
     UseItem,
     NextLevel,

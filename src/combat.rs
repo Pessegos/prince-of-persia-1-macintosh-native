@@ -38,7 +38,6 @@ pub(crate) struct Duel {
     cautious: u8,
     parried: u8,
     player_col: Option<i16>,
-    player_was_armed: bool,
     pursuing: bool,
     alerted: bool,
 }
@@ -301,7 +300,6 @@ impl Combat {
                 cautious: 0,
                 parried: 0,
                 player_col: None,
-                player_was_armed: false,
                 // Falling in combat sets the pursuit flag (CODE 3, $499a).
                 // The skeleton keeps it when it reappears one room below.
                 pursuing: spawn.role == Role::Skeleton && player.room == 3,
@@ -323,7 +321,6 @@ impl Combat {
             return None;
         }
         let duel = self.current.as_mut()?;
-        duel.player_was_armed = player.sword;
         let guard = &duel.guard;
         // CODE 3, $1924 checks the alive flag before $4d5c notices
         // the guard's last injury. Both demo fighters can still roll.
@@ -384,9 +381,7 @@ impl Combat {
         };
         let alive = duel.guard.hp > 0;
         duel.player_col = player_impact.map(|(col, _)| col);
-        if duel.player_was_armed && !player.sword && player.frame == 102 {
-            duel.pursuing = true;
-        }
+        duel.update_pursuit(events);
         if self.rising {
             events.push(Event::Sound(5044));
             self.rising = false;
@@ -399,18 +394,12 @@ impl Combat {
         {
             duel.guard.select(&world.data.animations, seq)?;
         }
-        let armed = duel.guard.sword;
         let before_guard = events.len();
         duel.physics
             .advance(world, &mut duel.guard, false, events)?;
         duel.alerted |= alerts_guard(&events[before_guard..]);
+        duel.update_pursuit(&events[before_guard..]);
         let guard = &mut duel.guard;
-        // CODE 3, $4992. The guard stops following after stepping off
-        // the edge himself. Being knocked backwards keeps pursuit active.
-        if armed && !guard.sword && guard.frame == 102 && guard.role == Role::Guard && guard.vx >= 0
-        {
-            duel.pursuing = false;
-        }
         if let Some((col, bounds)) = duel.physics.impact
             && let Some(pos) = guard_chomper(world.level, guard, col, bounds)
         {
@@ -547,7 +536,6 @@ impl Duel {
             cautious: 0,
             parried: 0,
             player_col: None,
-            player_was_armed: false,
             pursuing: false,
             alerted: false,
         }
@@ -596,6 +584,16 @@ impl Duel {
 
     pub(crate) fn visible(&self) -> bool {
         self.sight == Sight::Clear
+    }
+
+    // CODE 3, $4992 and $499a. Both ordinary falls and sword recoils
+    // reach frame 102. Only a fall from a fighting pose starts pursuit.
+    fn update_pursuit(&mut self, events: &[Event]) {
+        for event in events {
+            if let Event::Pursuit(pursuing) = event {
+                self.pursuing = *pursuing;
+            }
+        }
     }
 
     pub(crate) fn sheathe(&mut self) {
@@ -1323,6 +1321,50 @@ mod tests {
             duel.choose(&world, &player, &mut Random(0), false),
             Some(56)
         );
+    }
+
+    #[test]
+    fn a_fall_while_sheathing_does_not_start_pursuit() {
+        let data = crate::data::fixture(&[15]);
+        let world = Terrain {
+            data: &data,
+            level: &data.levels[1],
+            guard_bank: 1750,
+            floating: false,
+        };
+        let cursor = data.animations.start(7).unwrap();
+        let mut player = Actor::new(
+            Role::Prince,
+            Position { room: 1, tile: 26 },
+            true,
+            2,
+            cursor,
+        );
+        player.frame = 102;
+        let mut guard = Actor::new(
+            Role::Guard,
+            Position { room: 1, tile: 13 },
+            false,
+            5,
+            cursor,
+        );
+        guard.frame = 171;
+        guard.sword = true;
+        let mut duel = Duel::shadow(guard);
+        duel.observe(&world, &player);
+        duel.update_pursuit(&[Event::StartChompers(1, 2)]);
+        assert_eq!(
+            duel.choose(&world, &player, &mut Random(0), false),
+            Some(87)
+        );
+        duel.guard.sword = true;
+        duel.update_pursuit(&[Event::Pursuit(true)]);
+        assert_eq!(
+            duel.choose(&world, &player, &mut Random(0), false),
+            Some(56)
+        );
+        duel.update_pursuit(&[Event::Pursuit(false)]);
+        assert!(!duel.pursuing);
     }
 
     #[test]

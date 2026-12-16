@@ -91,8 +91,12 @@ impl Terrain<'_> {
             }
             150..=179 => {
                 if actor.role == Role::Guard && actor.vx >= 0 {
+                    events.push(Event::Pursuit(false));
                     83
                 } else {
+                    if actor.role != Role::Guard {
+                        events.push(Event::Pursuit(true));
+                    }
                     if actor.left && self.edge(actor) <= 7 {
                         actor.x += 5;
                     }
