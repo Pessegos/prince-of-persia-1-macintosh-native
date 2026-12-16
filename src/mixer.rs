@@ -134,10 +134,13 @@ pub struct Mixer {
 
 impl Mixer {
     pub fn set_enabled(&mut self, sounds: bool, music: bool) {
-        // CODE 2, $1774 and $17be. Turning off either menu item stops
-        // the shared output channel, including a queued request.
+        // CODE 2, $1762 and $17ac. Disabling either item also discards
+        // the pending request. Initialising a channel preserves that slot.
         if (!self.mute_sounds && !sounds) || (!self.mute_music && !music) {
             self.stop();
+        } else if (self.mute_sounds && sounds) || (self.mute_music && music) {
+            self.stop_effect();
+            self.music = None;
         }
         self.mute_sounds = !sounds;
         self.mute_music = !music;
@@ -145,9 +148,21 @@ impl Mixer {
 
     pub fn stop(&mut self) {
         self.pending = None;
+        self.stop_effect();
+        self.music = None;
+    }
+
+    fn stop_effect(&mut self) {
         self.effect = None;
         self.cooldown = 0;
-        self.music = None;
+    }
+
+    /// CODE 2, $2c46. Pause drops the playing sample. The music driver
+    /// keeps its position until playback resumes.
+    pub fn pause(&mut self) -> bool {
+        let interrupted = self.effect.is_some();
+        self.stop_effect();
+        interrupted
     }
 
     pub fn busy(&self) -> bool {
@@ -336,7 +351,7 @@ mod tests {
     }
 
     #[test]
-    fn disabling_music_stops_the_shared_channel_but_enabling_it_leaves_effects_alone() {
+    fn only_disabling_a_channel_discards_the_queued_request() {
         let mut data = data::fixture(&[]);
         data.sounds.insert(5000, sample(12000.0, vec![192; 2400]));
         let mut mixer = Mixer::default();
@@ -346,7 +361,14 @@ mod tests {
         mixer.set_enabled(true, false);
         assert!(!mixer.busy() && mixer.pending.is_none());
         mixer.trigger(&data, &[5000]);
+        mixer.trigger(&data, &[5000]);
+        assert!(mixer.pause());
+        assert!(!mixer.busy() && mixer.pending.is_some());
+        mixer.trigger(&data, &[]);
+        mixer.trigger(&data, &[5000]);
         mixer.set_enabled(true, true);
+        assert!(!mixer.busy() && mixer.pending.is_some());
+        mixer.trigger(&data, &[]);
         assert!(mixer.busy());
     }
 
@@ -383,6 +405,8 @@ mod tests {
         mixer.trigger(&data, &[5025]);
         mixer.mix(&data, &mut [0.0; 800]);
         assert_eq!(mixer.music_ticks(), 1);
+        assert!(!mixer.pause());
+        assert_eq!(mixer.music_ticks(), 1);
         mixer.trigger(&data, &[5000]);
         let mut out = [0.0; 800];
         mixer.mix(&data, &mut out);
@@ -392,6 +416,10 @@ mod tests {
         mixer.play(&data, 5025);
         assert!(mixer.busy());
         mixer.set_enabled(false, true);
+        assert!(!mixer.busy());
+        mixer.play(&data, 5025);
+        assert!(mixer.busy());
+        mixer.set_enabled(true, true);
         assert!(!mixer.busy());
         mixer.play(&data, 5025);
         assert!(mixer.busy());
