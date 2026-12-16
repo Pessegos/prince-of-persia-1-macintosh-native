@@ -28,10 +28,10 @@ struct Spawn {
 }
 
 #[derive(Clone, Debug)]
-struct Duel {
-    guard: Actor,
+pub(crate) struct Duel {
+    pub(crate) guard: Actor,
     spawn: Spawn,
-    physics: Physics,
+    pub(crate) physics: Physics,
     sight: Sight,
     recovery: u8,
     cautious: u8,
@@ -47,6 +47,8 @@ pub struct Combat {
     random: Random,
     pub exit_open: bool,
     pub skeleton_raised: bool,
+    pub(crate) jaffar_delay: u8,
+    pub(crate) defeated: bool,
     rising: bool,
 }
 
@@ -76,6 +78,8 @@ impl Combat {
             random: Random(0x1234_5678),
             exit_open: false,
             skeleton_raised: false,
+            jaffar_delay: 0,
+            defeated: false,
             rising: false,
         }
     }
@@ -240,17 +244,20 @@ impl Combat {
         player: &mut Actor,
         events: &mut Vec<Event>,
     ) -> Result<(), String> {
+        self.jaffar_delay = self.jaffar_delay.saturating_sub(1);
+        self.defeated = false;
         if let Some(error) = self.error.take() {
             return Err(error);
         }
         let Some(duel) = self.current.as_mut() else {
             return Ok(());
         };
+        let alive = duel.guard.hp > 0 && duel.guard.role == Role::Guard;
         if self.rising {
             events.push(Event::Sound(5044));
             self.rising = false;
         }
-        if duel.guard.hp > 0 {
+        if duel.guard.hp > 0 && (duel.guard.sword || self.jaffar_delay == 0) {
             let noise = events
                 .iter()
                 .any(|e| matches!(e, Event::Sound(5008 | 5016 | 5017 | 5023)));
@@ -263,6 +270,7 @@ impl Combat {
         duel.physics
             .advance(world, &mut duel.guard, false, events)?;
         if duel.guard.y >= 211 {
+            self.defeated = alive;
             if duel.guard.role == Role::Skeleton
                 && world
                     .level
@@ -287,11 +295,12 @@ impl Combat {
         {
             duel.resolve(world, player, events)?;
         }
+        self.defeated = alive && duel.guard.hp == 0;
         Ok(())
     }
 }
 
-fn distance(actor: &Actor, other: &Actor) -> i16 {
+pub(crate) fn distance(actor: &Actor, other: &Actor) -> i16 {
     let dx = (other.x - actor.x) * actor.facing();
     if dx >= 0 && actor.left != other.left {
         dx + 13
@@ -351,6 +360,45 @@ impl Random {
 }
 
 impl Duel {
+    /// The shadow fights at skill 3, but enters the room and lowers his
+    /// sword under the level script's control.
+    pub(crate) fn shadow(guard: Actor) -> Self {
+        Self {
+            spawn: Spawn {
+                x: guard.x,
+                row: guard.row,
+                left: guard.left,
+                skill: 3,
+                color: 0,
+                role: Role::Shadow,
+                corpse: None,
+            },
+            guard,
+            physics: Physics::default(),
+            sight: Sight::Hidden,
+            recovery: 0,
+            cautious: 0,
+            parried: 0,
+        }
+    }
+
+    pub(crate) fn observe(&mut self, world: &Terrain<'_>, player: &Actor) {
+        self.sight = sight(world, player, &self.guard);
+    }
+
+    pub(crate) fn visible(&self) -> bool {
+        self.sight == Sight::Clear
+    }
+
+    pub(crate) fn fight(
+        &mut self,
+        world: &Terrain<'_>,
+        player: &Actor,
+        combat: &mut Combat,
+    ) -> Option<u8> {
+        self.choose(world, player, &mut combat.random, false)
+    }
+
     fn chance(&self, anim: &Animations, offset: usize, rng: &mut Random) -> bool {
         anim.table(offset, 12)[self.spawn.skill] > rng.roll()
     }
@@ -563,7 +611,7 @@ fn hurt(world: &Terrain<'_>, actor: &mut Actor, events: &mut Vec<Event>) -> Resu
 }
 
 impl Duel {
-    fn resolve(
+    pub(crate) fn resolve(
         &mut self,
         world: &Terrain<'_>,
         player: &mut Actor,

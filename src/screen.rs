@@ -177,6 +177,18 @@ impl Screen {
             tile,
         );
         self.layer(data, &list.back_fills, &list.back);
+        for actor in [
+            game.story.reflection(),
+            game.story.mouse(),
+            game.story.shadow(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if actor.room == player.room {
+                self.draw_actor(data, game, actor);
+            }
+        }
         if let Some(foe) = foe {
             self.draw_actor(data, game, foe);
         }

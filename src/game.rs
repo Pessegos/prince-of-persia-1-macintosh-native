@@ -9,6 +9,7 @@ use crate::{
     environment::Environment,
     level::{Level, Position},
     physics::{self, Physics, Terrain},
+    story::{Story, Transition},
     timing::Clock,
 };
 
@@ -32,6 +33,7 @@ pub struct Game {
     pub level: Level,
     pub environment: Environment,
     pub combat: Combat,
+    pub story: Story,
     pub player: Actor,
     pub clock: Clock,
     pub status: Status,
@@ -42,6 +44,7 @@ pub struct Game {
     physics: Physics,
     item: Option<Item>,
     opening_cue: u8,
+    room_delay: u8,
     floating: u16,
     starting_hp: u8,
 }
@@ -82,6 +85,7 @@ impl Game {
             level,
             environment,
             combat,
+            story: Story::new(number),
             player,
             clock,
             status: Status::Playing,
@@ -92,13 +96,37 @@ impl Game {
             physics: Physics::default(),
             item: None,
             opening_cue: if number == 1 { 2 } else { 0 },
+            room_delay: 2,
             floating: 0,
             starting_hp: hp,
         })
     }
 
     pub fn retry(&mut self, data: &GameData) -> Result<(), String> {
+        let checkpoint = self.story.checkpoint;
         *self = Self::start(data, self.number, self.starting_hp, self.clock)?;
+        if let Some(hp) = checkpoint {
+            self.story.retry_checkpoint(
+                hp,
+                data,
+                &mut self.player,
+                &mut self.level,
+                &mut self.environment,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn advance_level(&mut self, data: &GameData) -> Result<(), String> {
+        if self.number == 14 {
+            self.status = Status::Complete;
+            return Ok(());
+        }
+        let health = self.player.hp;
+        *self = Self::start(data, self.number + 1, self.player.max_hp, self.clock)?;
+        if self.number == 13 {
+            self.player.hp = health;
+        }
         Ok(())
     }
 
@@ -106,10 +134,14 @@ impl Game {
         &mut self,
         data: &GameData,
         input: Input,
+        audio_busy: bool,
         events: &mut Vec<Event>,
     ) -> Result<(), String> {
         let p = &mut self.player;
         if p.frame == 109 && self.opening_cue > 0 {
+            if audio_busy {
+                return Ok(());
+            }
             if self.opening_cue == 2 {
                 self.sounds.push(5025);
             }
@@ -153,7 +185,12 @@ impl Game {
                     p.sword = true;
                     self.sounds.push(5019);
                 }
-                92 | 93 => p.sword = false,
+                92 | 93 => {
+                    if sequence == 93 {
+                        self.story.sheathe();
+                    }
+                    p.sword = false;
+                }
                 _ => (),
             }
         }
@@ -237,7 +274,21 @@ impl Game {
     }
 
     pub fn step(&mut self, data: &GameData, input: Input) -> Result<(), String> {
+        self.step_with_audio(data, input, false)
+    }
+
+    pub fn step_with_audio(
+        &mut self,
+        data: &GameData,
+        input: Input,
+        audio_busy: bool,
+    ) -> Result<(), String> {
         self.sounds.clear();
+        if self.status == Status::Dead {
+            self.environment
+                .tick(&mut self.level, None, None, &mut self.sounds);
+            return Ok(());
+        }
         if self.status != Status::Playing {
             return Ok(());
         }
@@ -254,6 +305,9 @@ impl Game {
         };
         let was_raised = self.combat.skeleton_raised;
         self.controls.opponent = self.combat.prepare(&world, &self.player, self.has_sword);
+        if let Some(opponent) = self.story.opponent(&self.player) {
+            self.controls.opponent = Some(opponent);
+        }
         if !was_raised
             && self.combat.skeleton_raised
             && let Some(bones) = self.level.tile_mut(Position { room: 1, tile: 15 })
@@ -277,8 +331,9 @@ impl Game {
                 p.select(&data.animations, 52)?;
             }
         } else {
-            self.choose(data, input, &mut events)?;
+            self.choose(data, input, audio_busy, &mut events)?;
         }
+        self.story.before(&self.player, &mut self.level);
         let world = Terrain {
             data,
             level: &self.level,
@@ -298,7 +353,15 @@ impl Game {
             .combat
             .foe()
             .and_then(|guard| physics::contact(guard, &guard_world));
-        self.physics.transition(&world, &mut self.player);
+        if self.room_delay == 0 {
+            let room = self.player.room;
+            self.physics.transition(&world, &mut self.player);
+            if self.player.room != room {
+                self.room_delay = 2;
+            }
+        } else {
+            self.room_delay -= 1;
+        }
         for pos in [contact, guard_contact].into_iter().flatten() {
             self.environment
                 .contact(&mut self.level, pos, &mut self.sounds);
@@ -319,17 +382,23 @@ impl Game {
                     13 | 15 => (),
                     _ => self.sounds.push(5041),
                 },
-                Event::NextLevel => {
-                    if self.number == 14 {
-                        self.status = Status::Complete;
-                    } else {
-                        *self = Self::start(data, self.number + 1, self.player.max_hp, self.clock)?;
-                    }
-                    return Ok(());
-                }
+                Event::NextLevel => return self.advance_level(data),
             }
         }
-        self.clock.advance(self.number, self.player.hp > 0, false);
+        match self.story.step(
+            data,
+            &mut self.player,
+            &mut self.level,
+            &mut self.environment,
+            &mut self.combat,
+            &mut self.sounds,
+        )? {
+            Transition::Next => return self.advance_level(data),
+            Transition::Complete => self.status = Status::Complete,
+            Transition::Stay => (),
+        }
+        self.clock
+            .advance(self.number, self.player.hp > 0, self.story.frozen());
         if self.player.hp == 0 {
             self.status = Status::Dead;
         } else if self.clock.expired() {

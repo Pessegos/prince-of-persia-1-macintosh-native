@@ -22,6 +22,10 @@ impl Bounds {
         let width = (width.div_ceil(2) * 7 / 16) as i16;
         let dx = i16::from(frame.dx);
         let anchor = x + if left { -dx } else { dx };
+        // Convert the draw position back to movement units relative to
+        // the room edge. Signed division rounds towards zero even offscreen.
+        let half = i16::from((frame.flags & 128 != 0) == left);
+        let anchor = 58 + ((anchor - 58) * 2 + half) / 2;
         let start = if left { anchor } else { anchor - width };
         Self {
             left: start,
@@ -49,6 +53,7 @@ pub enum Role {
     Prince,
     Guard,
     Shadow,
+    Mouse,
     Skeleton,
 }
 

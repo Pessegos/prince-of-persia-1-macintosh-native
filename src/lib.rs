@@ -16,4 +16,5 @@ pub mod resource;
 pub mod scenery;
 pub mod screen;
 pub mod sequence;
+pub mod story;
 pub mod timing;
