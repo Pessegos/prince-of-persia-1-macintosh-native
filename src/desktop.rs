@@ -34,6 +34,7 @@ use crate::{
         screenshot_dir, set_icon,
     },
     menu::{self, Command, Host, Menu, Slider},
+    pad::{self, Pads},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -186,6 +187,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     keep_aspect(&window);
     set_icon(&window);
     let mut host = Host {
+        controller: prefs.controller,
         muted: prefs.muted,
         volumes: prefs.volumes,
         ..Host::default()
@@ -194,6 +196,16 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
         host.fullscreen = true;
     }
     let mouse = sdl.mouse();
+    let events = sdl.event()?;
+    let mut pads = match sdl.gamepad() {
+        Ok(subsystem) => Some(Pads::new(subsystem)),
+        Err(e) => {
+            log(dir, &format!("Controllers unavailable: {e}"));
+            None
+        }
+    };
+    let opened = Instant::now();
+    let mut unplugged = false;
     let mut pointer = Pointer::new();
     let mut canvas = window.into_canvas();
     canvas.set_logical_size(
@@ -332,6 +344,41 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     ..
                 } => focus = true,
                 Event::Window { .. } => (),
+                Event::GamepadAdded { which, .. } => {
+                    // Controllers already plugged in are announced at launch.
+                    if let Some(name) = pads.as_mut().and_then(|pads| pads.add(which))
+                        && host.controller
+                        && opened.elapsed() > Duration::from_secs(2)
+                    {
+                        notice = Some(Notice::new(format!("{name} connected")));
+                    }
+                }
+                Event::GamepadRemoved { which, .. } => {
+                    if pads.as_mut().is_some_and(|pads| pads.remove(which)) && host.controller {
+                        notice = Some(Notice::new("Controller disconnected".into()));
+                        unplugged = true;
+                    }
+                }
+                Event::GamepadButtonDown { which, button, .. } if host.controller && !typing => {
+                    pointer.hide();
+                    if let Some(pads) = pads.as_mut() {
+                        pads.used = Some(which);
+                    }
+                    let choosing = menu.active() || session.prompt();
+                    if let Some((keycode, scancode)) = pad::key_for(button, choosing) {
+                        events.push_event(Event::KeyDown {
+                            timestamp: 0,
+                            window_id: canvas.window().id(),
+                            keycode: Some(keycode),
+                            scancode: Some(scancode),
+                            keymod: Mod::NOMOD,
+                            repeat: false,
+                            which: 0,
+                            raw: 0,
+                        })?;
+                    }
+                    continue;
+                }
                 Event::MouseButtonDown { mouse_btn, .. } if mouse_btn != MouseButton::Left => {
                     continue;
                 }
@@ -502,6 +549,11 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                             Err(e) => Err(e.to_string()),
                         }
                     }
+                    Command::Controller => {
+                        host.controller = !host.controller;
+                        prefs.controller = host.controller;
+                        prefs.write(dir).map(|()| Outcome::Continue)
+                    }
                     Command::Challenge => {
                         session.challenge = !session.challenge;
                         prefs.challenge = session.challenge;
@@ -568,7 +620,11 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
         // Coming back to the window should not drop the player into a jump
         // or a fight. The game's own dialogs have given the focus back by
         // now; any other change pauses until the player resumes.
-        if !focus && !session.paused && Command::Pause.enabled(&session) {
+        // Unplugging the controller in use pauses in the same way.
+        if (!focus || std::mem::take(&mut unplugged))
+            && !session.paused
+            && Command::Pause.enabled(&session)
+        {
             if session.toggle_pause()
                 && let Some(stream) = &stream
             {
@@ -599,7 +655,12 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
         if !stopped {
             for _ in 0..count {
                 dirty |= flash.take().is_some();
-                let input = keys(&pump, pending);
+                let mut input = keys(&pump, pending);
+                if host.controller
+                    && let Some(pads) = pads.as_mut()
+                {
+                    input = pads.held(input);
+                }
                 if session.tick(&data, input)? {
                     pending = Input::default();
                     dirty = true;

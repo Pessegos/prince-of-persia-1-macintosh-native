@@ -11,6 +11,7 @@ use pop1mac::{
 #[derive(Default)]
 pub struct Host {
     pub fullscreen: bool,
+    pub controller: bool,
     pub muted: bool,
     /// Master, music and sound volumes in percent.
     pub volumes: [u8; 3],
@@ -58,6 +59,7 @@ pub enum Command {
     SetVolume(Slider, u8),
     Screenshot,
     Screenshots,
+    Controller,
 }
 
 use Command::*;
@@ -74,6 +76,7 @@ impl Command {
                     | SetVolume(..)
                     | Screenshot
                     | Screenshots
+                    | Controller
             );
         }
         match self {
@@ -108,6 +111,7 @@ impl Command {
             Volume(Slider::Sound) | SetVolume(Slider::Sound, _) => "Sound Volume",
             Screenshot => "Take Screenshot",
             Screenshots => "Show Screenshots",
+            Controller => "Use Controller",
         }
     }
 
@@ -135,6 +139,7 @@ impl Command {
             FullScreen => host.fullscreen,
             Challenge => session.challenge,
             Mute => host.muted,
+            Controller => host.controller,
             Pause => session.paused,
             Sounds => session.sounds,
             Music => session.music,
@@ -186,6 +191,7 @@ const GROUPS: [(&str, MenuItems); 4] = [
             Some(Screenshot),
             Some(Screenshots),
             None,
+            Some(Controller),
             Some(Challenge),
         ],
     ),

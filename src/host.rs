@@ -181,6 +181,11 @@ impl Pointer {
         self.moved = Instant::now();
     }
 
+    /// Playing with a controller puts the pointer away at once.
+    pub fn hide(&mut self) {
+        self.moved = Instant::now() - Self::REST;
+    }
+
     /// Return the new state when it changes.
     pub fn update(&mut self, needed: bool, now: Instant) -> Option<bool> {
         let shown = needed || now.duration_since(self.moved) < Self::REST;

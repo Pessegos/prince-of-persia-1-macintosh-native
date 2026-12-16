@@ -12,6 +12,8 @@ mod dialogs;
 mod host;
 #[cfg(feature = "desktop")]
 mod menu;
+#[cfg(feature = "desktop")]
+mod pad;
 
 use pop1mac::{
     assets::{self, Assets},

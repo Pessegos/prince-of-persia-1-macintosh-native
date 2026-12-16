@@ -13,6 +13,7 @@ pub struct Preferences {
     /// The manual challenge between the first and second levels.
     pub challenge: bool,
     pub muted: bool,
+    pub controller: bool,
     /// Master, music and sound volumes in percent of the recorded level.
     pub volumes: [u8; 3],
     /// Lines this version does not know, kept for a later one.
@@ -25,6 +26,7 @@ impl Default for Preferences {
             fullscreen: false,
             challenge: true,
             muted: false,
+            controller: true,
             volumes: [100; 3],
             other: Vec::new(),
         }
@@ -50,6 +52,7 @@ impl Preferences {
                 "fullscreen" => flag(&mut prefs.fullscreen),
                 "manual challenge" => flag(&mut prefs.challenge),
                 "muted" => flag(&mut prefs.muted),
+                "controller" => flag(&mut prefs.controller),
                 "volume" | "music volume" | "sound volume" => {
                     let slot = match key {
                         "volume" => 0,
@@ -76,9 +79,10 @@ impl Preferences {
         let flag = |on: bool| if on { "on" } else { "off" };
         let [volume, music, sound] = self.volumes;
         let mut text = format!(
-            "fullscreen = {}\nmanual challenge = {}\nmuted = {}\nvolume = {volume}\nmusic volume = {music}\nsound volume = {sound}\n",
+            "fullscreen = {}\nmanual challenge = {}\ncontroller = {}\nmuted = {}\nvolume = {volume}\nmusic volume = {music}\nsound volume = {sound}\n",
             flag(self.fullscreen),
             flag(self.challenge),
+            flag(self.controller),
             flag(self.muted),
         );
         for (key, value) in &self.other {
@@ -142,12 +146,13 @@ mod tests {
         prefs.fullscreen = true;
         prefs.challenge = false;
         prefs.volumes = [80, 0, 100];
+        prefs.controller = false;
         prefs.write(dir.path()).unwrap();
         let read = Preferences::read(dir.path()).unwrap();
         assert_eq!(read, prefs);
         assert_eq!(
             read.text(),
-            "fullscreen = on\nmanual challenge = off\nmuted = off\nvolume = 80\nmusic volume = 0\nsound volume = 100\nfuture = 3\n"
+            "fullscreen = on\nmanual challenge = off\ncontroller = off\nmuted = off\nvolume = 80\nmusic volume = 0\nsound volume = 100\nfuture = 3\n"
         );
     }
 
