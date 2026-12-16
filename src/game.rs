@@ -72,18 +72,19 @@ impl Game {
         Self::start_seeded(data, number, hp, clock, 0x1234_5678)
     }
 
-    pub(crate) fn dispatch(
+    fn dispatch(
         data: &GameData,
         number: u8,
         hp: u8,
         clock: Clock,
         seed: u32,
+        checkpoint: bool,
     ) -> Result<Self, String> {
         // The level dispatcher always selects a bottle before loading the
         // next room, including on an ordinary level change or a retry.
         let mut next = seed;
         environment::random_step(&mut next, 14);
-        let mut game = Self::start_seeded(data, number, hp, clock, next)?;
+        let mut game = Self::initialize(data, number, hp, clock, next, checkpoint)?;
         game.entry_seed = seed;
         Ok(game)
     }
@@ -95,11 +96,26 @@ impl Game {
         clock: Clock,
         seed: u32,
     ) -> Result<Self, String> {
+        Self::initialize(data, number, hp, clock, seed, false)
+    }
+
+    fn initialize(
+        data: &GameData,
+        number: u8,
+        hp: u8,
+        clock: Clock,
+        seed: u32,
+        checkpoint: bool,
+    ) -> Result<Self, String> {
         let mut level = data
             .levels
             .get(usize::from(number))
             .ok_or("Missing level")?
             .clone();
+        let mut story = Story::new(number);
+        if checkpoint {
+            story.retry_checkpoint(hp, &mut level);
+        }
         let environment = Environment::seeded(&mut level, number, seed);
         let combat = Combat::new(&level, number);
         let entrance = match number {
@@ -125,7 +141,7 @@ impl Game {
             level,
             environment,
             combat,
-            story: Story::new(number),
+            story,
             player,
             clock,
             status: Status::Playing,
@@ -164,20 +180,12 @@ impl Game {
         self.replace(Self::dispatch(
             data,
             self.number,
-            self.starting_hp,
+            checkpoint.unwrap_or(self.starting_hp),
             self.clock,
             self.environment.seed,
+            checkpoint.is_some(),
         )?);
         (self.kills, self.deaths) = stats;
-        if let Some(hp) = checkpoint {
-            self.story.retry_checkpoint(
-                hp,
-                data,
-                &mut self.player,
-                &mut self.level,
-                &mut self.environment,
-            )?;
-        }
         Ok(())
     }
 
@@ -209,16 +217,8 @@ impl Game {
             save.hp,
             Clock::from_steps(save.remaining),
             seed,
+            save.checkpoint,
         )?;
-        if save.checkpoint {
-            game.story.retry_checkpoint(
-                save.hp,
-                data,
-                &mut game.player,
-                &mut game.level,
-                &mut game.environment,
-            )?;
-        }
         game.kills = save.kills;
         game.deaths = save.deaths;
         Ok(game)
@@ -238,6 +238,7 @@ impl Game {
             self.player.max_hp,
             self.clock,
             self.environment.seed,
+            false,
         )?);
         (self.kills, self.deaths) = stats;
         if self.number == 13 {
@@ -761,6 +762,43 @@ mod tests {
         }
         game.step(&data, Input::default()).unwrap();
         assert_eq!(game.status, Status::Complete);
+    }
+
+    #[test]
+    fn retry_and_opening_a_save_initialize_only_the_checkpoint_room() {
+        let mut data = fixture(&[102, 103]);
+        let mut level = data.levels[1].clone();
+        let entrance = Position { room: 9, tile: 24 };
+        let slab = Position { room: 7, tile: 4 };
+        level.start = entrance;
+        level.tile_mut(entrance).unwrap().kind = 16;
+        level.tile_mut(Position { room: 9, tile: 27 }).unwrap().kind = 19;
+        level.tile_mut(Position { room: 2, tile: 2 }).unwrap().kind = 19;
+        level.tile_mut(slab).unwrap().kind = 11;
+        data.levels.resize(4, level);
+
+        let mut game = Game::start(&data, 3, 3, Clock::from_steps(1000)).unwrap();
+        game.story.checkpoint = Some(5);
+        game.deaths = 1;
+        let save = game.snapshot();
+        let seed = game.environment.seed;
+        let mut expected = seed;
+        environment::random_step(&mut expected, 14); // Dispatcher
+        environment::random_step(&mut expected, 9); // One torch
+        game.retry(&data).unwrap();
+        let restored = Game::restore_seeded(&data, save, seed).unwrap();
+        for mut resumed in [game, restored] {
+            assert_eq!(resumed.snapshot(), save);
+            assert_eq!(resumed.player.room, 2);
+            assert_eq!((resumed.player.hp, resumed.player.max_hp), (5, 5));
+            assert_eq!(resumed.level.tile(slab).unwrap().kind, 0);
+            assert_eq!(resumed.level.tile(entrance).unwrap().modifier, 0);
+            assert_eq!(resumed.environment.seed, expected);
+            assert_eq!(resumed.steps, 0);
+            resumed.step(&data, Input::default()).unwrap();
+            assert_eq!(resumed.clock.steps(), 999);
+            assert!(resumed.sounds.is_empty());
+        }
     }
 
     #[test]

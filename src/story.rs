@@ -114,28 +114,13 @@ impl Story {
         })
     }
 
-    pub fn retry_checkpoint(
-        &mut self,
-        hp: u8,
-        data: &GameData,
-        player: &mut Actor,
-        level: &mut Level,
-        env: &mut Environment,
-    ) -> Result<(), String> {
+    /// CODE 3, $11dc. Change the start room before lighting its torches.
+    /// Visiting the normal entrance first would advance the random stream.
+    pub(crate) fn retry_checkpoint(&mut self, hp: u8, level: &mut Level) {
         self.checkpoint = Some(hp);
         level.start = Position { room: 2, tile: 6 };
         level.direction = -1;
         replace(level, Position { room: 7, tile: 4 }, 0);
-        *player = Actor::new(
-            Role::Prince,
-            level.start,
-            false,
-            hp,
-            data.animations.start(5)?,
-        );
-        player.animate(&data.animations, false, &mut Vec::new())?;
-        env.enter(level, level.start);
-        Ok(())
     }
 
     pub fn before(&mut self, player: &Actor, level: &mut Level) {
