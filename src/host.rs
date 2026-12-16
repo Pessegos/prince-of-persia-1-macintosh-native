@@ -4,7 +4,7 @@ use pop1mac::screen::{HEIGHT, WIDTH};
 use sdl3::video::Window;
 use std::{
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -64,6 +64,102 @@ pub fn log(dir: &Path, message: &str) {
     eprintln!("{message}");
 }
 
+/// Screenshots go to the player's Pictures folder, or beside the import.
+pub fn screenshot_dir(dir: &Path) -> PathBuf {
+    dirs::picture_dir().map_or_else(|| dir.join("Screenshots"), |p| p.join("Prince of Persia"))
+}
+
+/// One more than the highest number already used, so the newest picture
+/// always sorts last.
+pub fn next_screenshot<'a>(existing: impl IntoIterator<Item = &'a str>) -> String {
+    let last = existing
+        .into_iter()
+        .filter_map(|name| {
+            name.strip_prefix("Prince of Persia ")?
+                .strip_suffix(".png")?
+                .parse::<u32>()
+                .ok()
+        })
+        .max()
+        .unwrap_or(0);
+    format!("Prince of Persia {}.png", last + 1)
+}
+
+/// Save the 640 x 400 picture as a PNG and return its file name.
+pub fn save_screenshot(folder: &Path, rgb: &mut [u8]) -> Result<String, String> {
+    use sdl3::sys::{pixels::SDL_PIXELFORMAT_RGB24, surface};
+    std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    let names: Vec<String> = std::fs::read_dir(folder)
+        .map_err(|e| format!("{}: {e}", folder.display()))?
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .collect();
+    let name = next_screenshot(names.iter().map(String::as_str));
+    let path = folder.join(&name);
+    let c_path =
+        std::ffi::CString::new(path.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
+    // SAFETY: the surface borrows `rgb`, which outlives it, and is
+    // destroyed before returning.
+    let saved = unsafe {
+        let picture = surface::SDL_CreateSurfaceFrom(
+            WIDTH as i32,
+            HEIGHT as i32,
+            SDL_PIXELFORMAT_RGB24,
+            rgb.as_mut_ptr().cast(),
+            WIDTH as i32 * 3,
+        );
+        if picture.is_null() {
+            false
+        } else {
+            let saved = surface::SDL_SavePNG(picture, c_path.as_ptr());
+            surface::SDL_DestroySurface(picture);
+            saved
+        }
+    };
+    if saved {
+        Ok(name)
+    } else {
+        Err(format!("{}: {}", path.display(), sdl3::get_error()))
+    }
+}
+
+/// A file URL the system can open, with anything unusual percent-encoded.
+pub fn file_url(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('\\', "/");
+    let mut url = String::from(if text.starts_with('/') {
+        "file://"
+    } else {
+        "file:///"
+    });
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-_.~:".contains(&byte) {
+            url.push(byte as char);
+        } else {
+            url += &format!("%{byte:02X}");
+        }
+    }
+    url
+}
+
+/// A short message over the picture, such as a saved screenshot. It is
+/// never part of a clean screenshot.
+pub struct Notice {
+    pub text: String,
+    until: Instant,
+}
+
+impl Notice {
+    pub fn new(text: String) -> Self {
+        Self {
+            text,
+            until: Instant::now() + Duration::from_millis(2500),
+        }
+    }
+
+    pub fn expired(&self, now: Instant) -> bool {
+        now >= self.until
+    }
+}
+
 /// The pointer stays out of the picture while nothing needs it, and comes
 /// back as soon as the mouse moves.
 pub struct Pointer {
@@ -106,6 +202,32 @@ mod tests {
         assert_eq!(initial_scale((3840, 2080)), 4);
         assert_eq!(initial_scale((1366, 728)), 1);
         assert_eq!(initial_scale((640, 400)), 1);
+    }
+
+    #[test]
+    fn screenshots_are_numbered_after_the_newest() {
+        assert_eq!(next_screenshot([]), "Prince of Persia 1.png");
+        assert_eq!(
+            next_screenshot([
+                "Prince of Persia 2.png",
+                "Prince of Persia 10.png",
+                "Prince of Persia x.png",
+                "notes.txt",
+            ]),
+            "Prince of Persia 11.png"
+        );
+    }
+
+    #[test]
+    fn folder_urls_escape_spaces_and_accents() {
+        assert_eq!(
+            file_url(Path::new("/home/ana/Imagens/Prince of Persia")),
+            "file:///home/ana/Imagens/Prince%20of%20Persia"
+        );
+        assert_eq!(
+            file_url(Path::new(r"C:\Users\Zé\Pictures")),
+            "file:///C:/Users/Z%C3%A9/Pictures"
+        );
     }
 
     #[test]

@@ -29,8 +29,11 @@ use std::{
 
 use crate::{
     dialogs::{Files, Outcome, Pick, TITLE, choose, report},
-    host::{Pointer, initial_scale, keep_aspect, log, set_icon},
-    menu::{Command, Host, Menu, Slider},
+    host::{
+        Notice, Pointer, file_url, initial_scale, keep_aspect, log, save_screenshot,
+        screenshot_dir, set_icon,
+    },
+    menu::{self, Command, Host, Menu, Slider},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -203,6 +206,8 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
         creator.create_texture_streaming(PixelFormat::RGB24, WIDTH as u32, HEIGHT as u32)?;
     texture.set_scale_mode(ScaleMode::Nearest);
     let mut pixels = vec![0; WIDTH * HEIGHT * 3];
+    // The picture as the game drew it, before menus and notices.
+    let mut clean = pixels.clone();
     let mut present = |canvas: &mut sdl3::render::WindowCanvas, pixels: &[u8]| -> Result<()> {
         texture.update(None, pixels, WIDTH * 3)?;
         canvas.clear();
@@ -290,6 +295,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     }
     let mut menu = Menu::default();
     let mut dirty = true;
+    let mut notice: Option<Notice> = None;
     let mut flash = None;
     let mut focus = true;
     let mut stopped = false;
@@ -394,6 +400,14 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                         action = Some(Command::FullScreen);
                     } else if alt && key == Keycode::T && !typing {
                         action = Some(Command::Mute);
+                    } else if key == Keycode::F8 {
+                        // Shift+F8 keeps the menus and notices on screen.
+                        let picture = if keymod.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD) {
+                            &mut pixels
+                        } else {
+                            &mut clean
+                        };
+                        notice = Some(screenshot(dir, picture));
                     } else if typing {
                         match key {
                             Keycode::Backspace => {
@@ -496,7 +510,26 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     Command::Mute => {
                         host.muted = !host.muted;
                         prefs.muted = host.muted;
+                        let text = if host.muted {
+                            "Sound muted"
+                        } else {
+                            "Sound on"
+                        };
+                        notice = Some(Notice::new(text.into()));
                         prefs.write(dir).map(|()| Outcome::Continue)
+                    }
+                    Command::Screenshot => {
+                        notice = Some(screenshot(dir, &mut clean));
+                        Ok(Outcome::Continue)
+                    }
+                    Command::Screenshots => {
+                        let folder = screenshot_dir(dir);
+                        std::fs::create_dir_all(&folder)
+                            .map_err(|e| format!("{}: {e}", folder.display()))
+                            .and_then(|()| {
+                                sdl3::url::open_url(&file_url(&folder)).map_err(|e| e.to_string())
+                            })
+                            .map(|()| Outcome::Continue)
                     }
                     Command::Volume(_) => Ok(Outcome::Continue),
                     Command::SetVolume(slider, level) => {
@@ -618,6 +651,10 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 video.text_input().stop(canvas.window());
             }
         }
+        if notice.as_ref().is_some_and(|n| n.expired(Instant::now())) {
+            notice = None;
+            dirty = true;
+        }
         if dirty {
             if let Some(colour) = flash.filter(|_| !stopped) {
                 // The Mac briefly changes the background of the picture
@@ -626,7 +663,11 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             } else {
                 session.render(&data, &mut screen);
             }
+            screen.rgb(&mut clean);
             menu.render(&mut screen, &data.font, &session, &host);
+            if let Some(notice) = &notice {
+                menu::notice(&mut screen, &data.font, &notice.text);
+            }
             screen.rgb(&mut pixels);
             present(&mut canvas, &pixels)?;
             dirty = false;
@@ -659,6 +700,17 @@ fn skip_scene(
         prime_audio(stream)?;
     }
     Ok(())
+}
+
+/// Save a picture and say where it went.
+fn screenshot(dir: &Path, picture: &mut [u8]) -> Notice {
+    Notice::new(match save_screenshot(&screenshot_dir(dir), picture) {
+        Ok(name) => format!("Saved {name}"),
+        Err(error) => {
+            log(dir, &error);
+            "The screenshot could not be saved".into()
+        }
+    })
 }
 
 fn submit_score(session: &mut Session, dir: &Path) -> std::result::Result<(), String> {

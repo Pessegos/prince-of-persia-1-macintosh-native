@@ -56,6 +56,8 @@ pub enum Command {
     Volume(Slider),
     /// A new level for a volume row, chosen in the open menu.
     SetVolume(Slider, u8),
+    Screenshot,
+    Screenshots,
 }
 
 use Command::*;
@@ -65,7 +67,13 @@ impl Command {
         if session.in_trial() {
             return matches!(
                 self,
-                Quit | About | FullScreen | Mute | Volume(_) | SetVolume(..)
+                Quit | About
+                    | FullScreen
+                    | Mute
+                    | Volume(_)
+                    | SetVolume(..)
+                    | Screenshot
+                    | Screenshots
             );
         }
         match self {
@@ -98,6 +106,8 @@ impl Command {
             Volume(Slider::Master) | SetVolume(Slider::Master, _) => "Master Volume",
             Volume(Slider::Music) | SetVolume(Slider::Music, _) => "Music Volume",
             Volume(Slider::Sound) | SetVolume(Slider::Sound, _) => "Sound Volume",
+            Screenshot => "Take Screenshot",
+            Screenshots => "Show Screenshots",
         }
     }
 
@@ -115,6 +125,7 @@ impl Command {
             Quit => "Ctrl+Q",
             FullScreen => "Alt+Enter",
             Mute => "Alt+T",
+            Screenshot => "F8",
             _ => return None,
         })
     }
@@ -171,6 +182,9 @@ const GROUPS: [(&str, MenuItems); 4] = [
             Some(Volume(Slider::Master)),
             Some(Volume(Slider::Music)),
             Some(Volume(Slider::Sound)),
+            None,
+            Some(Screenshot),
+            Some(Screenshots),
             None,
             Some(Challenge),
         ],
@@ -382,6 +396,27 @@ impl Menu {
             }
         }
     }
+}
+
+/// A short message in a box below the menu bar.
+pub fn notice(screen: &mut Screen, font: &Font, text: &str) {
+    let width = font.width(text) + 24;
+    let x = (640 - width) / 2;
+    screen.palette[0] = [255; 3];
+    screen.palette[1] = [0; 3];
+    for (inset, colour) in [(0, 1), (1, 0)] {
+        screen.fill(
+            Fill {
+                x: x + inset,
+                y: ROW + 6 + inset,
+                width: width - 2 * inset,
+                height: ROW - 2 * inset,
+                colour,
+            },
+            FULL,
+        );
+    }
+    font.draw(screen, x + 12, ROW * 2 + 1, text, 1);
 }
 
 #[cfg(test)]
