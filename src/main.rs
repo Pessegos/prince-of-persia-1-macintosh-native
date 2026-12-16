@@ -1,5 +1,6 @@
 use pop1mac::{
     assets::{self, Assets},
+    audio, graphics,
     level::Level,
 };
 use std::path::PathBuf;
@@ -30,11 +31,34 @@ fn run() -> Result<(), String> {
             for id in 0..=15 {
                 Level::parse(assets.app.get(b"LEVL", id)?)?;
             }
+
+            let mut sprites = 0;
+            let mut sounds = 0;
+            let color = &assets.color;
+            graphics::palette(assets.app.get(b"clut", 2000)?)?;
+            for (kind, id) in color.resources.keys() {
+                if kind == b"SHPD" {
+                    let bank = graphics::decode_bank(
+                        color.data,
+                        color.get(kind, *id)?,
+                        color.get(b"SHPT", *id)?,
+                    )?;
+                    sprites += bank.iter().flatten().count();
+                }
+            }
+            for ((kind, _), data) in &assets.app.resources {
+                if kind == b"snd " || kind == b"csnd" {
+                    audio::decode(*kind, data)?;
+                    sounds += 1;
+                }
+            }
             let count: usize = [&assets.app, &assets.color, &assets.lc, &assets.monochrome]
                 .iter()
                 .map(|f| f.resources.len())
                 .sum();
-            println!("Macintosh 1.0 verified. {count} resources, 16 level layouts.");
+            println!(
+                "Macintosh 1.0 verified. {count} resources, 16 level layouts, {sprites} colour sprites, {sounds} samples."
+            );
         }
         (Some("--help" | "-h") | None, None, None) => println!("{HELP}"),
         _ => return Err(HELP.into()),
