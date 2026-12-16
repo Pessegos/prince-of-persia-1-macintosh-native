@@ -16,6 +16,33 @@ const VISIBLE: usize = 6;
 const NAME_LIMIT: usize = 20;
 const TABLE_SIZE: usize = RECORD * SLOTS;
 
+/// Keep the two audio switches alongside the import, leaving OPTS untouched.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Options {
+    pub sounds: bool,
+    pub music: bool,
+}
+
+impl Options {
+    fn decode(bytes: &[u8]) -> Result<Self, String> {
+        match *bytes {
+            [sounds @ 0..=1, music @ 0..=1] => Ok(Self {
+                sounds: sounds != 0,
+                music: music != 0,
+            }),
+            _ => Err("Invalid sound preferences".into()),
+        }
+    }
+
+    pub fn read(path: &Path) -> Result<Self, String> {
+        Self::decode(&read_file::<2>(path)?.unwrap_or([1, 1]))
+    }
+
+    pub fn write(self, path: &Path) -> Result<(), String> {
+        replace(path, &[self.sounds.into(), self.music.into()], Self::decode)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SaveGame {
     pub level: u8,
@@ -359,6 +386,20 @@ fn replace<const N: usize, T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn music_and_effects_are_independent_across_launches() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("OPTS");
+        let mut options = Options::read(&path).unwrap();
+        assert!(options.music && options.sounds);
+        options.music = false;
+        options.write(&path).unwrap();
+        assert_eq!(Options::read(&path).unwrap(), options);
+        std::fs::write(&path, [1, 9]).unwrap();
+        assert!(options.write(&path).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), [1, 9]);
+    }
 
     fn checkpoint() -> SaveGame {
         SaveGame {

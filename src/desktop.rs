@@ -3,13 +3,14 @@ use pop1mac::{
     assets::{self, Assets},
     control::Input,
     data::GameData,
-    game::{Game, Status},
+    game::Status,
+    mixer::RATE,
+    save::{HighScores, Options},
     screen::{HEIGHT, Screen, WIDTH},
-    timing::Pacer,
+    session::{Mode, Session},
 };
 use sdl3::{
     audio::{AudioFormat, AudioSpec, AudioStreamOwner},
-    dialog::{DialogFileFilter, show_open_file_dialog},
     event::{Event, WindowEvent},
     keyboard::{Keycode, Mod, Scancode},
     messagebox::{MessageBoxFlag, show_simple_message_box},
@@ -19,13 +20,15 @@ use sdl3::{
 };
 use std::{
     error::Error,
-    path::{Path, PathBuf},
-    sync::mpsc,
+    path::Path,
     time::{Duration, Instant},
 };
 
-const TITLE: &str = "Prince of Persia";
-const RATE: u32 = 48_000;
+use crate::{
+    dialogs::{Files, Pick, TITLE, choose, report},
+    menu::{Command, Menu},
+};
+
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 pub fn launch(dir: &Path, image: Option<&Path>, smoke: bool) -> std::result::Result<(), String> {
@@ -36,46 +39,6 @@ pub fn launch(dir: &Path, image: Option<&Path>, smoke: bool) -> std::result::Res
         }
         message
     })
-}
-
-fn choose_image(
-    window: &sdl3::video::Window,
-    pump: &mut sdl3::EventPump,
-) -> Result<Option<PathBuf>> {
-    let (tx, rx) = mpsc::channel();
-    show_open_file_dialog(
-        &[
-            DialogFileFilter {
-                name: "Prince of Persia 1.0 for Macintosh",
-                pattern: "hfs;iso;HFS;ISO",
-            },
-            DialogFileFilter {
-                name: "All files",
-                pattern: "*",
-            },
-        ],
-        None::<PathBuf>,
-        false,
-        window,
-        Box::new(move |files, _| {
-            let _ = tx.send(
-                files
-                    .map(|paths| paths.into_iter().next())
-                    .map_err(|e| e.to_string()),
-            );
-        }),
-    )
-    .map_err(|e| e.to_string())?;
-    loop {
-        if let Some(Event::Quit { .. }) = pump.wait_event_timeout(Duration::from_millis(20)) {
-            return Ok(None);
-        }
-        match rx.try_recv() {
-            Ok(paths) => return Ok(paths?),
-            Err(mpsc::TryRecvError::Empty) => (),
-            Err(e) => return Err(e.into()),
-        }
-    }
 }
 
 fn open_audio(sdl: &sdl3::Sdl) -> Result<AudioStreamOwner> {
@@ -94,14 +57,14 @@ fn open_audio(sdl: &sdl3::Sdl) -> Result<AudioStreamOwner> {
 
 fn keys(pump: &sdl3::EventPump) -> Input {
     let keyboard = pump.keyboard_state();
-    let down = |code| keyboard.is_scancode_pressed(code);
-    Input {
-        left: down(Scancode::Left),
-        right: down(Scancode::Right),
-        up: down(Scancode::Up),
-        down: down(Scancode::Down),
-        shift: down(Scancode::LShift) || down(Scancode::RShift),
+    let mut input = Input::default();
+    for code in keyboard.pressed_scancodes() {
+        if matches!(code, Scancode::LGui | Scancode::RGui) {
+            return Input::default();
+        }
+        latch(&mut input, code);
     }
+    input
 }
 
 fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
@@ -169,7 +132,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             "Choose your Macintosh 1.0 disk image (.hfs) or Prince CD Collection (.iso). The game will keep a local copy of the files it needs.",
             canvas.window(),
         )?;
-        let Some(path) = choose_image(canvas.window(), &mut pump)? else {
+        let Some(path) = choose(canvas.window(), &mut pump, Pick::Image)? else {
             return Ok(());
         };
         assets::import(&path, dir)?;
@@ -178,61 +141,173 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     let bytes = assets::load(dir)?;
     let data = GameData::decode(&Assets::parse(&bytes)?)?;
     let mut screen = Screen::new(data.palette);
-    let mut game = Game::new(&data)?;
-    let mut pacer = Pacer::default();
-    let start = Instant::now();
-    let mut paused = false;
+    let mut files = Files { dir, current: None };
+    let scores = HighScores::read(&dir.join("HIGH")).unwrap_or_else(|e| {
+        if !smoke {
+            report(canvas.window(), &e);
+        }
+        HighScores::default()
+    });
+    let mut session = Session::new(&data, scores)?;
+    if stream.is_none() {
+        session.audio(false, false);
+    } else if !smoke {
+        match Options::read(&dir.join("OPTS")) {
+            Ok(options) => session.audio(options.sounds, options.music),
+            Err(error) => report(canvas.window(), &error),
+        }
+    }
+    let mut menu = Menu::default();
     let mut dirty = true;
-    let mut frame = 0;
+    let mut focus = true;
+    let mut stopped = false;
+    let mut typing = false;
+    let mut pending = Input::default();
+    let start = Instant::now();
+    let mut last = 0;
+    let mut smoke_ticks = 0;
+    let mut has_audio = false;
     loop {
-        let was_paused = paused;
-        for event in pump.poll_iter() {
+        while let Some(event) = pump.poll_event() {
+            let mut action = None;
             match event {
                 Event::Quit { .. }
                 | Event::Window {
                     win_event: WindowEvent::CloseRequested,
                     ..
-                } => return Ok(()),
+                } => action = Some(Command::Quit),
                 Event::Window {
                     win_event: WindowEvent::FocusLost,
                     ..
-                } if !smoke => paused = true,
-                Event::Window { .. } => dirty = true,
+                } if !smoke => {
+                    focus = false;
+                    menu.close();
+                    pending = Input::default();
+                }
+                Event::Window {
+                    win_event: WindowEvent::FocusGained,
+                    ..
+                } => focus = true,
+                Event::Window { .. } => (),
+                Event::TextInput { text, .. } if typing => {
+                    let available = 20_usize.saturating_sub(session.name.chars().count());
+                    session
+                        .name
+                        .extend(text.chars().filter(|c| !c.is_control()).take(available));
+                }
+                Event::MouseMotion { x, y, .. } | Event::MouseButtonDown { x, y, .. }
+                    if !typing =>
+                {
+                    let (x, y) = logical_point(canvas.window().size(), x, y);
+                    let click = matches!(event, Event::MouseButtonDown { .. });
+                    let was_open = menu.active();
+                    action = menu.pointer(&data.font, x, y, click);
+                    if click && !was_open && !menu.active() && !session.active() {
+                        session.skip(&data)?;
+                    }
+                }
                 Event::KeyDown {
                     keycode: Some(key),
+                    scancode,
                     keymod,
                     repeat: false,
                     ..
                 } => {
                     let command = keymod
                         .intersects(Mod::LCTRLMOD | Mod::RCTRLMOD | Mod::LGUIMOD | Mod::RGUIMOD);
-                    match key {
-                        Keycode::Q if command => return Ok(()),
-                        Keycode::N if command => {
-                            game = Game::new(&data)?;
-                            paused = false;
+                    if command {
+                        action = match key {
+                            Keycode::N => Some(Command::New),
+                            Keycode::O => Some(Command::Open),
+                            Keycode::S => Some(Command::Save),
+                            Keycode::Q => Some(Command::Quit),
+                            Keycode::R => Some(Command::Restart),
+                            _ => None,
+                        };
+                    } else if typing {
+                        match key {
+                            Keycode::Backspace => {
+                                session.name.pop();
+                            }
+                            Keycode::Escape => session.title(),
+                            Keycode::Return | Keycode::KpEnter => {
+                                if let Err(e) = submit_score(&mut session, dir) {
+                                    report(canvas.window(), &e);
+                                }
+                            }
+                            _ => (),
                         }
-                        Keycode::R if command && !game.clock.expired() => {
-                            game.retry(&data)?;
-                            paused = false;
+                    } else if menu.active() {
+                        match key {
+                            Keycode::Escape | Keycode::F10 => menu.close(),
+                            Keycode::Up => menu.vertical(-1),
+                            Keycode::Down => menu.vertical(1),
+                            Keycode::Left => menu.horizontal(-1),
+                            Keycode::Right => menu.horizontal(1),
+                            Keycode::Return | Keycode::Space => action = menu.current(),
+                            _ => (),
                         }
-                        Keycode::Escape | Keycode::P => paused = !paused,
-                        Keycode::Return | Keycode::Space if game.status == Status::Dead => {
-                            game.retry(&data)?
+                    } else if key == Keycode::Backspace {
+                        menu.toggle();
+                    } else if key == Keycode::F10 {
+                        menu.select();
+                    } else if session.mode != Mode::Playing {
+                        session.skip(&data)?;
+                        if session.mode == Mode::Playing {
+                            files.current = None;
                         }
-                        Keycode::Return | Keycode::Space if game.status != Status::Playing => {
-                            game = Game::new(&data)?
+                    } else if matches!(key, Keycode::Escape | Keycode::Grave | Keycode::P) {
+                        action = Some(Command::Pause);
+                    } else if !session.paused {
+                        if session.game.status == Status::Dead {
+                            pending.shift = true;
+                        } else if key == Keycode::Space {
+                            action = Some(Command::Time);
+                        } else if let Some(code) = scancode {
+                            latch(&mut pending, code);
                         }
-                        _ => (),
                     }
-                    dirty = true;
                 }
-                _ => (),
+                _ => continue,
             }
+            if let Some(action) = action {
+                menu.close();
+                if let Some(stream) = &stream {
+                    stream.pause()?;
+                }
+                match files.command(action, &data, &mut session, canvas.window(), &mut pump) {
+                    Ok(true) => return Ok(()),
+                    Err(message) => report(canvas.window(), &message),
+                    _ => (),
+                }
+                if let Some(stream) = &stream {
+                    if matches!(
+                        action,
+                        Command::Restart
+                            | Command::End
+                            | Command::Open
+                            | Command::New
+                            | Command::Music
+                            | Command::Sounds
+                    ) {
+                        stream.clear()?;
+                    }
+                    if !stopped {
+                        stream.resume()?;
+                    }
+                }
+                last = ticks(start);
+                pending = Input::default();
+            }
+            dirty = true;
         }
-        if was_paused != paused {
+
+        let freeze = !focus || menu.active() || session.paused;
+        if freeze != stopped {
+            stopped = freeze;
+            pending = Input::default();
             if let Some(stream) = &stream {
-                if paused {
+                if stopped {
                     stream.pause()?;
                 } else {
                     stream.resume()?;
@@ -240,24 +315,141 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             }
             dirty = true;
         }
-        if !paused && (smoke || pacer.ready(start.elapsed(), game.player.sword)) {
-            game.step(&data, keys(&pump))?;
-            dirty = true;
-            frame += 1;
+        let now = ticks(start);
+        let count = if smoke {
+            1
+        } else {
+            now.saturating_sub(last).min(5)
+        };
+        last = now;
+        if !stopped {
+            for _ in 0..count {
+                let mut input = keys(&pump);
+                input.left |= pending.left;
+                input.right |= pending.right;
+                input.up |= pending.up;
+                input.down |= pending.down;
+                input.shift |= pending.shift;
+                if session.tick(&data, input)? {
+                    pending = Input::default();
+                    dirty = true;
+                }
+                if let Some(stream) = &stream {
+                    let mut samples = [0.0; RATE as usize / 60];
+                    session.mixer.mix(&data, &mut samples);
+                    if smoke {
+                        has_audio |= samples.iter().any(|&v| v != 0.0);
+                    }
+                    if stream.queued_bytes()? < (RATE / 10 * 4) as i32 {
+                        stream.put_data_f32(&samples)?;
+                    }
+                }
+                if smoke {
+                    smoke_ticks += 1;
+                    if smoke_ticks == 180 {
+                        session.skip(&data)?;
+                    }
+                    if smoke_ticks == 480 {
+                        if !has_audio || session.game.steps != 50 {
+                            return Err(
+                                "The opening did not produce the expected picture and sound".into(),
+                            );
+                        }
+                        println!("Rendered the opening and 50 game steps with audio.");
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        let entering = session.mode == Mode::EnterName;
+        if typing != entering {
+            typing = entering;
+            if typing {
+                video.text_input().start(canvas.window());
+            } else {
+                video.text_input().stop(canvas.window());
+            }
         }
         if dirty {
-            screen.render(&data, &game);
+            session.render(&data, &mut screen);
+            menu.render(&mut screen, &data.font, &session);
             screen.rgb(&mut pixels);
             present(&mut canvas, &pixels)?;
             dirty = false;
         }
-        if smoke {
-            if frame >= 50 {
-                println!("Rendered {frame} game steps.");
-                return Ok(());
-            }
-        } else {
-            std::thread::sleep(Duration::from_millis(5));
+        if !smoke {
+            std::thread::sleep(Duration::from_millis(if stopped { 16 } else { 4 }));
         }
+    }
+}
+
+fn ticks(start: Instant) -> u64 {
+    (start.elapsed().as_nanos() * 60 / 1_000_000_000) as u64
+}
+
+fn submit_score(session: &mut Session, dir: &Path) -> std::result::Result<(), String> {
+    let mut updated = session.scores.clone();
+    if updated.insert(session.score()?)? {
+        updated.write(&dir.join("HIGH"))?;
+        session.scores = updated;
+    }
+    session.title();
+    Ok(())
+}
+
+fn latch(input: &mut Input, key: Scancode) {
+    use Scancode::*;
+    match key {
+        Left | S | J | Kp1 | Kp4 => input.left = true,
+        Right | F | L | Kp3 | Kp6 => input.right = true,
+        Up | E | I | Kp8 => input.up = true,
+        Down | D | K | Kp2 | Kp5 => input.down = true,
+        W | U | Kp7 => {
+            input.up = true;
+            input.left = true;
+        }
+        R | O | Kp9 => {
+            input.up = true;
+            input.right = true;
+        }
+        LShift | RShift | LAlt | RAlt | LCtrl | RCtrl | Kp0 => input.shift = true,
+        _ => (),
+    }
+}
+
+fn logical_point(size: (u32, u32), x: f32, y: f32) -> (i16, i16) {
+    let (w, h) = (size.0 as f32, size.1 as f32);
+    let scale = (w / WIDTH as f32).min(h / HEIGHT as f32);
+    let convert = |v: f32, size: f32, logical: usize| {
+        ((v - (size - logical as f32 * scale) / 2.0) / scale).floor() as i16
+    };
+    (convert(x, w, WIDTH), convert(y, h, HEIGHT))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn diagonals_latch_both_axes_and_keypad_zero_grabs() {
+        let mut keys = Input::default();
+        latch(&mut keys, Scancode::Kp7);
+        latch(&mut keys, Scancode::Kp0);
+        assert_eq!(
+            keys,
+            Input {
+                left: true,
+                up: true,
+                shift: true,
+                ..Input::default()
+            }
+        );
+        latch(&mut keys, Scancode::O);
+        assert!(keys.left && keys.right && keys.up);
+    }
+    #[test]
+    fn menu_coordinates_account_for_both_letterbox_directions() {
+        assert_eq!(logical_point((1280, 800), 16., 40.), (8, 20));
+        assert_eq!(logical_point((640, 480), 16., 39.), (16, -1));
+        assert_eq!(logical_point((800, 400), 80., 5.), (0, 5));
     }
 }

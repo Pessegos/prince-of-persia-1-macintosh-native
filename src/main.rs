@@ -1,5 +1,9 @@
 #[cfg(feature = "desktop")]
 mod desktop;
+#[cfg(feature = "desktop")]
+mod dialogs;
+#[cfg(feature = "desktop")]
+mod menu;
 
 use pop1mac::{
     assets::{self, Assets},
