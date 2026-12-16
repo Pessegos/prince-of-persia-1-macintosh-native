@@ -1,5 +1,6 @@
 //! Macintosh 1.0 saved-game data forks (PPsg) and HIGH resource payloads.
 //! The application and its disk image stay read-only. Scores live separately.
+use crate::timing::Speed;
 use std::{
     fs::File,
     io::{self, Read, Write},
@@ -40,6 +41,24 @@ impl Options {
 
     pub fn write(self, path: &Path) -> Result<(), String> {
         replace(path, &[self.sounds.into(), self.music.into()], Self::decode)
+    }
+}
+
+/// The speed choice lives in its own one-byte file, so OPTS keeps the
+/// Macintosh layout.
+pub fn read_speed(path: &Path) -> Result<Speed, String> {
+    decode_speed(&read_file::<1>(path)?.unwrap_or([0]))
+}
+
+pub fn write_speed(path: &Path, speed: Speed) -> Result<(), String> {
+    replace(path, &[u8::from(speed == Speed::Dos)], decode_speed)
+}
+
+fn decode_speed(bytes: &[u8]) -> Result<Speed, String> {
+    match *bytes {
+        [0] => Ok(Speed::Macintosh),
+        [1] => Ok(Speed::Dos),
+        _ => Err("Invalid speed preference".into()),
     }
 }
 
@@ -413,6 +432,19 @@ mod tests {
         std::fs::write(&path, [1, 9]).unwrap();
         assert!(options.write(&path).is_err());
         assert_eq!(std::fs::read(path).unwrap(), [1, 9]);
+    }
+
+    #[test]
+    fn speed_defaults_to_the_mac_and_survives_a_relaunch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("SPEED");
+        assert_eq!(read_speed(&path).unwrap(), Speed::Macintosh);
+        write_speed(&path, Speed::Dos).unwrap();
+        assert_eq!(read_speed(&path).unwrap(), Speed::Dos);
+        std::fs::write(&path, [7]).unwrap();
+        assert!(read_speed(&path).is_err());
+        assert!(write_speed(&path, Speed::Macintosh).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), [7]);
     }
 
     fn checkpoint() -> SaveGame {

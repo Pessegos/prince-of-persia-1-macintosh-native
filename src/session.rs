@@ -11,7 +11,7 @@ use crate::{
     save::{HighScores, SaveGame, Score},
     scenery::Fill,
     screen::{FULL, Screen},
-    timing::{Clock, Pacer},
+    timing::{Clock, Pacer, Speed},
     trial::Trial,
 };
 
@@ -41,6 +41,7 @@ pub struct Session {
     cinema: Cinema,
     demo: Demo,
     pacer: Pacer,
+    speed: Speed,
     ticks: u64,
     trial: Option<Trial>,
     trial_level: Option<u8>,
@@ -79,6 +80,7 @@ impl Session {
             cinema,
             demo: Demo::default(),
             pacer: Pacer::default(),
+            speed: Speed::Macintosh,
             ticks: 0,
             trial: None,
             trial_level: Some(2),
@@ -91,6 +93,16 @@ impl Session {
         self.game.environment.muted = !sounds;
         self.music = music;
         self.mixer.set_enabled(sounds, music);
+    }
+
+    pub fn speed(&self) -> Speed {
+        self.speed
+    }
+
+    /// Takes effect from the next picture, including a scene in progress.
+    pub fn set_speed(&mut self, speed: Speed) {
+        self.speed = speed;
+        self.cinema.speed = speed;
     }
 
     pub fn active(&self) -> bool {
@@ -127,6 +139,7 @@ impl Session {
         if let Mode::Cinema(scene) = mode {
             self.cinema = Cinema::start(scene);
             self.cinema.seed = seed;
+            self.cinema.speed = self.speed;
             self.cinema.colours = self.colours;
             self.cinema.enable_scores(match scene {
                 Scene::Victory => self.scores.qualifies(self.game.clock.steps()),
@@ -296,7 +309,10 @@ impl Session {
         }
         if !matches!(self.mode, Mode::Cinema(_)) {
             self.ticks += 1;
-            if !self.pacer.ready_tick(self.ticks, self.game.player.sword) {
+            if !self
+                .pacer
+                .ready_tick(self.ticks, self.game.player.sword, self.speed)
+            {
                 return Ok(false);
             }
         }
@@ -859,6 +875,24 @@ mod tests {
         }
         assert!(session.tick(&data, Input::default()).unwrap());
         assert_eq!(session.game.steps, 3);
+    }
+
+    #[test]
+    fn dos_speed_shortens_steps_and_scene_pictures_by_one_tick() {
+        let data = fixture(&[102, 103, 104]);
+        let mut session = Session::new(&data, HighScores::default()).unwrap();
+        session.set_speed(Speed::Dos);
+        assert_eq!(session.cinema.speed, Speed::Dos);
+        session.new_game(&data).unwrap();
+        for step in 1..=3 {
+            for _ in 0..4 {
+                assert!(!session.tick(&data, Input::default()).unwrap());
+            }
+            assert!(session.tick(&data, Input::default()).unwrap());
+            assert_eq!(session.game.steps, step);
+        }
+        session.title();
+        assert_eq!(session.cinema.speed, Speed::Dos);
     }
 
     #[test]

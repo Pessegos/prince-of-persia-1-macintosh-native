@@ -2,20 +2,44 @@
 //! simulation steps independently of both TickCount and screen refresh.
 use std::time::Duration;
 
+/// The original pace, or the one-byte change some Mac players used to
+/// match the PC version.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Speed {
+    #[default]
+    Macintosh,
+    Dos,
+}
+
+impl Speed {
+    /// Fewest ticks per picture. CODE 2 $00f2 waits while the elapsed ticks
+    /// are at most 5, or 6 with the sword drawn. The faster copy changes its
+    /// BLE to BLT, so each picture takes one tick less: 12 and 10 per second.
+    pub fn ticks(self, sword_drawn: bool) -> u8 {
+        6 + u8::from(sword_drawn) - u8::from(self == Self::Dos)
+    }
+
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Macintosh => Self::Dos,
+            Self::Dos => Self::Macintosh,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Pacer {
     last_tick: u64,
 }
 
 impl Pacer {
-    pub fn ready(&mut self, elapsed: Duration, sword_drawn: bool) -> bool {
+    pub fn ready(&mut self, elapsed: Duration, sword_drawn: bool, speed: Speed) -> bool {
         let tick = elapsed.as_nanos() * 60 / 1_000_000_000;
-        self.ready_tick(tick as u64, sword_drawn)
+        self.ready_tick(tick as u64, sword_drawn, speed)
     }
 
-    pub fn ready_tick(&mut self, tick: u64, sword_drawn: bool) -> bool {
-        // The wait loop continues while elapsed ticks <= 5 (6 in combat).
-        let step = if sword_drawn { 7 } else { 6 };
+    pub fn ready_tick(&mut self, tick: u64, sword_drawn: bool, speed: Speed) -> bool {
+        let step = u64::from(speed.ticks(sword_drawn));
         if tick < self.last_tick + step {
             return false;
         }
@@ -87,7 +111,25 @@ mod tests {
             (1100, false, true),
             (1101, false, false),
         ] {
-            assert_eq!(pacer.ready(Duration::from_millis(ms), combat), expected);
+            assert_eq!(
+                pacer.ready(Duration::from_millis(ms), combat, Speed::Macintosh),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn dos_speed_takes_one_tick_less_per_step() {
+        let mut pacer = Pacer::default();
+        for (tick, combat, expected) in [
+            (4, false, false),
+            (5, false, true),
+            (10, true, false),
+            (11, true, true),
+            (15, false, false),
+            (16, false, true),
+        ] {
+            assert_eq!(pacer.ready_tick(tick, combat, Speed::Dos), expected);
         }
     }
 

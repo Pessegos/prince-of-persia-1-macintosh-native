@@ -1,5 +1,5 @@
 //! Title cards and animated scenes from the colour Macintosh version.
-//! The picture changes every six TickCount ticks. Some cues also wait for
+//! The picture changes every six TickCount ticks, five at DOS speed. Some cues also wait for
 //! the music to finish or reach a particular position in the score.
 
 use crate::{
@@ -8,6 +8,7 @@ use crate::{
     occlusion::Clip,
     screen::{FULL, Screen},
     sequence::{Animations, Command, Cursor, Frame},
+    timing::Speed,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -172,6 +173,7 @@ struct Chamber {
 pub struct Cinema {
     pub sounds: Vec<i16>,
     pub(crate) seed: u32,
+    pub(crate) speed: Speed,
     pub(crate) colours: ColourCycle,
     scene: Scene,
     picture: Picture,
@@ -197,6 +199,7 @@ impl Cinema {
             scene,
             sounds: Vec::new(),
             seed: 0x1234_5678,
+            speed: Speed::Macintosh,
             colours: ColourCycle::default(),
             picture: Picture::Black,
             previous: Picture::Black,
@@ -327,7 +330,7 @@ impl Cinema {
             self.chamber.flame = (self.chamber.flame + 1) % 3;
             self.chamber.sand = self.chamber.sand.map(|s| (s + 1) % 3);
         }
-        self.ticks = self.effect.duration().max(6) - 1;
+        self.ticks = self.effect.duration().max(self.speed.ticks(false)) - 1;
         Ok(self.done)
     }
 
@@ -816,6 +819,27 @@ mod tests {
             [5, 6, 16, 17, 32, 33, 64, 65].map(hourglass),
             [6, 5, 5, 4, 4, 3, 3, 2]
         );
+    }
+
+    #[test]
+    fn dos_speed_shows_a_new_picture_every_five_ticks() {
+        let data = fixture(&[]);
+        for (speed, shortest) in [(Speed::Macintosh, 6), (Speed::Dos, 5)] {
+            let mut film = Cinema::start(Scene::Opening);
+            film.speed = speed;
+            let mut gaps = Vec::new();
+            let mut last = 0;
+            for tick in 0..600 {
+                if film.ticks == 0 {
+                    gaps.push(tick - last);
+                    last = tick;
+                }
+                film.tick(&data, false).unwrap();
+            }
+            // Fades and wipes still take their full time.
+            assert_eq!(gaps[1..].iter().min(), Some(&shortest));
+            assert!(gaps.iter().any(|&gap| gap > 6));
+        }
     }
 
     #[test]

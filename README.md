@@ -8,7 +8,7 @@ Download your platform's package from the **Artifacts** section of a successful 
 
 On first launch, select your own Macintosh 1.0 disk image (`.hfs`) or Prince CD Collection image (`.iso`). The original game files aren't included.
 
-Use the **arrow keys** to move, jump and climb. Hold **Shift** to step carefully or grab a ledge. Press it to pick up items or strike. **Esc** pauses the game and **Space** shows the time remaining. Move the pointer to the top of the window for the menus.
+Use the **arrow keys** to move, jump and climb. Hold **Shift** to step carefully or grab a ledge. Press it to pick up items or strike. **Esc** pauses the game and **Space** shows the time remaining. Move the pointer to the top of the window for the menus. **Game → DOS Speed** makes the Prince move at the faster pace of the PC version, the same one-byte change I used in my Mini vMac pack.
 
 ## Building
 

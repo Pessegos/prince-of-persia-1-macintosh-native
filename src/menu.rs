@@ -18,6 +18,7 @@ pub enum Command {
     Pause,
     Sounds,
     Music,
+    Speed,
     Level,
     Time,
     Restart,
@@ -50,6 +51,7 @@ impl Command {
             Pause => "Pause",
             Sounds => "Sounds",
             Music => "Music",
+            Speed => "DOS Speed",
             Level => "Current Level",
             Time => "Time Remaining",
             Restart => "Restart Level",
@@ -61,6 +63,7 @@ impl Command {
             Pause => session.paused,
             Sounds => session.sounds,
             Music => session.music,
+            Speed => session.speed() == pop1mac::timing::Speed::Dos,
             _ => false,
         }
     }
@@ -88,6 +91,7 @@ const GROUPS: [(&str, MenuItems); 3] = [
             Some(Pause),
             Some(Sounds),
             Some(Music),
+            Some(Speed),
             None,
             Some(Level),
             Some(Time),

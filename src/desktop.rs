@@ -199,6 +199,12 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             Err(error) => report(canvas.window(), &error),
         }
     }
+    if !smoke {
+        match pop1mac::save::read_speed(&dir.join("SPEED")) {
+            Ok(speed) => session.set_speed(speed),
+            Err(error) => report(canvas.window(), &error),
+        }
+    }
     let mut menu = Menu::default();
     let mut dirty = true;
     let mut flash = None;

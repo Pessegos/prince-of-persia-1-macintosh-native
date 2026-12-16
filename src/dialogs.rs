@@ -220,6 +220,11 @@ impl Files<'_> {
                 session.audio(options.sounds, options.music);
                 return Ok(Outcome::ResetAudio);
             }
+            Speed => {
+                let speed = session.speed().toggled();
+                pop1mac::save::write_speed(&self.dir.join("SPEED"), speed)?;
+                session.set_speed(speed);
+            }
             Level | Time => {
                 if action == Level {
                     session.hud.show_level(&session.game);
