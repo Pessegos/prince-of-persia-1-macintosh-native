@@ -18,7 +18,24 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - name: Install Linux window and audio headers
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libpulse-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxkbcommon-dev libwayland-dev libdecor-0-dev libegl1-mesa-dev
       - run: cargo +stable fmt --check
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
       - run: cargo +stable test --locked
       - run: cargo +stable build --release --locked
+      - name: Launch a clean copy without game data
+        shell: pwsh
+        env:
+          SDL_VIDEO_DRIVER: dummy
+          SDL_AUDIO_DRIVER: dummy
+        run: |
+          $name = if ($IsWindows) { 'pop1mac.exe' } else { 'pop1mac' }
+          $folder = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'Instalação limpa')
+          Copy-Item -LiteralPath "target/release/$name" -Destination $folder
+          Set-Location -LiteralPath $folder
+          & "./$name" --data-dir 'Game data' --smoke
+          if ($LASTEXITCODE) { throw 'Launch failed' }

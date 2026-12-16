@@ -1,3 +1,6 @@
+#[cfg(feature = "desktop")]
+mod desktop;
+
 use pop1mac::{
     assets::{self, Assets},
     data::GameData,
@@ -5,7 +8,7 @@ use pop1mac::{
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const HELP: &str = "PoP1 Macintosh Native\n\nUsage: pop1mac [--data-dir DIR] import IMAGE\n       pop1mac [--data-dir DIR] check";
+const HELP: &str = "PoP1 Macintosh Native\n\nUsage: pop1mac [--data-dir DIR] [play | IMAGE]\n       pop1mac [--data-dir DIR] import IMAGE\n       pop1mac [--data-dir DIR] check";
 
 fn run() -> Result<(), String> {
     let mut args = std::env::args_os().skip(1).peekable();
@@ -38,7 +41,19 @@ fn run() -> Result<(), String> {
                 "Macintosh 1.0 verified. {count} resources, 16 level layouts, {sprites} colour sprites, {sounds} samples."
             );
         }
-        (Some("--help" | "-h") | None, None, None) => println!("{HELP}"),
+        (Some("--help" | "-h"), None, None) => println!("{HELP}"),
+        #[cfg(feature = "desktop")]
+        (Some("--smoke"), None, None) => desktop::launch(&dir, None, true)?,
+        #[cfg(feature = "desktop")]
+        (Some("play") | None, None, None) => desktop::launch(&dir, None, false)?,
+        #[cfg(feature = "desktop")]
+        (Some(_), None, None)
+            if command
+                .as_ref()
+                .is_some_and(|p| std::path::Path::new(p).is_file()) =>
+        {
+            desktop::launch(&dir, command.as_deref().map(std::path::Path::new), false)?
+        }
         _ => return Err(HELP.into()),
     }
     Ok(())
