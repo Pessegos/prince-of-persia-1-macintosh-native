@@ -8,12 +8,14 @@ use pop1mac::{
     save::{HighScores, Options},
     screen::{HEIGHT, Screen, WIDTH},
     session::{Mode, Session},
+    trial::Trial,
 };
 use sdl3::{
     audio::{AudioFormat, AudioSpec, AudioStreamOwner},
     event::{Event, WindowEvent},
     keyboard::{Keycode, Mod, Scancode},
     messagebox::{MessageBoxFlag, show_simple_message_box},
+    mouse::MouseButton,
     pixels::PixelFormat,
     render::ScaleMode,
     sys::render::SDL_RendererLogicalPresentation,
@@ -193,6 +195,9 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     ..
                 } => focus = true,
                 Event::Window { .. } => (),
+                Event::MouseButtonDown { mouse_btn, .. } if mouse_btn != MouseButton::Left => {
+                    continue;
+                }
                 Event::MouseButtonDown { x, y, .. } if typing => {
                     let (x, y) = logical_point(canvas.window().size(), x, y);
                     match session.name_button(x, y) {
@@ -205,8 +210,14 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                         None => (),
                     }
                 }
-                Event::MouseButtonDown { .. }
-                | Event::KeyDown {
+                Event::MouseButtonDown { x, y, .. } if session.prompt() => {
+                    let (x, y) = logical_point(canvas.window().size(), x, y);
+                    if Trial::ok_button(x, y) {
+                        session.dismiss();
+                        pending = Input::default();
+                    }
+                }
+                Event::KeyDown {
                     keycode: Some(Keycode::Return | Keycode::KpEnter),
                     repeat: false,
                     ..
@@ -221,7 +232,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                         .extend(text.chars().filter(|c| !c.is_control()).take(available));
                 }
                 Event::MouseMotion { x, y, .. } | Event::MouseButtonDown { x, y, .. }
-                    if !typing =>
+                    if !typing && !session.prompt() =>
                 {
                     let (x, y) = logical_point(canvas.window().size(), x, y);
                     let click = matches!(event, Event::MouseButtonDown { .. });
@@ -262,6 +273,8 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                             }
                             _ => (),
                         }
+                    } else if session.prompt() {
+                        continue;
                     } else if menu.active() {
                         match key {
                             Keycode::Escape | Keycode::F10 => menu.close(),

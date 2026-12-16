@@ -7,13 +7,16 @@ use crate::{
     game::{Game, Status},
     level::Position,
     save::SaveGame,
-    screen::{Screen, WIDTH},
+    scenery::Fill,
+    screen::{FULL, Screen},
     sequence::Animations,
     timing::Clock,
 };
 
 const LEVEL: u8 = 15;
 const BOTTLES: usize = 14;
+// DITL 2001 places OK at (118, 80) inside the centred 288 × 108 dialog.
+const OK_BUTTON: (i16, i16, i16, i16) = (294, 226, 58, 20);
 pub(crate) const EXIT_PLATE: Position = Position { room: 8, tile: 0 };
 
 struct Label {
@@ -110,17 +113,25 @@ impl Question {
     fn dialog(&self, data: &GameData, screen: &mut Screen) {
         // The original uses a 288 x 108 dialog. Reflow its text to fit the
         // game's bitmap capitals on the colour display.
-        let mut rect = |x: usize, y: usize, w: usize, h: usize, colour| {
-            for row in y..y + h {
-                screen.pixels[row * WIDTH + x..row * WIDTH + x + w].fill(colour);
-            }
+        let mut rect = |x, y, width, height, colour| {
+            screen.fill(
+                Fill {
+                    x,
+                    y,
+                    width,
+                    height,
+                    colour,
+                },
+                FULL,
+            );
         };
         rect(174, 144, 294, 114, 1);
         rect(175, 145, 290, 110, 0);
         rect(177, 147, 286, 106, 1);
         rect(178, 148, 284, 104, 0);
-        rect(291, 226, 58, 20, 1);
-        rect(293, 228, 54, 16, 0);
+        let (x, y, width, height) = OK_BUTTON;
+        rect(x, y, width, height, 1);
+        rect(x + 2, y + 2, width - 4, height - 4, 0);
         let lines = [
             "Drink the potion matching".to_owned(),
             format!("the first letter of word {}", self.word),
@@ -130,7 +141,8 @@ impl Question {
         for (i, text) in lines.iter().enumerate() {
             data.font.center(screen, 166 + 17 * i as i16, text, 1);
         }
-        data.font.center(screen, 242, "OK", 1);
+        let label_x = x + (width - data.font.width("OK")) / 2;
+        data.font.draw(screen, label_x, y + 16, "OK", 1);
     }
 }
 
@@ -201,6 +213,11 @@ impl Trial {
 
     pub fn prompt(&self) -> bool {
         self.phase == Phase::Prompt
+    }
+
+    pub fn ok_button(x: i16, y: i16) -> bool {
+        let (left, top, width, height) = OK_BUTTON;
+        (left..left + width).contains(&x) && (top..top + height).contains(&y)
     }
 
     pub fn dismiss(&mut self) {
@@ -333,6 +350,15 @@ mod tests {
             kills: 1,
             deaths: 2,
             checkpoint: false,
+        }
+    }
+
+    #[test]
+    fn ok_button_matches_the_dialog_item_bounds() {
+        assert!(Trial::ok_button(294, 226));
+        assert!(Trial::ok_button(351, 245));
+        for (x, y) in [(293, 235), (352, 235), (320, 225), (320, 246)] {
+            assert!(!Trial::ok_button(x, y));
         }
     }
 
