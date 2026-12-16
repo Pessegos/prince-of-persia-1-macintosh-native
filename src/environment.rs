@@ -232,6 +232,14 @@ impl Environment {
         }
     }
 
+    /// Activate a plate without a footstep, as when drinking a potion.
+    pub(crate) fn press_plate(&mut self, level: &mut Level, pos: Position) {
+        if let Some(tile) = level.tile(pos).filter(|t| matches!(t.kind, 6 | 15)) {
+            self.activate(pos, Motion::Plate(5));
+            self.trigger(level, tile.modifier, tile.kind);
+        }
+    }
+
     /// Contact after movement. This also lets a guard operate a plate.
     pub fn contact(&mut self, level: &mut Level, pos: Position, sounds: &mut Vec<i16>) {
         let Some(tile) = level.tile_mut(pos) else {
@@ -246,10 +254,7 @@ impl Environment {
                 {
                     sounds.push(5003);
                 }
-                self.activate(pos, Motion::Plate(5));
-                let event = tile.modifier;
-                let kind = tile.kind;
-                self.trigger(level, event, kind);
+                self.press_plate(level, pos);
             }
             11 if tile.flags & 0x20 == 0 && (tile.modifier == 0 || tile.modifier >= 128) => {
                 tile.modifier = 1;

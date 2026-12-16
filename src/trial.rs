@@ -14,6 +14,7 @@ use crate::{
 
 const LEVEL: u8 = 15;
 const BOTTLES: usize = 14;
+pub(crate) const EXIT_PLATE: Position = Position { room: 8, tile: 0 };
 
 struct Label {
     position: Position,
@@ -254,7 +255,7 @@ impl Trial {
             if self.phase == Phase::Closing && game.sounds.contains(&5014) {
                 self.phase = Phase::WaitingForSound;
             }
-            if game.sounds.contains(&5003) {
+            if game.environment.pressed(EXIT_PLATE) {
                 self.show_reference = false;
             }
         }

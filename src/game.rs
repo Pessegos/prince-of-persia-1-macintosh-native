@@ -346,14 +346,9 @@ impl Game {
                 player.hp = player.hp.saturating_sub(damage);
                 self.sounds.extend([STOP, 5013]);
             }
-            Some(Item::Potion(6)) => {
-                self.sounds.push(STOP);
-                self.environment.contact(
-                    &mut self.level,
-                    Position { room: 8, tile: 0 },
-                    &mut self.sounds,
-                );
-            }
+            Some(Item::Potion(6)) => self
+                .environment
+                .press_plate(&mut self.level, crate::trial::EXIT_PLATE),
             _ => (),
         }
     }
@@ -669,6 +664,18 @@ impl Game {
 mod tests {
     use super::*;
     use crate::data::fixture;
+
+    #[test]
+    fn remote_plate_opens_silently_without_cutting_off_the_current_sound() {
+        let data = fixture(&[102]);
+        let mut game = Game::new(&data).unwrap();
+        let plate = crate::trial::EXIT_PLATE;
+        game.level.tile_mut(plate).unwrap().kind = 15;
+        game.item = Some(Item::Potion(6));
+        game.consume();
+        assert!(game.environment.pressed(plate));
+        assert!(game.sounds.is_empty());
+    }
 
     #[test]
     fn expiry_message_lasts_twenty_four_steps_before_the_cutscene() {
