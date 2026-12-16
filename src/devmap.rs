@@ -942,5 +942,6 @@ mod tests {
         )));
         assert!(!crate::desktop::passes_map(&key(Keycode::F3, Mod::NOMOD)));
         assert!(!crate::desktop::passes_map(&key(Keycode::N, Mod::LCTRLMOD)));
+        assert!(crate::desktop::passes_map(&key(Keycode::Q, Mod::LALTMOD)));
     }
 }

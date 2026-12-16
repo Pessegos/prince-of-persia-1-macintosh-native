@@ -4,7 +4,7 @@
 use crate::{
     actor::{Actor, Bounds, Event, Role, baseline},
     combat::Combat,
-    control::{self, Controls, Input, State, column, position},
+    control::{self, Controls, Extras, Input, State, column, position},
     data::{GameData, guard_bank},
     environment::{self, Environment},
     level::{Level, Position},
@@ -60,6 +60,8 @@ pub struct Game {
     pub player_hurt: bool,
     pub guard_hurt: bool,
     pub steps: u32,
+    /// Port choices that change the controls, kept across levels.
+    pub extras: Extras,
     flash: Flash,
     death_age: Option<u8>,
     retry_timer: Option<u16>,
@@ -165,6 +167,7 @@ impl Game {
             player_hurt: false,
             guard_hurt: false,
             steps: 0,
+            extras: Extras::default(),
             flash: Flash::default(),
             death_age: None,
             retry_timer: None,
@@ -183,6 +186,7 @@ impl Game {
 
     pub(crate) fn replace(&mut self, mut next: Self) {
         next.environment.inherit_sounds(&self.environment);
+        next.extras = self.extras;
         *self = next;
     }
 
@@ -362,8 +366,15 @@ impl Game {
             row: p.row,
             room: p.room,
             sword: p.sword,
+            armed: self.has_sword,
             exit_open: self.environment.exit_open,
             level: &self.level,
+            // The demonstration replays the Mac's own moves.
+            extras: if self.number == 0 {
+                Extras::default()
+            } else {
+                self.extras
+            },
         };
         let selection = self.controls.decide(&state, input);
         if self.controls.hang_bump {

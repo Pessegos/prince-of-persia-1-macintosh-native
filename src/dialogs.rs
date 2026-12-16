@@ -239,7 +239,8 @@ impl Files<'_> {
             }
             // The window handles the port's own choices.
             FullScreen | Challenge | Mute | Volume(_) | SetVolume(..) | Screenshot
-            | Screenshots | Controller | LevelColours => (),
+            | Screenshots | Controller | LevelColours | HeldJumps | QuietSheathe | FreeSword
+            | LetterKeys => (),
         }
         Ok(Outcome::Continue)
     }

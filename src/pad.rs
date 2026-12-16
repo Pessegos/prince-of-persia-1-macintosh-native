@@ -19,6 +19,7 @@ pub fn key_for(button: Button, choosing: bool) -> Option<(Keycode, Scancode)> {
         Button::DPadLeft => (Keycode::Left, Scancode::Left),
         Button::DPadRight => (Keycode::Right, Scancode::Right),
         Button::West | Button::RightShoulder => (Keycode::LShift, Scancode::LShift),
+        Button::LeftShoulder => (Keycode::LCtrl, Scancode::LCtrl),
         Button::North => (Keycode::Space, Scancode::Space),
         Button::Start => (Keycode::Escape, Scancode::Escape),
         Button::Back => (Keycode::F10, Scancode::F10),
@@ -96,6 +97,9 @@ impl Pads {
             input.up |= pad.button(Button::DPadUp) || pad.button(Button::South);
             input.down |= pad.button(Button::DPadDown) || pad.button(Button::East);
             input.shift |= pad.button(Button::West) || pad.button(Button::RightShoulder);
+            let draw = pad.button(Button::LeftShoulder);
+            input.shift |= draw;
+            input.draw |= draw;
         }
         let stick = &mut self.stick;
         stick.left = lean(stick.left, x.saturating_neg(), SIDE);

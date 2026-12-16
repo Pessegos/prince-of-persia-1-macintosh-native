@@ -1,5 +1,5 @@
 //! Mac menu commands, drawn above the game when the pointer reaches the top.
-//! The Options menu holds the port's own choices.
+//! The Options and Controls menus hold the port's own choices.
 use pop1mac::{
     font::Font,
     scenery::Fill,
@@ -13,6 +13,8 @@ pub struct Host {
     pub fullscreen: bool,
     pub level_colours: bool,
     pub controller: bool,
+    /// The Mac's letter keys (SDF, JKL and around them) also move the Prince.
+    pub letter_keys: bool,
     pub muted: bool,
     /// Master, music and sound volumes in percent.
     pub volumes: [u8; 3],
@@ -62,6 +64,10 @@ pub enum Command {
     Screenshots,
     Controller,
     LevelColours,
+    HeldJumps,
+    QuietSheathe,
+    FreeSword,
+    LetterKeys,
 }
 
 use Command::*;
@@ -80,6 +86,10 @@ impl Command {
                     | Screenshots
                     | Controller
                     | LevelColours
+                    | HeldJumps
+                    | QuietSheathe
+                    | FreeSword
+                    | LetterKeys
             );
         }
         match self {
@@ -116,21 +126,23 @@ impl Command {
             Screenshots => "Show Screenshots",
             Controller => "Use Controller",
             LevelColours => "DOS Level Colours",
+            HeldJumps => "Hold Up to Keep Jumping",
+            QuietSheathe => "No Crouch After Sheathing",
+            FreeSword => "Draw Sword with Ctrl",
+            LetterKeys => "Move with Letter Keys",
         }
     }
 
-    /// The Mac's own command keys, and the port's.
+    /// The port's command keys, the same as in the PoP2 port.
     fn shortcut(self) -> Option<&'static str> {
-        let mac = cfg!(target_os = "macos");
         Some(match self {
-            New if mac => "Cmd+N",
-            New => "Ctrl+N",
-            Open if mac => "Cmd+O",
-            Open => "Ctrl+O",
-            Save if mac => "Cmd+S",
-            Save => "Ctrl+S",
-            Quit if mac => "Cmd+Q",
-            Quit => "Ctrl+Q",
+            About => "Alt+V",
+            New => "Alt+N",
+            Open => "Alt+O",
+            Save => "Alt+S",
+            Quit => "Alt+Q",
+            Music => "Alt+M",
+            Restart => "Alt+R",
             FullScreen => "Alt+Enter",
             Mute => "Alt+T",
             Screenshot => "F8",
@@ -145,6 +157,10 @@ impl Command {
             Mute => host.muted,
             Controller => host.controller,
             LevelColours => host.level_colours,
+            HeldJumps => session.game.extras.held_jumps,
+            QuietSheathe => session.game.extras.quiet_sheathe,
+            FreeSword => session.game.extras.free_sword,
+            LetterKeys => host.letter_keys,
             Pause => session.paused,
             Sounds => session.sounds,
             Music => session.music,
@@ -155,7 +171,7 @@ impl Command {
 }
 
 type MenuItems = &'static [Option<Command>];
-const GROUPS: [(&str, MenuItems); 4] = [
+const GROUPS: [(&str, MenuItems); 5] = [
     ("Prince", &[Some(About)]),
     (
         "File",
@@ -201,6 +217,16 @@ const GROUPS: [(&str, MenuItems); 4] = [
             Some(Challenge),
         ],
     ),
+    (
+        "Controls",
+        &[
+            Some(HeldJumps),
+            Some(QuietSheathe),
+            Some(FreeSword),
+            None,
+            Some(LetterKeys),
+        ],
+    ),
 ];
 const ROW: i16 = 23;
 
@@ -233,6 +259,12 @@ impl Menu {
         self.item = Some(0);
     }
 
+    /// Opens the menu with this title, for Alt+P and Alt+K.
+    pub fn open(&mut self, title: &str) {
+        self.group = GROUPS.iter().position(|(t, _)| *t == title);
+        self.item = self.group.map(|_| 0);
+    }
+
     pub fn current(&self) -> Option<Command> {
         GROUPS[self.group?].1[self.item?]
     }
@@ -259,7 +291,7 @@ impl Menu {
         }
     }
 
-    fn columns(font: &Font) -> [(i16, i16); 4] {
+    fn columns(font: &Font) -> [(i16, i16); GROUPS.len()] {
         let mut x = 6;
         GROUPS.map(|(title, _)| {
             let left = x;
@@ -447,6 +479,8 @@ mod tests {
         assert_eq!(menu.current(), Some(Pause));
         menu.horizontal(1);
         assert_eq!(menu.current(), Some(FullScreen));
+        menu.horizontal(1);
+        assert_eq!(menu.current(), Some(HeldJumps));
         menu.horizontal(1);
         assert_eq!(menu.current(), Some(About));
     }

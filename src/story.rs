@@ -3,7 +3,7 @@
 use crate::{
     actor::{Actor, Event, Role},
     combat::{Combat, Duel, distance},
-    control::{Controls, Input, Opponent, State, column, edge_distance, position},
+    control::{Controls, Extras, Input, Opponent, State, column, edge_distance, position},
     data::{GameData, guard_bank},
     environment::Environment,
     level::{Level, Position},
@@ -520,8 +520,10 @@ impl Story {
                 row: shadow.row,
                 room: shadow.room,
                 sword: shadow.sword,
+                armed: false,
                 exit_open: env.exit_open,
                 level,
+                extras: Extras::default(),
             };
             choice = controls.decide(&state, input);
             shadow.x += controls.offset_x;
@@ -612,6 +614,7 @@ fn script_input(script: &[u8], tick: u16, left: bool) -> Input {
         up: matches!(action, 3 | 5),
         down: action == 4,
         shift: action == 6,
+        draw: false,
     }
 }
 #[cfg(test)]

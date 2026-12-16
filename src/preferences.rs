@@ -5,6 +5,8 @@ use std::{
     path::Path,
 };
 
+use crate::control::Extras;
+
 pub const FILE_NAME: &str = "Preferences.txt";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,6 +22,10 @@ pub struct Preferences {
     pub room_numbers: bool,
     /// The dungeon colours DOS 1.3 gives some levels.
     pub level_colours: bool,
+    /// Controls taken from the PoP2 port.
+    pub extras: Extras,
+    /// The Mac's letter keys move the Prince as well as the arrows.
+    pub letter_keys: bool,
     /// Lines this version does not know, kept for a later one.
     other: Vec<(String, String)>,
 }
@@ -34,6 +40,8 @@ impl Default for Preferences {
             volumes: [100; 3],
             room_numbers: false,
             level_colours: false,
+            extras: Extras::ALL,
+            letter_keys: false,
             other: Vec::new(),
         }
     }
@@ -61,6 +69,10 @@ impl Preferences {
                 "controller" => flag(&mut prefs.controller),
                 "map room numbers" => flag(&mut prefs.room_numbers),
                 "dos level colours" => flag(&mut prefs.level_colours),
+                "held running jumps" => flag(&mut prefs.extras.held_jumps),
+                "quiet sheathe" => flag(&mut prefs.extras.quiet_sheathe),
+                "draw sword with ctrl" => flag(&mut prefs.extras.free_sword),
+                "letter keys" => flag(&mut prefs.letter_keys),
                 "volume" | "music volume" | "sound volume" => {
                     let slot = match key {
                         "volume" => 0,
@@ -87,13 +99,17 @@ impl Preferences {
         let flag = |on: bool| if on { "on" } else { "off" };
         let [volume, music, sound] = self.volumes;
         let mut text = format!(
-            "fullscreen = {}\nmanual challenge = {}\ncontroller = {}\nmuted = {}\nvolume = {volume}\nmusic volume = {music}\nsound volume = {sound}\nmap room numbers = {}\ndos level colours = {}\n",
+            "fullscreen = {}\nmanual challenge = {}\ncontroller = {}\nmuted = {}\nvolume = {volume}\nmusic volume = {music}\nsound volume = {sound}\nmap room numbers = {}\ndos level colours = {}\nheld running jumps = {}\nquiet sheathe = {}\ndraw sword with ctrl = {}\nletter keys = {}\n",
             flag(self.fullscreen),
             flag(self.challenge),
             flag(self.controller),
             flag(self.muted),
             flag(self.room_numbers),
             flag(self.level_colours),
+            flag(self.extras.held_jumps),
+            flag(self.extras.quiet_sheathe),
+            flag(self.extras.free_sword),
+            flag(self.letter_keys),
         );
         for (key, value) in &self.other {
             text += &format!("{key} = {value}\n");
@@ -159,12 +175,14 @@ mod tests {
         prefs.controller = false;
         prefs.room_numbers = true;
         prefs.level_colours = true;
+        prefs.extras.quiet_sheathe = false;
+        prefs.letter_keys = true;
         prefs.write(dir.path()).unwrap();
         let read = Preferences::read(dir.path()).unwrap();
         assert_eq!(read, prefs);
         assert_eq!(
             read.text(),
-            "fullscreen = on\nmanual challenge = off\ncontroller = off\nmuted = off\nvolume = 80\nmusic volume = 0\nsound volume = 100\nmap room numbers = on\ndos level colours = on\nfuture = 3\n"
+            "fullscreen = on\nmanual challenge = off\ncontroller = off\nmuted = off\nvolume = 80\nmusic volume = 0\nsound volume = 100\nmap room numbers = on\ndos level colours = on\nheld running jumps = on\nquiet sheathe = off\ndraw sword with ctrl = on\nletter keys = on\nfuture = 3\n"
         );
     }
 

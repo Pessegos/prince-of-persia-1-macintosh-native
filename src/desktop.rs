@@ -128,37 +128,54 @@ fn prime_audio(stream: &AudioStreamOwner) -> Result<()> {
     Ok(())
 }
 
+/// Alt, but not the AltGr of many layouts, which arrives as Ctrl+Alt and
+/// types characters instead.
+fn alt(modifiers: Mod) -> bool {
+    modifiers.intersects(Mod::LALTMOD | Mod::RALTMOD)
+        && !modifiers.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD)
+}
+
+/// The port's command keys, Alt and a letter as in the PoP2 port. On macOS
+/// Command still gives the Mac's own four.
 fn shortcut(key: Keycode, modifiers: Mod) -> Option<Command> {
-    let command = if cfg!(target_os = "macos") {
-        Mod::LGUIMOD | Mod::RGUIMOD
-    } else {
-        Mod::LCTRLMOD | Mod::RCTRLMOD
-    };
-    if !modifiers.intersects(command) {
+    let mac = cfg!(target_os = "macos") && modifiers.intersects(Mod::LGUIMOD | Mod::RGUIMOD);
+    if !alt(modifiers) && !mac {
         return None;
     }
     match key {
         Keycode::N => Some(Command::New),
-        Keycode::O => Some(Command::Open),
+        Keycode::O | Keycode::L => Some(Command::Open),
         Keycode::S => Some(Command::Save),
         Keycode::Q => Some(Command::Quit),
+        Keycode::R if !mac => Some(Command::Restart),
+        Keycode::M if !mac => Some(Command::Music),
+        Keycode::V if !mac => Some(Command::About),
         _ => None,
     }
 }
 
-fn keys(pump: &sdl3::EventPump, mut input: Input) -> Input {
+/// The menus Alt+P and Alt+K open.
+fn menu_shortcut(key: Keycode, modifiers: Mod) -> Option<&'static str> {
+    if !alt(modifiers) {
+        return None;
+    }
+    match key {
+        Keycode::P => Some("Options"),
+        Keycode::K => Some("Controls"),
+        _ => None,
+    }
+}
+
+fn keys(pump: &sdl3::EventPump, mut input: Input, letters: bool) -> Input {
     let keyboard = pump.keyboard_state();
-    let control = keyboard.is_scancode_pressed(Scancode::LCtrl)
-        || keyboard.is_scancode_pressed(Scancode::RCtrl);
+    let held = |a, b| keyboard.is_scancode_pressed(a) || keyboard.is_scancode_pressed(b);
+    if held(Scancode::LGui, Scancode::RGui) {
+        return Input::default();
+    }
+    // Letters held with Alt are command keys.
+    let letters = letters && !held(Scancode::LAlt, Scancode::RAlt);
     for code in keyboard.pressed_scancodes() {
-        if matches!(code, Scancode::LGui | Scancode::RGui)
-            || (!cfg!(target_os = "macos")
-                && control
-                && matches!(code, Scancode::N | Scancode::O | Scancode::S | Scancode::Q))
-        {
-            return Input::default();
-        }
-        latch(&mut input, code);
+        latch(&mut input, code, letters);
     }
     input
 }
@@ -190,6 +207,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     let mut host = Host {
         level_colours: prefs.level_colours,
         controller: prefs.controller,
+        letter_keys: prefs.letter_keys,
         muted: prefs.muted,
         volumes: prefs.volumes,
         ..Host::default()
@@ -254,7 +272,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             stream.pause()?;
         }
         pump.pump_events();
-        let _ = keys(&pump, Input::default());
+        let _ = keys(&pump, Input::default(), false);
         if !dir.join(assets::FILE_NAME).exists() {
             println!("Video, audio and keyboard ready.");
             return Ok(());
@@ -296,6 +314,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
         / 1_000_000_000) as u32;
     let mut session = Session::boot(&data, scores, tick_count)?;
     session.challenge = prefs.challenge;
+    session.game.extras = prefs.extras;
     if stream.is_none() {
         session.audio(false, false);
     } else if !smoke {
@@ -537,9 +556,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     repeat: false,
                     ..
                 } => {
-                    // AltGr arrives as Ctrl+Alt and types characters instead.
-                    let alt = keymod.intersects(Mod::LALTMOD | Mod::RALTMOD)
-                        && !keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD);
+                    let alt = alt(keymod);
                     if alt && key == Keycode::Return {
                         action = Some(Command::FullScreen);
                     } else if alt && key == Keycode::T && !typing {
@@ -580,6 +597,10 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                         }
                     } else if let Some(command) = shortcut(key, keymod) {
                         action = Some(command);
+                    } else if let Some(title) = menu_shortcut(key, keymod) {
+                        if !session.prompt() {
+                            menu.open(title);
+                        }
                     } else if session.prompt() {
                         continue;
                     } else if menu.active() {
@@ -604,7 +625,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     } else if matches!(key, Keycode::Escape | Keycode::Grave) {
                         action = Some(Command::Pause);
                     } else if key == Keycode::Tab && !session.in_trial() {
-                        if session.single_step(&data, keys(&pump, pending))?
+                        if session.single_step(&data, keys(&pump, pending, host.letter_keys))?
                             && let Some(stream) = &stream
                         {
                             prime_audio(stream)?;
@@ -618,6 +639,8 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                                 Some(
                                     Scancode::LCtrl
                                         | Scancode::RCtrl
+                                        | Scancode::LAlt
+                                        | Scancode::RAlt
                                         | Scancode::LGui
                                         | Scancode::RGui
                                 )
@@ -633,7 +656,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                         if session.game.status == Status::Dead {
                             pending.shift = true;
                         } else if let Some(code) = scancode {
-                            latch(&mut pending, code);
+                            latch(&mut pending, code, host.letter_keys && !alt);
                         }
                     }
                 }
@@ -670,9 +693,25 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                         prefs.level_colours = host.level_colours;
                         prefs.write(dir).map(|()| Outcome::Continue)
                     }
+                    Command::LetterKeys => {
+                        host.letter_keys = !host.letter_keys;
+                        prefs.letter_keys = host.letter_keys;
+                        prefs.write(dir).map(|()| Outcome::Continue)
+                    }
                     Command::Challenge => {
                         session.challenge = !session.challenge;
                         prefs.challenge = session.challenge;
+                        prefs.write(dir).map(|()| Outcome::Continue)
+                    }
+                    Command::HeldJumps | Command::QuietSheathe | Command::FreeSword => {
+                        let extras = &mut session.game.extras;
+                        let flag = match action {
+                            Command::HeldJumps => &mut extras.held_jumps,
+                            Command::QuietSheathe => &mut extras.quiet_sheathe,
+                            _ => &mut extras.free_sword,
+                        };
+                        *flag = !*flag;
+                        prefs.extras = *extras;
                         prefs.write(dir).map(|()| Outcome::Continue)
                     }
                     Command::Mute => {
@@ -771,7 +810,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
         if !stopped {
             for _ in 0..count {
                 dirty |= flash.take().is_some();
-                let mut input = keys(&pump, pending);
+                let mut input = keys(&pump, pending, host.letter_keys);
                 if host.controller
                     && let Some(pads) = pads.as_mut()
                 {
@@ -907,9 +946,12 @@ fn submit_score(session: &mut Session, dir: &Path) -> std::result::Result<(), St
     Ok(())
 }
 
-fn latch(input: &mut Input, key: Scancode) {
+/// The arrows and keypad always move. The Mac's letter keys only when the
+/// player asks for them in the Controls menu.
+fn latch(input: &mut Input, key: Scancode, letters: bool) {
     use Scancode::*;
     match key {
+        S | J | F | L | E | I | D | K | W | U | R | O if !letters => (),
         Left | S | J | Kp1 | Kp4 => input.left = true,
         Right | F | L | Kp3 | Kp6 => input.right = true,
         Up | E | I | Kp8 => input.up = true,
@@ -922,7 +964,13 @@ fn latch(input: &mut Input, key: Scancode) {
             input.up = true;
             input.right = true;
         }
-        LShift | RShift | LAlt | RAlt | LCtrl | RCtrl | Kp0 => input.shift = true,
+        // Alt is left for the command keys, as in the PoP2 port.
+        LShift | RShift | Kp0 => input.shift = true,
+        // The Mac treats Control as Shift. The free sword also reads it.
+        LCtrl | RCtrl => {
+            input.shift = true;
+            input.draw = true;
+        }
         _ => (),
     }
 }
@@ -944,9 +992,7 @@ pub(crate) fn passes_map(event: &Event) -> bool {
             keymod,
             ..
         } => {
-            let alt = keymod.intersects(Mod::LALTMOD | Mod::RALTMOD)
-                && !keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD);
-            (alt && matches!(*key, Keycode::Return | Keycode::T))
+            (alt(*keymod) && matches!(*key, Keycode::Return | Keycode::T))
                 || *key == Keycode::F8
                 || shortcut(*key, *keymod) == Some(Command::Quit)
         }
@@ -1012,31 +1058,37 @@ mod tests {
     }
 
     #[test]
-    fn file_shortcuts_leave_the_diagonal_jump_key_available() {
-        let control = Mod::LCTRLMOD;
-        let command = Mod::LGUIMOD;
-        let modifier = if cfg!(target_os = "macos") {
-            command
-        } else {
-            control
-        };
-        assert_eq!(shortcut(Keycode::N, modifier), Some(Command::New));
-        assert_eq!(shortcut(Keycode::O, modifier), Some(Command::Open));
-        assert_eq!(shortcut(Keycode::S, modifier), Some(Command::Save));
-        assert_eq!(shortcut(Keycode::Q, modifier), Some(Command::Quit));
-        assert_eq!(shortcut(Keycode::R, modifier), None);
+    fn command_keys_use_alt_as_in_the_pop2_port() {
+        let alt = Mod::LALTMOD;
+        assert_eq!(shortcut(Keycode::N, alt), Some(Command::New));
+        assert_eq!(shortcut(Keycode::O, alt), Some(Command::Open));
+        assert_eq!(shortcut(Keycode::L, alt), Some(Command::Open));
+        assert_eq!(shortcut(Keycode::S, alt), Some(Command::Save));
+        assert_eq!(shortcut(Keycode::Q, Mod::RALTMOD), Some(Command::Quit));
+        assert_eq!(shortcut(Keycode::R, alt), Some(Command::Restart));
+        assert_eq!(shortcut(Keycode::M, alt), Some(Command::Music));
+        assert_eq!(shortcut(Keycode::V, alt), Some(Command::About));
+        assert_eq!(menu_shortcut(Keycode::P, alt), Some("Options"));
+        assert_eq!(menu_shortcut(Keycode::K, alt), Some("Controls"));
         assert_eq!(shortcut(Keycode::S, Mod::NOMOD), None);
+        // Ctrl is the sword now, and AltGr types characters.
+        assert_eq!(shortcut(Keycode::S, Mod::LCTRLMOD), None);
+        assert_eq!(shortcut(Keycode::Q, Mod::LCTRLMOD | Mod::RALTMOD), None);
+        assert_eq!(
+            menu_shortcut(Keycode::P, Mod::LCTRLMOD | Mod::RALTMOD),
+            None
+        );
         if cfg!(target_os = "macos") {
-            assert_eq!(shortcut(Keycode::S, control), None);
-            assert_eq!(shortcut(Keycode::O, control), None);
+            assert_eq!(shortcut(Keycode::Q, Mod::LGUIMOD), Some(Command::Quit));
+            assert_eq!(shortcut(Keycode::R, Mod::LGUIMOD), None);
         }
     }
 
     #[test]
     fn diagonals_latch_both_axes_and_keypad_zero_grabs() {
         let mut keys = Input::default();
-        latch(&mut keys, Scancode::Kp7);
-        latch(&mut keys, Scancode::Kp0);
+        latch(&mut keys, Scancode::Kp7, false);
+        latch(&mut keys, Scancode::Kp0, false);
         assert_eq!(
             keys,
             Input {
@@ -1046,8 +1098,26 @@ mod tests {
                 ..Input::default()
             }
         );
-        latch(&mut keys, Scancode::O);
+        latch(&mut keys, Scancode::O, true);
         assert!(keys.left && keys.right && keys.up);
+    }
+
+    #[test]
+    fn letters_and_alt_leave_the_prince_alone_by_default() {
+        let mut keys = Input::default();
+        for key in [
+            Scancode::S,
+            Scancode::E,
+            Scancode::R,
+            Scancode::K,
+            Scancode::LAlt,
+        ] {
+            latch(&mut keys, key, false);
+        }
+        assert_eq!(keys, Input::default());
+        latch(&mut keys, Scancode::Left, false);
+        latch(&mut keys, Scancode::LShift, false);
+        assert!(keys.left && keys.shift && !keys.up);
     }
     #[test]
     fn menu_coordinates_account_for_both_letterbox_directions() {

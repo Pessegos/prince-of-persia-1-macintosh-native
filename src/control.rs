@@ -13,6 +13,31 @@ pub struct Input {
     pub up: bool,
     pub down: bool,
     pub shift: bool,
+    /// Ctrl, which is also Shift to the Mac game. Only the free sword
+    /// extra reads it on its own.
+    pub draw: bool,
+}
+
+/// Port choices taken from the PoP2 port. The Mac game has none of them,
+/// and the demonstration always plays without them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Extras {
+    /// Holding Up while running keeps taking running jumps.
+    pub held_jumps: bool,
+    /// Down pressed while the sword goes away only puts it away, instead
+    /// of crouching once it is in its sheath.
+    pub quiet_sheathe: bool,
+    /// Ctrl draws the sword with nobody in sight. A sword drawn that way
+    /// stays out until Down puts it away.
+    pub free_sword: bool,
+}
+
+impl Extras {
+    pub const ALL: Self = Self {
+        held_jumps: true,
+        quiet_sheathe: true,
+        free_sword: true,
+    };
 }
 
 pub struct State<'a> {
@@ -26,8 +51,11 @@ pub struct State<'a> {
     pub row: i8,
     pub room: u8,
     pub sword: bool,
+    /// The Prince has found his sword.
+    pub armed: bool,
     pub exit_open: bool,
     pub level: &'a Level,
+    pub extras: Extras,
 }
 
 pub fn column(foot_x: i16) -> i16 {
@@ -188,6 +216,13 @@ struct Keys {
 #[derive(Clone, Debug, Default)]
 pub struct Controls {
     keys: Keys,
+    /// Ctrl's own latch for the free sword, apart from the directions
+    /// that movement changes clear.
+    draw: Key,
+    /// The player drew the sword, so it stays out with nobody in sight.
+    drawn: bool,
+    /// The sword is going away and Down presses only put it away.
+    sheathing: bool,
     stepped: bool,
     sheathed_in: Option<u8>,
     catch_delay: u8,
@@ -224,6 +259,7 @@ impl Controls {
         *self = Self {
             catch_delay: self.catch_delay,
             engaged: self.engaged,
+            drawn: self.drawn,
             ..Self::default()
         };
     }
@@ -259,6 +295,7 @@ impl Controls {
         self.keys.up.update(input.up);
         self.keys.down.update(input.down);
         self.keys.shift.update(input.shift);
+        self.draw.update(input.draw);
         input
     }
 
@@ -291,12 +328,29 @@ impl Controls {
     }
 
     fn select(&mut self, s: &State<'_>, held: Input) -> Option<u8> {
+        if !s.sword {
+            self.drawn = false;
+        }
+        let standing = matches!(s.frame, 15 | 50..=52);
+        // As in the PoP2 port, Ctrl away from rest does not wait for it.
+        if self.draw == Key::Pending && (s.sword || !standing) {
+            self.draw = Key::Used;
+        }
         if matches!(s.action, 4 | 5) {
             self.keys = self.cleared_directions();
             return None;
         }
         if s.sword {
+            self.sheathing = false;
             return self.fight(s);
+        }
+        // The sheathe ends at rest, after poses 50-52 that already take
+        // commands. Until then Down only puts the sword away.
+        if self.sheathing {
+            self.sheathing = s.frame != 15;
+            if self.sheathing && self.keys.down == Key::Pending {
+                self.keys.down = Key::Used;
+            }
         }
         match s.frame {
             15 | 50..=52 => self.standing(s, held),
@@ -333,6 +387,29 @@ impl Controls {
         }
         if self.opponent.is_none() && held.shift {
             self.sheathed_in = None;
+        }
+        if self.draw == Key::Pending {
+            self.draw = Key::Used;
+            let directions = [
+                self.keys.forward,
+                self.keys.back,
+                self.keys.up,
+                self.keys.down,
+            ];
+            if s.extras.free_sword
+                && s.armed
+                && !held.left
+                && !held.right
+                && !directions.contains(&Key::Pending)
+            {
+                self.keys = Keys {
+                    shift: Key::Used,
+                    ..Keys::default()
+                };
+                self.drawn = true;
+                self.sheathed_in = None;
+                return Some(55);
+            }
         }
         if let Some(enemy) = self.opponent
             && (self.sheathed_in.is_none() || held.shift)
@@ -452,7 +529,8 @@ impl Controls {
             return Some(6);
         }
         if held.up {
-            if self.keys.up != Key::Pending || s.frame < 7 {
+            let fresh = self.keys.up == Key::Pending || s.extras.held_jumps;
+            if !fresh || s.frame < 7 {
                 return None;
             }
             // Look two tiles ahead. Early requests remain pending until a
@@ -620,15 +698,19 @@ impl Controls {
         if s.action >= 2 {
             return None;
         }
-        let enemy = match self.opponent {
-            Some(enemy) if enemy.distance < 90 => enemy,
-            _ => {
-                // CODE 4, $0d5e.
-                self.engaged = false;
-                return (s.frame == 171).then_some(92);
+        let enemy = self.opponent.filter(|enemy| enemy.distance < 90);
+        if enemy.is_none() {
+            // CODE 4, $0d5e.
+            self.engaged = false;
+            if !self.drawn {
+                if s.frame != 171 {
+                    return None;
+                }
+                self.sheathing = s.extras.quiet_sheathe;
+                return Some(92);
             }
-        };
-        if enemy.distance < -4 {
+        }
+        if enemy.is_some_and(|enemy| enemy.distance < -4) {
             return Some(60);
         }
         if self.keys.shift == Key::Pending {
@@ -654,6 +736,8 @@ impl Controls {
             self.sheathed_in = Some(s.room);
             // CODE 4, $0e0e.
             self.engaged = false;
+            self.drawn = false;
+            self.sheathing = s.extras.quiet_sheathe;
             return Some(93);
         }
         if self.keys.up == Key::Pending {
@@ -661,9 +745,11 @@ impl Controls {
                 self.keys.up = Key::Used;
                 return Some(61);
             }
-            if (ready || matches!(s.frame, 168 | 165)) && enemy.frame != 168 {
+            if (ready || matches!(s.frame, 168 | 165))
+                && enemy.is_none_or(|enemy| enemy.frame != 168)
+            {
                 self.keys.up = Key::Used;
-                self.quick_parry = enemy.frame == 153;
+                self.quick_parry = enemy.is_some_and(|enemy| enemy.frame == 153);
                 return Some(62);
             }
         } else if ready && self.keys.forward == Key::Pending {
@@ -687,6 +773,7 @@ mod tests {
         up: false,
         down: false,
         shift: false,
+        draw: false,
     };
     const DIAGONAL: Input = Input { up: true, ..RIGHT };
     const CAREFUL: Input = Input {
@@ -722,8 +809,10 @@ mod tests {
             row: 1,
             room: 1,
             sword: false,
+            armed: true,
             exit_open: false,
             level,
+            extras: Extras::default(),
         }
     }
 
@@ -766,6 +855,151 @@ mod tests {
         assert_eq!(controls.offset_x, 3);
         assert_eq!(controls.decide(&state, DIAGONAL), None);
         assert_eq!(controls.offset_x, 0);
+    }
+
+    #[test]
+    fn holding_up_repeats_running_jumps_only_with_the_extra() {
+        let level = level(&[]);
+        for extras in [Extras::default(), Extras::ALL] {
+            let mut state = State {
+                extras,
+                ..standing(&level)
+            };
+            let mut controls = Controls::default();
+            assert_eq!(controls.decide(&state, RIGHT), Some(1));
+            state.action = 1;
+            state.frame = 7;
+            assert_eq!(controls.decide(&state, DIAGONAL), Some(4));
+            // Landing back in the run with Up still held.
+            state.frame = 9;
+            let again = controls.decide(&state, DIAGONAL);
+            assert_eq!(again, extras.held_jumps.then_some(4));
+            // A short Up never repeats.
+            controls.decide(&state, RIGHT);
+            assert_eq!(controls.decide(&state, RIGHT), None);
+        }
+    }
+
+    fn en_garde(level: &Level, extras: Extras) -> State<'_> {
+        State {
+            frame: 171,
+            action: 1,
+            sword: true,
+            extras,
+            ..standing(level)
+        }
+    }
+
+    const DOWN: Input = Input {
+        right: false,
+        down: true,
+        ..RIGHT
+    };
+    const CTRL: Input = Input {
+        right: false,
+        shift: true,
+        draw: true,
+        ..RIGHT
+    };
+
+    #[test]
+    fn down_during_the_automatic_sheathe_crouches_only_without_the_extra() {
+        let level = level(&[]);
+        for extras in [Extras::default(), Extras::ALL] {
+            let mut controls = Controls::default();
+            let mut state = en_garde(&level, extras);
+            // The guard has fallen and Down arrives as the sword goes away.
+            assert_eq!(controls.decide(&state, DOWN), Some(92));
+            state.sword = false;
+            state.frame = 233;
+            assert_eq!(controls.decide(&state, Input::default()), None);
+            // Pose 51 already takes commands, but the sheathe is not over.
+            state.frame = 51;
+            let late = controls.decide(&state, DOWN);
+            assert_eq!(late, (!extras.quiet_sheathe).then_some(50));
+            if late.is_some() {
+                continue;
+            }
+            state.frame = 15;
+            state.action = 0;
+            assert_eq!(controls.decide(&state, Input::default()), None);
+            // A new press still crouches.
+            assert_eq!(controls.decide(&state, DOWN), Some(50));
+        }
+    }
+
+    #[test]
+    fn ctrl_draws_the_sword_only_with_the_extra_and_once_found() {
+        let level = level(&[]);
+        for (extras, armed, drawn) in [
+            (Extras::default(), true, false),
+            (Extras::ALL, false, false),
+            (Extras::ALL, true, true),
+        ] {
+            let state = State {
+                armed,
+                extras,
+                ..standing(&level)
+            };
+            let mut controls = Controls::default();
+            let choice = controls.decide(&state, CTRL);
+            assert_eq!(choice, drawn.then_some(55), "{extras:?} {armed}");
+        }
+        // Ctrl with a direction is still the Mac's careful step.
+        let state = State {
+            extras: Extras::ALL,
+            ..standing(&level)
+        };
+        let careful = Input {
+            right: true,
+            ..CTRL
+        };
+        let step = Controls::default().decide(&state, CAREFUL);
+        assert!(matches!(step, Some(29..=44)));
+        assert_eq!(Controls::default().decide(&state, careful), step);
+    }
+
+    #[test]
+    fn ctrl_away_from_rest_is_not_kept_for_later() {
+        let level = level(&[]);
+        let mut state = State {
+            extras: Extras::ALL,
+            ..standing(&level)
+        };
+        state.frame = 130;
+        let mut controls = Controls::default();
+        assert_eq!(controls.decide(&state, CTRL), None);
+        state.frame = 15;
+        assert_eq!(controls.decide(&state, Input::default()), None);
+    }
+
+    #[test]
+    fn a_sword_drawn_with_ctrl_stays_out_until_down() {
+        let level = level(&[]);
+        let mut controls = Controls::default();
+        let rest = State {
+            extras: Extras::ALL,
+            ..standing(&level)
+        };
+        assert_eq!(controls.decide(&rest, CTRL), Some(55));
+        let mut state = en_garde(&level, Extras::ALL);
+        for _ in 0..3 {
+            assert_eq!(controls.decide(&state, Input::default()), None);
+        }
+        assert_eq!(controls.decide(&state, RIGHT), Some(86));
+        assert_eq!(controls.decide(&state, Input::default()), None);
+        let strike = Input {
+            shift: true,
+            ..Input::default()
+        };
+        assert_eq!(controls.decide(&state, strike), Some(75));
+        state.frame = 171;
+        assert_eq!(controls.decide(&state, DOWN), Some(93));
+        // Once put away, the next drawn sword is the game's own again.
+        state.sword = false;
+        controls.decide(&state, Input::default());
+        state.sword = true;
+        assert_eq!(controls.decide(&state, Input::default()), Some(92));
     }
 
     #[test]
