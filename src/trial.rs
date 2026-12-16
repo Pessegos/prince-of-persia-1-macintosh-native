@@ -160,6 +160,7 @@ pub struct Trial {
     question: Question,
     phase: Phase,
     show_reference: bool,
+    opening_cue_consumed: bool,
     death_age: u8,
     timeout: Option<u8>,
 }
@@ -205,6 +206,7 @@ impl Trial {
             question,
             phase: Phase::Closing,
             show_reference: true,
+            opening_cue_consumed: false,
             death_age: 0,
             timeout: None,
         };
@@ -268,6 +270,14 @@ impl Trial {
             return Ok(());
         }
 
+        // Opening a level 1 save arms its music before the trial. CODE 4
+        // $0320 clears the cue silently on a crouch in any other level.
+        if self.destination.level == 1
+            && game.player.frame == 109
+            && !matches!(game.player.action, 4 | 5)
+        {
+            self.opening_cue_consumed = true;
+        }
         game.step_with_audio(data, input, audio_busy)?;
         if game.status == Status::Complete {
             self.phase = Phase::Passed;
@@ -305,7 +315,11 @@ impl Trial {
         if self.phase != Phase::Passed {
             return Err("Manual challenge is still active".into());
         }
-        Game::restore_seeded(data, self.destination, seed)
+        let mut game = Game::restore_seeded(data, self.destination, seed)?;
+        if self.opening_cue_consumed {
+            game.skip_opening_cue();
+        }
+        Ok(game)
     }
 }
 
@@ -428,6 +442,32 @@ pub(crate) mod tests {
         assert!(trial.resume(&data).is_err());
         trial.phase = Phase::Passed;
         assert_eq!(trial.resume(&data).unwrap().snapshot(), destination());
+    }
+
+    #[test]
+    fn a_crouch_in_the_challenge_consumes_the_level_one_opening_cue() {
+        let data = challenge(1);
+        let down = Input {
+            down: true,
+            ..Input::default()
+        };
+        let save = SaveGame {
+            level: 1,
+            ..destination()
+        };
+        for crouched in [false, true] {
+            let (mut trial, mut game) = Trial::begin(&data, save, 1).unwrap();
+            if crouched {
+                game.player.frame = 109;
+                trial.step(&data, &mut game, down, false).unwrap();
+                assert!(!game.sounds.contains(&5025));
+            }
+            trial.phase = Phase::Passed;
+            let mut resumed = trial.resume(&data).unwrap();
+            resumed.player.frame = 109;
+            resumed.step(&data, down).unwrap();
+            assert_eq!(resumed.sounds.contains(&5025), !crouched);
+        }
     }
 
     #[test]

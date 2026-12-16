@@ -186,6 +186,10 @@ impl Game {
         *self = next;
     }
 
+    pub(crate) fn skip_opening_cue(&mut self) {
+        self.opening_cue = 0;
+    }
+
     pub fn retry(&mut self, data: &GameData) -> Result<(), String> {
         let checkpoint = self.story.checkpoint;
         let opening_cue = self.opening_cue;
