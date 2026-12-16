@@ -31,6 +31,7 @@ pub struct Environment {
     number: u8,
     room: u8,
     row: u8,
+    player_alive: bool,
     active: Vec<(Position, Motion)>,
     slabs: Vec<Slab>,
     pub(crate) seed: u32,
@@ -51,6 +52,7 @@ impl Environment {
             number,
             room: 0,
             row: 3,
+            player_alive: true,
             active: Vec::new(),
             slabs: Vec::new(),
             seed,
@@ -172,6 +174,10 @@ impl Environment {
                 }
             }
         }
+    }
+
+    pub(crate) fn player_died(&mut self) {
+        self.player_alive = false;
     }
 
     pub fn falling_slabs(&self) -> &[Slab] {
@@ -363,8 +369,12 @@ impl Environment {
                 if phase == 2 {
                     sounds.push(5047);
                 }
-                (phase < 6 || (pos.room == self.room && pos.tile / 10 == self.row))
-                    .then_some(Chomper)
+                // CODE 4, $1f0e. After a death only the trap that struck
+                // the Prince keeps moving. Others finish their current bite.
+                let active = pos.room == self.room
+                    && pos.tile / 10 == self.row
+                    && (self.player_alive || *m & 128 != 0);
+                (phase < 6 || active).then_some(Chomper)
             }
             Flicker => {
                 *m = match tile.kind {
@@ -657,6 +667,25 @@ mod tests {
         bytes[1440] = 0x20 | 5;
         bytes[1441] = 0x80 | 0x40 | 4;
         bytes
+    }
+
+    #[test]
+    fn only_a_bloodied_chomper_keeps_moving_after_death() {
+        for (blood, expected) in [(0, 1), (128, 2)] {
+            let mut bytes = fixture();
+            bytes[2] = 18;
+            bytes[720 + 2] = blood;
+            let mut level = Level::parse(&bytes).unwrap();
+            let mut env = Environment::new(&mut level, 2);
+            let mut sounds = vec![];
+            env.tick(&mut level, None, None, &mut sounds);
+            env.player_died();
+            for _ in 0..16 {
+                env.tick(&mut level, None, None, &mut sounds);
+            }
+            assert_eq!(sounds, vec![5047; expected]);
+            assert_eq!(level.tile(PLATE).unwrap().modifier & 128, blood);
+        }
     }
 
     #[test]

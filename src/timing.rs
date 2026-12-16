@@ -65,7 +65,9 @@ impl Clock {
     }
 
     pub fn advance(&mut self, level: u8, alive: bool, jaffar_defeated: bool) {
-        if alive && (1..=13).contains(&level) && !(level == 13 && jaffar_defeated) {
+        // The title demonstration has its own game clock. It counts
+        // down even though the time is never shown on the title screen.
+        if alive && level <= 13 && !(level == 13 && jaffar_defeated) {
             self.remaining = self.remaining.saturating_sub(1);
         }
     }
@@ -87,6 +89,14 @@ mod tests {
         ] {
             assert_eq!(pacer.ready(Duration::from_millis(ms), combat), expected);
         }
+    }
+
+    #[test]
+    fn the_demo_counts_down_until_the_prince_falls() {
+        let mut clock = Clock::default();
+        clock.advance(0, true, false);
+        clock.advance(0, false, false);
+        assert_eq!(clock.within_minute(), 718);
     }
 
     #[test]

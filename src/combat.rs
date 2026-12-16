@@ -126,7 +126,6 @@ impl Combat {
         let mut driver = duel.clone();
         driver.guard = player.clone();
         driver.spawn.skill = 10;
-        driver.sight = sight(world, player, &duel.guard);
         let sequence = driver.choose(world, &duel.guard, &mut self.random, false);
         duel.cautious = driver.cautious;
         // The opponent switches to the last skill slot once the Prince
@@ -305,6 +304,19 @@ impl Combat {
         })
     }
 
+    /// CODE 3 checks sight ($1924) before it notices the loss of the
+    /// Prince's last hit point ($4cb8). Both fighters still make their
+    /// decisions on this step, including the demo's computer player.
+    pub(crate) fn prepare_after_death(&mut self, world: &Terrain<'_>, player: &Actor, first: bool) {
+        if let Some(duel) = self.current.as_mut() {
+            duel.sight = if first {
+                line_of_sight(world, player, &duel.guard)
+            } else {
+                Sight::Hidden
+            };
+        }
+    }
+
     pub fn tick(
         &mut self,
         world: &Terrain<'_>,
@@ -322,9 +334,6 @@ impl Combat {
             return Ok(());
         };
         let alive = duel.guard.hp > 0 && duel.guard.role == Role::Guard;
-        if player.hp == 0 {
-            duel.sight = Sight::Hidden;
-        }
         if duel.player_was_armed && !player.sword && player.frame == 102 {
             duel.pursuing = true;
         }
@@ -409,8 +418,14 @@ fn tile(world: &Terrain<'_>, actor: &Actor, col: i16) -> Tile {
 }
 
 fn sight(world: &Terrain<'_>, player: &Actor, guard: &Actor) -> Sight {
-    if player.hp == 0
-        || guard.hp == 0
+    if player.hp == 0 {
+        return Sight::Hidden;
+    }
+    line_of_sight(world, player, guard)
+}
+
+fn line_of_sight(world: &Terrain<'_>, player: &Actor, guard: &Actor) -> Sight {
+    if guard.hp == 0
         || player.row != guard.row
         || player.room != guard.room
         || matches!(player.frame, 0 | 219..=228)
@@ -779,6 +794,37 @@ mod tests {
         );
         combat.sync(&mut environment);
         assert_eq!(environment.seed, expected);
+    }
+
+    #[test]
+    fn the_guard_makes_one_last_decision_after_a_fatal_hit() {
+        let data = crate::data::fixture(&[155, 156]);
+        let world = Terrain {
+            data: &data,
+            level: &data.levels[1],
+            guard_bank: 1750,
+            floating: false,
+        };
+        let cursor = data.animations.start(7).unwrap();
+        let pos = Position { room: 1, tile: 12 };
+        let mut player = Actor::new(Role::Prince, pos, true, 0, cursor);
+        player.sword = true;
+        player.x = 106;
+        player.frame = 179;
+        let mut guard = Actor::new(Role::Guard, pos, false, 1, cursor);
+        guard.sword = true;
+        guard.x = 95;
+        guard.frame = 154;
+        let mut combat = Combat::new(world.level, 2);
+        combat.current = Some(Duel::shadow(guard));
+        let mut expected = combat.random.clone();
+        expected.roll();
+        for first in [true, false] {
+            combat.prepare_after_death(&world, &player, first);
+            player.frame += 1;
+            combat.tick(&world, &mut player, &mut vec![]).unwrap();
+            assert_eq!(combat.random.0, expected.0);
+        }
     }
 
     #[test]

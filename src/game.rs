@@ -48,7 +48,7 @@ pub struct Game {
     pub player_hurt: bool,
     pub guard_hurt: bool,
     pub steps: u32,
-    death_age: u8,
+    death_age: Option<u8>,
     retry_timer: Option<u16>,
     controls: Controls,
     physics: Physics,
@@ -137,7 +137,7 @@ impl Game {
             player_hurt: false,
             guard_hurt: false,
             steps: 0,
-            death_age: 0,
+            death_age: None,
             retry_timer: None,
             controls: Controls::default(),
             physics: Physics::default(),
@@ -404,7 +404,8 @@ impl Game {
     }
 
     pub fn show_retry_prompt(&self) -> bool {
-        self.retry_timer.is_some_and(|t| t >= 120 || t % 12 <= 3)
+        self.retry_timer
+            .is_some_and(|t| t > 0 && (t >= 120 || t % 12 <= 3))
     }
 
     pub fn show_timeout(&self) -> bool {
@@ -426,6 +427,27 @@ impl Game {
             floating: false,
         };
         let mut events = Vec::new();
+        let first = self.death_age.is_none();
+        if first {
+            self.environment.player_died();
+        }
+        self.combat.prepare_after_death(&world, &self.player, first);
+        let age = self.death_age.get_or_insert(0);
+        if first && self.number == 0 && self.player.sword {
+            self.combat.sync(&mut self.environment);
+            self.combat.demo_input(&world, &self.player);
+            self.combat.sync(&mut self.environment);
+        }
+        // A fall out of the map has no floor on which to finish the
+        // animation. CODE 3, $4bf8 sets the terminal pose directly.
+        if self.player.y >= 211
+            && self
+                .level
+                .room(self.player.room)
+                .is_none_or(|r| r.down == 0)
+        {
+            self.player.frame = 185;
+        }
         if !matches!(self.player.frame, 177 | 178 | 185) {
             if matches!(self.player.frame, 15 | 158 | 166 | 171) {
                 self.player.select(&data.animations, 71)?;
@@ -438,32 +460,38 @@ impl Game {
                 self.combat.enter(&world, &self.player)?;
             }
         } else if self.number != 0 {
-            self.death_age = self.death_age.saturating_add(1);
-            if self.death_age == 7 {
-                self.sounds.push(if self.story.shadow().is_some() {
-                    5032
-                } else if self.player.sword {
-                    5028
-                } else {
-                    5024
-                });
-            }
-            if self.death_age > 7 && !audio_busy && self.retry_timer.is_none() {
-                self.retry_timer = Some(432);
-            }
-            if let Some(timer) = &mut self.retry_timer {
-                if *timer == 0 {
+            if *age < 7 {
+                *age += 1;
+                if *age == 7 {
+                    self.sounds.push(if self.story.shadow().is_some() {
+                        5032
+                    } else if self.player.sword {
+                        5028
+                    } else {
+                        5024
+                    });
+                }
+            } else {
+                // CODE 3, $4c72 and $040e. A key can interrupt the music.
+                // The short lockout starts when the prompt actually appears.
+                if !audio_busy && self.retry_timer.is_none() {
+                    self.retry_timer = Some(432);
+                    self.expired_steps = 0;
+                }
+                if self.retry_timer == Some(0) {
                     self.status = Status::ReturnToTitle;
                     return Ok(());
                 }
-                if *timer < 420 && pressed {
+                if pressed && self.retry_timer.is_none_or(|t| t < 420) {
                     self.retry(data)?;
                     self.sounds.push(STOP);
                     return Ok(());
                 }
-                *timer -= 1;
-                if *timer < 120 && *timer % 12 == 3 {
-                    self.sounds.push(5038);
+                if let Some(timer) = &mut self.retry_timer {
+                    *timer -= 1;
+                    if *timer < 120 && *timer % 12 == 3 {
+                        self.sounds.push(5038);
+                    }
                 }
             }
         }
@@ -476,6 +504,14 @@ impl Game {
         for event in events {
             if let Event::Sound(id) = event {
                 self.sounds.push(id);
+            }
+        }
+        // The campaign clock stops on death, but the message countdown
+        // runs until the retry prompt replaces it or time runs out.
+        if self.expired_steps != 0 {
+            self.expired_steps = self.expired_steps.saturating_add(1);
+            if self.expired_steps > 24 && self.number <= 12 {
+                self.status = Status::TimeUp;
             }
         }
         Ok(())
@@ -766,7 +802,7 @@ mod tests {
     }
 
     #[test]
-    fn retry_waits_for_the_death_cue_and_a_short_delay() {
+    fn a_held_key_interrupts_the_death_music_but_the_prompt_has_a_short_lockout() {
         let data = fixture(&[102]);
         let mut game = Game::new(&data).unwrap();
         game.status = Status::Dead;
@@ -779,24 +815,87 @@ mod tests {
         for i in 1..=7 {
             game.step(&data, key).unwrap();
             assert_eq!(game.sounds.contains(&5024), i == 7);
+            assert_eq!(game.status, Status::Dead);
         }
+        let mut held = game.clone();
+        held.step_with_audio(&data, key, true).unwrap();
+        assert_eq!(held.status, Status::Playing);
+        assert_eq!(held.sounds, [STOP]);
+        assert_eq!(held.clock, Clock::default());
         for _ in 0..15 {
-            game.step_with_audio(&data, key, true).unwrap();
+            game.step_with_audio(&data, Input::default(), true).unwrap();
             assert!(!game.show_retry_prompt());
+            assert_eq!(game.status, Status::Dead);
         }
-        let mut idle = game.clone();
         for _ in 0..13 {
             game.step(&data, key).unwrap();
+            assert!(game.show_retry_prompt());
             assert_eq!(game.status, Status::Dead);
         }
         game.step(&data, key).unwrap();
         assert_eq!(game.status, Status::Playing);
         assert_eq!(game.clock, Clock::default());
-        for _ in 0..432 {
-            idle.step(&data, Input::default()).unwrap();
+    }
+
+    #[test]
+    fn retry_prompt_blinks_and_beeps_ten_times_before_returning_to_the_title() {
+        let data = fixture(&[102]);
+        let mut game = Game::new(&data).unwrap();
+        game.status = Status::Dead;
+        game.player.hp = 0;
+        game.player.frame = 178;
+        for _ in 0..7 {
+            game.step(&data, Input::default()).unwrap();
         }
-        assert_eq!(idle.status, Status::Dead);
-        idle.step(&data, Input::default()).unwrap();
-        assert_eq!(idle.status, Status::ReturnToTitle);
+        let mut beeps = 0;
+        for remaining in (0..432).rev() {
+            game.step(&data, Input::default()).unwrap();
+            assert_eq!(game.status, Status::Dead);
+            if game.sounds.contains(&5038) {
+                beeps += 1;
+                assert!(game.show_retry_prompt());
+            }
+            match remaining {
+                120 | 111 | 1 => assert!(game.show_retry_prompt()),
+                119 | 112 | 0 => assert!(!game.show_retry_prompt()),
+                _ => (),
+            }
+        }
+        assert_eq!(beeps, 10);
+        game.step(&data, Input::default()).unwrap();
+        assert_eq!(game.status, Status::ReturnToTitle);
+    }
+
+    #[test]
+    fn the_expiry_message_can_finish_during_the_death_music() {
+        let data = fixture(&[102]);
+        let mut game = Game::new(&data).unwrap();
+        game.status = Status::Dead;
+        game.player.hp = 0;
+        game.player.frame = 185;
+        game.clock = Clock::from_steps(0);
+        game.expired_steps = 1;
+        for _ in 0..23 {
+            game.step_with_audio(&data, Input::default(), true).unwrap();
+            assert_eq!(game.status, Status::Dead);
+            assert!(game.show_timeout());
+        }
+        game.step_with_audio(&data, Input::default(), true).unwrap();
+        assert_eq!(game.status, Status::TimeUp);
+        assert!(!game.show_retry_prompt());
+    }
+
+    #[test]
+    fn falling_out_of_the_last_room_reaches_the_retry_prompt() {
+        let data = fixture(&[106]);
+        let mut game = Game::new(&data).unwrap();
+        game.status = Status::Dead;
+        game.player.hp = 0;
+        game.player.y = 215;
+        for _ in 0..8 {
+            game.step(&data, Input::default()).unwrap();
+            assert_eq!(game.player.frame, 185);
+        }
+        assert!(game.show_retry_prompt());
     }
 }
