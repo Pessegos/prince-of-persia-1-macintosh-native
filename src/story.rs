@@ -62,7 +62,7 @@ impl Story {
     }
 
     pub fn shadow(&self) -> Option<&Actor> {
-        self.shadow_meter().filter(|_| self.active)
+        self.shadow_meter().filter(|s| self.active && s.y < 211)
     }
 
     /// The health display appears before the shadow drops into view.
@@ -87,6 +87,35 @@ impl Story {
         self.reunion > 0 && self.reunion % 2 == 0
     }
 
+    pub(crate) fn reunited(&self) -> bool {
+        self.reunion == 42
+    }
+
+    /// CODE 3, $5800 and $4d5c. Once the Prince dies the shadow takes
+    /// one last step, then vanishes when its own health reaches zero.
+    /// Keep the encounter for the death cue even after the sprite goes.
+    pub(crate) fn after_death(
+        &mut self,
+        world: &Terrain<'_>,
+        events: &mut Vec<Event>,
+    ) -> Result<bool, String> {
+        if self.number != 12 || !self.active {
+            return Ok(false);
+        }
+        let Some(duel) = self.shadow.as_mut() else {
+            return Ok(false);
+        };
+        let vanish = duel.guard.hp == 0;
+        if !vanish {
+            duel.physics
+                .advance(world, &mut duel.guard, false, events)?;
+            duel.guard.hp = 0;
+        } else {
+            self.active = false;
+        }
+        Ok(vanish)
+    }
+
     pub fn sheathe(&mut self) {
         if self.number == 12 {
             self.sheathed = true;
@@ -99,6 +128,12 @@ impl Story {
     pub(crate) fn blocker(&self) -> Option<&Actor> {
         let duel = self.shadow.as_ref()?;
         (self.number == 12 && self.active && duel.visible()).then_some(&duel.guard)
+    }
+
+    pub(crate) fn attack_requested(&mut self) {
+        if let Some(duel) = self.shadow.as_mut() {
+            duel.attack_requested();
+        }
     }
 
     pub fn opponent(&self, player: &Actor) -> Option<Opponent> {
@@ -217,7 +252,7 @@ impl Story {
                 combat.jaffar_delay = 28;
             }
             (13, 1, 3) if self.defeated => {
-                env.contact(level, Position { room: 24, tile: 0 }, sounds);
+                env.press_plate(level, Position { room: 24, tile: 0 });
             }
             (14, _, 5) => return Ok(Transition::Complete),
             _ => {}
@@ -281,7 +316,11 @@ impl Story {
                 return Ok(Transition::Stay);
             }
         }
-        if self.shadow.is_some() {
+        if self.number == 12 && self.shadow_meter().is_some_and(|s| s.hp == 0) {
+            // CODE 3, $5800. The shadow's fall is fatal on the following
+            // step, after the Prince has had his last movement.
+            player.hp = 0;
+        } else if self.shadow.is_some() {
             self.move_shadow(data, player, level, env, combat, sounds)?;
         }
         if self.number == 4 {
@@ -422,6 +461,9 @@ impl Story {
                 }
             }
             12 => {
+                if !duel.guard.sword {
+                    duel.advance_timers(player);
+                }
                 if !self.active && player.x < 150 {
                     self.active = true;
                     decide = false;
@@ -434,9 +476,17 @@ impl Story {
                     let dist = distance(&duel.guard, player);
                     if player.sword || !self.sheathed {
                         self.sheathed = false;
-                        if duel.visible() && dist < 90 && duel.guard.frame == 15 {
-                            choice = Some(55);
-                            decide = false;
+                        if duel.visible() && dist < 90 {
+                            // CODE 3, $3f02 and CODE 4, $0394. On frame 15
+                            // the shadow explicitly draws. An automatic draw
+                            // while recovering from a turn has a shorter reach.
+                            if !matches!(duel.guard.action, 4 | 5)
+                                && (duel.guard.frame == 15
+                                    || dist >= -10 && matches!(duel.guard.frame, 50..=52))
+                            {
+                                choice = Some(55);
+                                decide = false;
+                            }
                         } else if dist < 0 {
                             input.left = !duel.guard.left;
                             input.right = duel.guard.left;
@@ -479,10 +529,7 @@ impl Story {
         if let Some(seq) = choice {
             shadow.select(anim, seq)?;
             match seq {
-                55 => {
-                    shadow.sword = true;
-                    sounds.push(5019);
-                }
+                55 => shadow.sword = true,
                 87 | 92 => shadow.sword = false,
                 _ => {}
             }
@@ -496,6 +543,9 @@ impl Story {
             }
         }
         if self.number == 12 {
+            if shadow.action == 4 && shadow.y >= 211 {
+                shadow.hp = 0;
+            }
             if shadow.row == player.row && player.hp > 0 && self.active {
                 let hp = shadow.hp;
                 duel.resolve(&world, player, &mut events)?;
@@ -503,9 +553,6 @@ impl Story {
                 if duel.guard.hp == 0 {
                     player.hp = 0;
                 }
-            }
-            if player.hp == 0 {
-                return Ok(());
             }
             duel.observe(&world, player);
         }
@@ -723,6 +770,44 @@ mod tests {
     }
 
     #[test]
+    fn a_shadow_lost_in_the_shaft_takes_the_prince_with_it_one_step_later() {
+        let mut scene = Scene::new(12, 15);
+        let mut shadow = scene.player.clone();
+        shadow.role = Role::Shadow;
+        shadow.action = 4;
+        shadow.frame = 106;
+        shadow.row = 3;
+        shadow.y = 201;
+        shadow.vy = 30;
+        scene.story.shadow = Some(Duel::shadow(shadow));
+        scene.story.active = true;
+        scene.enter(15);
+        assert!(scene.story.shadow().is_none());
+        assert_eq!(scene.player.hp, 5);
+        scene.enter(15);
+        assert_eq!(scene.player.hp, 0);
+    }
+
+    #[test]
+    fn reflected_damage_leaves_the_shadow_visible_for_one_more_step() {
+        let mut scene = Scene::new(12, 15);
+        let mut shadow = scene.player.clone();
+        shadow.role = Role::Shadow;
+        shadow.action = 5;
+        shadow.hp = 3;
+        scene.story.shadow = Some(Duel::shadow(shadow));
+        scene.story.active = true;
+        let world = terrain(&scene.data, &scene.level, 12);
+        let mut events = Vec::new();
+        assert!(!scene.story.after_death(&world, &mut events).unwrap());
+        assert_eq!(scene.story.shadow().unwrap().hp, 0);
+        assert!(scene.story.after_death(&world, &mut events).unwrap());
+        assert!(scene.story.shadow().is_none());
+        assert!(scene.story.shadow_meter().is_some());
+        assert!(!scene.story.after_death(&world, &mut events).unwrap());
+    }
+
+    #[test]
     fn the_reunion_restores_health_and_delays_the_bridge() {
         let mut scene = Scene::new(12, 15);
         scene.player.hp = 1;
@@ -738,8 +823,10 @@ mod tests {
         assert_eq!(scene.player.role, Role::Prince);
         assert_eq!((scene.player.hp, scene.player.max_hp), (6, 6));
         assert!(scene.story.merging());
+        assert!(scene.story.reunited());
         for _ in 0..41 {
             scene.enter(2);
+            assert!(!scene.story.reunited());
             assert!(scene.story.reunion > 0);
         }
         scene.enter(2);
@@ -781,6 +868,6 @@ mod tests {
         scene.combat.defeated = false;
         scene.enter(3);
         assert!(scene.env.pressed(plate));
-        assert_eq!(scene.sounds, [5029, 5029, 5043, 5003]);
+        assert_eq!(scene.sounds, [5029, 5029, 5043]);
     }
 }

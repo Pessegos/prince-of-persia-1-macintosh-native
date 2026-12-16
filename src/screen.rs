@@ -313,7 +313,6 @@ impl Screen {
         let split = game.number == 4 && shadow.is_some() && (39..=43).contains(&player.frame);
         if game.player_hurt && !split {
             self.impact(data, game, player);
-            self.palette[2] = self.palette[9];
         }
         if game.guard_hurt
             && let Some(actor) = enemy

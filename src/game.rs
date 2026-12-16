@@ -30,6 +30,18 @@ enum Item {
     Potion(u8),
 }
 
+#[derive(Clone, Debug, Default)]
+struct Flash {
+    colour: usize,
+    steps: u8,
+}
+
+impl Flash {
+    fn start(&mut self, colour: usize, steps: u8) {
+        *self = Self { colour, steps };
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Game {
     pub number: u8,
@@ -48,6 +60,7 @@ pub struct Game {
     pub player_hurt: bool,
     pub guard_hurt: bool,
     pub steps: u32,
+    flash: Flash,
     death_age: Option<u8>,
     retry_timer: Option<u16>,
     controls: Controls,
@@ -152,6 +165,7 @@ impl Game {
             player_hurt: false,
             guard_hurt: false,
             steps: 0,
+            flash: Flash::default(),
             death_age: None,
             retry_timer: None,
             controls: Controls::default(),
@@ -284,6 +298,7 @@ impl Game {
         }
         if self.controls.attack_requested {
             self.combat.attack_requested();
+            self.story.attack_requested();
         }
         p.x += self.controls.offset_x;
         p.left |= self.controls.face_left;
@@ -326,19 +341,23 @@ impl Game {
         match self.item.take() {
             Some(Item::Sword) => {
                 self.has_sword = true;
+                self.flash.start(11, 8);
                 self.sounds.push(5037);
             }
             Some(Item::Potion(1)) if player.hp < player.max_hp => {
                 player.hp += 1;
+                self.flash.start(8, 2);
                 self.sounds.extend([STOP, 5033]);
             }
             Some(Item::Potion(2)) => {
                 player.max_hp = (player.max_hp + 1).min(10);
                 player.hp = player.max_hp;
+                self.flash.start(8, 4);
                 self.sounds.extend([STOP, 5030]);
             }
             Some(Item::Potion(3)) => {
                 self.floating = 200;
+                self.flash.start(12, 3);
                 self.sounds.extend([STOP, 5039]);
             }
             Some(Item::Potion(4)) => self.flipped = !self.flipped,
@@ -433,6 +452,11 @@ impl Game {
             .is_some_and(|t| t > 0 && (t >= 120 || t % 12 <= 3))
     }
 
+    /// Palette entry to display over the outgoing picture for one TickCount tick.
+    pub fn flash_colour(&self) -> Option<usize> {
+        (self.flash.steps != 0).then_some(self.flash.colour)
+    }
+
     pub fn show_timeout(&self) -> bool {
         (1..=24).contains(&self.expired_steps)
     }
@@ -488,7 +512,7 @@ impl Game {
             if *age < 7 {
                 *age += 1;
                 if *age == 7 {
-                    self.sounds.push(if self.story.shadow().is_some() {
+                    self.sounds.push(if self.story.shadow_meter().is_some() {
                         5032
                     } else if self.player.sword {
                         5028
@@ -522,6 +546,9 @@ impl Game {
         }
         self.combat.sync(&mut self.environment);
         self.combat.tick(&world, &mut self.player, &mut events)?;
+        if self.story.after_death(&world, &mut events)? {
+            self.flash.start(7, 5);
+        }
         self.combat.sync(&mut self.environment);
         if let Some(pos) = physics::contact(&self.player, &world) {
             self.environment
@@ -560,6 +587,7 @@ impl Game {
         self.sounds.clear();
         self.player_hurt = false;
         self.guard_hurt = false;
+        self.flash.steps = self.flash.steps.saturating_sub(1);
         self.steps = self.steps.wrapping_add(1);
         if self.status == Status::Dead {
             return self.after_death(data, input != Input::default(), audio_busy);
@@ -754,6 +782,15 @@ impl Game {
             self.sounds.push(5010);
         }
         self.player_hurt = self.player.hp < hp;
+        if self.story.reunited() || self.number == 13 && self.combat.defeated {
+            self.flash.start(7, 18);
+        }
+        let split = self.number == 4
+            && self.story.shadow().is_some()
+            && (39..=43).contains(&self.player.frame);
+        if self.player_hurt && !split {
+            self.flash.start(9, 1);
+        }
         self.guard_hurt = foe
             .zip(self.combat.foe())
             .is_some_and(|((room, hp), guard)| guard.room == room && guard.hp < hp);
@@ -776,6 +813,27 @@ impl Game {
 mod tests {
     use super::*;
     use crate::data::fixture;
+
+    #[test]
+    fn pickups_set_the_colour_and_duration_of_the_background_flash() {
+        let data = fixture(&[102; 12]);
+        for (item, colour, duration) in [
+            (Item::Sword, 11, 8),
+            (Item::Potion(1), 8, 2),
+            (Item::Potion(2), 8, 4),
+            (Item::Potion(3), 12, 3),
+        ] {
+            let mut game = Game::new(&data).unwrap();
+            game.player.hp = 2;
+            game.item = Some(item);
+            game.consume();
+            for _ in 0..duration {
+                assert_eq!(game.flash_colour(), Some(colour));
+                game.step(&data, Input::default()).unwrap();
+            }
+            assert_eq!(game.flash_colour(), None);
+        }
+    }
 
     #[test]
     fn spikes_react_across_the_lower_room_edge_until_a_floor_intervenes() {

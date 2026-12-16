@@ -162,6 +162,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     }
     let mut menu = Menu::default();
     let mut dirty = true;
+    let mut flash = None;
     let mut focus = true;
     let mut stopped = false;
     let mut typing = false;
@@ -348,6 +349,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
         last = now;
         if !stopped {
             for _ in 0..count {
+                dirty |= flash.take().is_some();
                 let mut input = keys(&pump);
                 input.left |= pending.left;
                 input.right |= pending.right;
@@ -357,6 +359,9 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 if session.tick(&data, input)? {
                     pending = Input::default();
                     dirty = true;
+                    if matches!(session.mode, Mode::Playing | Mode::Demo) {
+                        flash = session.game.flash_colour();
+                    }
                 }
                 if let Some(stream) = &stream {
                     let mut samples = [0.0; RATE as usize / 60];
@@ -395,7 +400,13 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             }
         }
         if dirty {
-            session.render(&data, &mut screen);
+            if let Some(colour) = flash.filter(|_| !stopped) {
+                // The Mac briefly changes the background of the picture
+                // already on screen before displaying the next pose.
+                screen.palette[2] = screen.palette[colour];
+            } else {
+                session.render(&data, &mut screen);
+            }
             menu.render(&mut screen, &data.font, &session);
             screen.rgb(&mut pixels);
             present(&mut canvas, &pixels)?;

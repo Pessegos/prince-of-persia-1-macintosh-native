@@ -117,7 +117,7 @@ impl Combat {
     /// when the Prince cannot start a new animation this step.
     pub(crate) fn attack_requested(&mut self) {
         if let Some(duel) = self.current.as_mut() {
-            duel.cautious = 15;
+            duel.attack_requested();
         }
     }
 
@@ -570,6 +570,10 @@ impl Duel {
         self.recovery = 9;
     }
 
+    pub(crate) fn attack_requested(&mut self) {
+        self.cautious = 15;
+    }
+
     pub(crate) fn fight(
         &mut self,
         world: &Terrain<'_>,
@@ -577,10 +581,19 @@ impl Duel {
         combat: &mut Combat,
         sheathed: bool,
     ) -> Option<u8> {
+        // CODE 4, $0d7c. The shadow has the Prince's sheathing pose
+        // across a gap, and waits for the end of the ready animation.
+        if self.sight != Sight::Clear || distance(&self.guard, player) >= 90 {
+            self.advance_timers(player);
+            return (self.guard.frame == 171).then_some(92);
+        }
         // CODE 3, $3ec0. Redrawing cancels the invitation to merge,
         // but the shadow keeps the rest of the same recovery interval.
         if sheathed && self.recovery > 1 {
             self.advance_timers(player);
+            if distance(&self.guard, player) < -4 && self.guard.action < 2 {
+                return Some(60);
+            }
             return matches!(self.guard.frame, 158 | 170 | 171).then_some(92);
         }
         self.choose(world, player, &mut combat.random, false)
@@ -590,7 +603,7 @@ impl Duel {
         anim.table(offset, 12)[self.spawn.skill] > rng.roll()
     }
 
-    fn advance_timers(&mut self, player: &Actor) {
+    pub(crate) fn advance_timers(&mut self, player: &Actor) {
         self.recovery = self.recovery.saturating_sub(1);
         self.cautious = self.cautious.saturating_sub(1);
         self.parried = self.parried.saturating_sub(1);

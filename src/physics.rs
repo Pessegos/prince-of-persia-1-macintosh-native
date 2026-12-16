@@ -165,7 +165,9 @@ impl Terrain<'_> {
                 actor.sword = true;
                 63
             } else {
-                events.push(Event::Sound(5017));
+                if actor.role == Role::Prince {
+                    events.push(Event::Sound(5017));
+                }
                 17
             };
         self.next_frame(actor, sequence, events)?;
