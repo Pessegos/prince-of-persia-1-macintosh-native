@@ -5,6 +5,7 @@ use crate::{
     audio::{self, Sound},
     graphics::{self, Palette, Sprite},
     level::Level,
+    music::Music,
     sequence::Animations,
 };
 use std::collections::BTreeMap;
@@ -30,6 +31,7 @@ pub struct GameData {
     pub palette: Palette,
     pub guard_colours: Vec<Palette>,
     pub sounds: BTreeMap<i16, Sound>,
+    pub music: Music,
     banks: BTreeMap<i16, Vec<Option<Sprite>>>,
 }
 
@@ -73,6 +75,7 @@ impl GameData {
             palette,
             guard_colours,
             sounds,
+            music: Music::decode(&app.resources)?,
             banks,
         })
     }
@@ -115,6 +118,7 @@ pub(crate) fn fixture(script: &[u8]) -> GameData {
         palette: [[0; 3]; 256],
         guard_colours: vec![],
         sounds: BTreeMap::new(),
+        music: Music::default(),
         banks: BTreeMap::new(),
     }
 }
