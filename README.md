@@ -10,6 +10,8 @@ On first launch, select your own Macintosh 1.0 disk image (`.hfs`) or Prince CD 
 
 Use the **arrow keys** to move, jump and climb. Hold **Shift** to step carefully or grab a ledge. Press it to pick up items or strike. **Esc** pauses the game and **Space** shows the time remaining. Move the pointer to the top of the window for the menus. **Game → DOS Speed** makes the Prince move at the faster pace of the PC version, the same one-byte change I used in my Mini vMac pack.
 
+Controllers work too: the d-pad or left stick runs, **A** jumps, **B** crouches, **X** or the right trigger steps carefully and **Start** pauses. **Alt+Enter** switches to full screen, **Alt+T** mutes the sound and **F8** saves a screenshot to your Pictures folder. The **Options** menu holds these and the volume controls, and lets you leave out the manual challenge.
+
 ## Building
 
 With stable Rust, CMake and a C compiler installed, run `cargo build --release --locked`. The [build workflow](.github/workflows/native.yml) lists the Linux dependencies. Run `cargo test --locked` to test without the original game files.
