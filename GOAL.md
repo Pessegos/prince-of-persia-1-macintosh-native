@@ -1,6 +1,6 @@
 # From the first room to Level 2
 
-The aim is to play through the whole game on Windows, from the intro to the ending. For now, I'll be happy to get through Level 1 and carry on into Level 2 without having to load a room by hand.
+The aim is to play through the whole game, from the intro to the ending. For now, I'll be happy to get through Level 1 and carry on into Level 2 without having to load a room by hand.
 
 ## Reading the game files
 
@@ -24,6 +24,8 @@ The original Mac speed comes first. I'd also like to add a [DOS speed option](BA
 
 ## Building the port
 
-I'm using Rust and Cargo for both the importer and the game. The idea is to keep the game logic separate from the window and audio so I can replay the same inputs in tests. I'm considering SDL3 for graphics, sound and controller support.
+I'm using Rust and Cargo for the game and the importer. I plan to build and test on all three desktop platforms from the start.
+
+I want to keep the game logic separate from the window and audio so I can replay the same inputs in tests. I'm considering SDL3 for graphics, sound and controller support.
 
 The Mac game is my reference whenever the versions differ. [Jordan Mechner's Apple II source](https://github.com/jmechner/Prince-of-Persia-Apple-II) and the [notes he wrote for the original porting teams](https://www.jordanmechner.com/downloads/popsource.pdf) help explain how the game works.
