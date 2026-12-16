@@ -237,6 +237,8 @@ impl Files<'_> {
                 session.retry(data)?;
                 return Ok(Outcome::ResetAudio);
             }
+            // The window handles the port's own choices.
+            FullScreen => (),
         }
         Ok(Outcome::Continue)
     }

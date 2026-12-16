@@ -94,14 +94,26 @@ try {
         $bundle = 'PoP1 Macintosh Native.app'
         $app = Join-Path $root $bundle
         $executable = "$bundle/Contents/MacOS/$binary"
-        New-Item -ItemType Directory -Path (Join-Path $app 'Contents/MacOS') -Force | Out-Null
-        $files += "$bundle/Contents/Info.plist", "$bundle/Contents/_CodeSignature/CodeResources"
+        New-Item -ItemType Directory -Path (Join-Path $app 'Contents/MacOS'), (Join-Path $app 'Contents/Resources') -Force | Out-Null
+        $files += "$bundle/Contents/Info.plist", "$bundle/Contents/Resources/pop1.icns", "$bundle/Contents/_CodeSignature/CodeResources"
+        # An icns holding the 512-pixel PNG as is (type ic09), without
+        # resampling the pixel art.
+        $png = [IO.File]::ReadAllBytes((Join-Path $repo 'icons/pop1.png'))
+        $icns = [IO.MemoryStream]::new()
+        $bigEndian = { param([int]$n) $b = [BitConverter]::GetBytes($n); [Array]::Reverse($b); $b }
+        $icns.Write([Text.Encoding]::ASCII.GetBytes('icns'))
+        $icns.Write((& $bigEndian (16 + $png.Length)))
+        $icns.Write([Text.Encoding]::ASCII.GetBytes('ic09'))
+        $icns.Write((& $bigEndian (8 + $png.Length)))
+        $icns.Write($png)
+        [IO.File]::WriteAllBytes((Join-Path $app 'Contents/Resources/pop1.icns'), $icns.ToArray())
         $plist = @"
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>CFBundleExecutable</key><string>pop1mac</string>
+  <key>CFBundleIconFile</key><string>pop1</string>
   <key>CFBundleIdentifier</key><string>org.pop1mac.native</string>
   <key>CFBundleName</key><string>PoP1 Macintosh Native</string>
   <key>CFBundlePackageType</key><string>APPL</string>

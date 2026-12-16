@@ -1,10 +1,17 @@
 //! Mac menu commands, drawn above the game when the pointer reaches the top.
+//! The Options menu holds the port's own choices.
 use pop1mac::{
     font::Font,
     scenery::Fill,
     screen::{FULL, Screen},
     session::{Mode, Session},
 };
+
+/// The port's state that the menu shows beside the game's.
+#[derive(Default)]
+pub struct Host {
+    pub fullscreen: bool,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Command {
@@ -22,6 +29,7 @@ pub enum Command {
     Level,
     Time,
     Restart,
+    FullScreen,
 }
 
 use Command::*;
@@ -29,7 +37,7 @@ use Command::*;
 impl Command {
     pub fn enabled(self, session: &Session) -> bool {
         if session.in_trial() {
-            return matches!(self, Quit | About);
+            return matches!(self, Quit | About | FullScreen);
         }
         match self {
             End => session.active(),
@@ -55,11 +63,30 @@ impl Command {
             Level => "Current Level",
             Time => "Time Remaining",
             Restart => "Restart Level",
+            FullScreen => "Full Screen",
         }
     }
 
-    fn checked(self, session: &Session) -> bool {
+    /// The Mac's own command keys, and the port's.
+    fn shortcut(self) -> Option<&'static str> {
+        let mac = cfg!(target_os = "macos");
+        Some(match self {
+            New if mac => "Cmd+N",
+            New => "Ctrl+N",
+            Open if mac => "Cmd+O",
+            Open => "Ctrl+O",
+            Save if mac => "Cmd+S",
+            Save => "Ctrl+S",
+            Quit if mac => "Cmd+Q",
+            Quit => "Ctrl+Q",
+            FullScreen => "Alt+Enter",
+            _ => return None,
+        })
+    }
+
+    fn checked(self, session: &Session, host: &Host) -> bool {
         match self {
+            FullScreen => host.fullscreen,
             Pause => session.paused,
             Sounds => session.sounds,
             Music => session.music,
@@ -70,7 +97,7 @@ impl Command {
 }
 
 type MenuItems = &'static [Option<Command>];
-const GROUPS: [(&str, MenuItems); 3] = [
+const GROUPS: [(&str, MenuItems); 4] = [
     ("Prince", &[Some(About)]),
     (
         "File",
@@ -98,6 +125,7 @@ const GROUPS: [(&str, MenuItems); 3] = [
             Some(Restart),
         ],
     ),
+    ("Options", &[Some(FullScreen)]),
 ];
 const ROW: i16 = 23;
 
@@ -156,7 +184,7 @@ impl Menu {
         }
     }
 
-    fn columns(font: &Font) -> [(i16, i16); 3] {
+    fn columns(font: &Font) -> [(i16, i16); 4] {
         let mut x = 6;
         GROUPS.map(|(title, _)| {
             let left = x;
@@ -169,7 +197,9 @@ impl Menu {
         items
             .iter()
             .flatten()
-            .map(|cmd| font.width(cmd.label()))
+            .map(|cmd| {
+                font.width(cmd.label()) + cmd.shortcut().map_or(0, |keys| font.width(keys) + 24)
+            })
             .max()
             .unwrap_or(0)
             + 48
@@ -205,7 +235,7 @@ impl Menu {
         None
     }
 
-    pub fn render(&self, screen: &mut Screen, font: &Font, session: &Session) {
+    pub fn render(&self, screen: &mut Screen, font: &Font, session: &Session, host: &Host) {
         if !self.pinned && !self.visible && !self.active() {
             return;
         }
@@ -252,10 +282,14 @@ impl Menu {
                     rect(screen, x, y, w, ROW, 1);
                 }
                 let foreground = u8::from(!selected);
-                if cmd.checked(session) {
+                if cmd.checked(session, host) {
                     rect(screen, x + 9, y + 9, 6, 6, foreground);
                 }
                 font.draw(screen, x + 26, y + 18, cmd.label(), foreground);
+                if let Some(keys) = cmd.shortcut() {
+                    let right = x + w - 12 - font.width(keys);
+                    font.draw(screen, right, y + 18, keys, foreground);
+                }
                 if !cmd.enabled(session) {
                     for yy in y..y + ROW {
                         for xx in (x + (yy & 1)..x + w).step_by(2) {
@@ -282,6 +316,8 @@ mod tests {
         assert_eq!(menu.current(), Some(SaveAs));
         menu.horizontal(1);
         assert_eq!(menu.current(), Some(Pause));
+        menu.horizontal(1);
+        assert_eq!(menu.current(), Some(FullScreen));
         menu.horizontal(1);
         assert_eq!(menu.current(), Some(About));
     }

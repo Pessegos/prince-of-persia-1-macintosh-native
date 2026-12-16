@@ -1,7 +1,15 @@
+// No console window behind the game on Windows. Commands typed in a
+// terminal still print there (see `console`).
+#![cfg_attr(
+    all(windows, feature = "desktop", not(test)),
+    windows_subsystem = "windows"
+)]
 #[cfg(feature = "desktop")]
 mod desktop;
 #[cfg(feature = "desktop")]
 mod dialogs;
+#[cfg(feature = "desktop")]
+mod host;
 #[cfg(feature = "desktop")]
 mod menu;
 
@@ -63,7 +71,61 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
+/// A windowed program starts without a console. When it is run from a
+/// terminal and its output is not redirected, write to that terminal.
+#[cfg(windows)]
+fn console() {
+    use std::ffi::c_void;
+    type Handle = *mut c_void;
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+    const GENERIC_READ_WRITE: u32 = 0xC000_0000;
+    const FILE_SHARE_READ_WRITE: u32 = 3;
+    const OPEN_EXISTING: u32 = 3;
+    unsafe extern "system" {
+        fn AttachConsole(process: u32) -> i32;
+        fn GetStdHandle(id: u32) -> Handle;
+        fn SetStdHandle(id: u32, handle: Handle) -> i32;
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            security: *mut c_void,
+            disposition: u32,
+            flags: u32,
+            template: Handle,
+        ) -> Handle;
+    }
+    let usable = |handle: Handle| !handle.is_null() && handle as isize != -1;
+    // SAFETY: plain Win32 calls with valid arguments. The console handle is
+    // kept for the life of the process.
+    unsafe {
+        if usable(GetStdHandle(STD_OUTPUT_HANDLE)) || AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+            return;
+        }
+        let name: Vec<u16> = "CONOUT$\0".encode_utf16().collect();
+        let handle = CreateFileW(
+            name.as_ptr(),
+            GENERIC_READ_WRITE,
+            FILE_SHARE_READ_WRITE,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        );
+        if usable(handle) {
+            SetStdHandle(STD_OUTPUT_HANDLE, handle);
+            if !usable(GetStdHandle(STD_ERROR_HANDLE)) {
+                SetStdHandle(STD_ERROR_HANDLE, handle);
+            }
+        }
+    }
+}
+
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    console();
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

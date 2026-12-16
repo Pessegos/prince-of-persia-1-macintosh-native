@@ -16,6 +16,7 @@ pub mod mixer;
 pub mod music;
 pub mod occlusion;
 pub mod physics;
+pub mod preferences;
 pub mod resource;
 pub mod save;
 pub mod scenery;

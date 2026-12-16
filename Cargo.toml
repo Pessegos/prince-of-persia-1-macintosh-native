@@ -13,3 +13,6 @@ tempfile = "3"
 [features]
 default = ["desktop"]
 desktop = ["dep:sdl3"]
+
+[target."cfg(windows)".build-dependencies]
+embed-resource = "3.0.12"

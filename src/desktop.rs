@@ -5,6 +5,7 @@ use pop1mac::{
     data::GameData,
     game::Status,
     mixer::RATE,
+    preferences::Preferences,
     save::{HighScores, Options},
     screen::{HEIGHT, Screen, WIDTH},
     session::{Mode, Session},
@@ -28,7 +29,8 @@ use std::{
 
 use crate::{
     dialogs::{Files, Outcome, Pick, TITLE, choose, report},
-    menu::{Command, Menu},
+    host::{Pointer, initial_scale, keep_aspect, log, set_icon},
+    menu::{Command, Host, Menu},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -92,6 +94,7 @@ fn shorten(samples: &[f32; SAMPLES_PER_TICK]) -> [f32; SHORT_TICK] {
 pub fn launch(dir: &Path, image: Option<&Path>, smoke: bool) -> std::result::Result<(), String> {
     run(dir, image, smoke).map_err(|error| {
         let message = error.to_string();
+        log(dir, &message);
         if !smoke {
             let _ = show_simple_message_box(MessageBoxFlag::ERROR, TITLE, &message, None);
         }
@@ -159,12 +162,32 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     let sdl = sdl3::init()?;
     let video = sdl.video()?;
     let mut pump = sdl.event_pump()?;
-    let mut builder = video.window(TITLE, WIDTH as u32, HEIGHT as u32);
+    let mut prefs = if smoke {
+        Preferences::default()
+    } else {
+        Preferences::read(dir).unwrap_or_else(|e| {
+            log(dir, &e);
+            Preferences::default()
+        })
+    };
+    let scale = video
+        .get_primary_display()
+        .and_then(|display| display.get_usable_bounds())
+        .map_or(1, |bounds| initial_scale((bounds.width(), bounds.height())));
+    let mut builder = video.window(TITLE, WIDTH as u32 * scale, HEIGHT as u32 * scale);
     builder.position_centered().resizable();
     if smoke {
         builder.hidden();
     }
-    let window = builder.build()?;
+    let mut window = builder.build()?;
+    keep_aspect(&window);
+    set_icon(&window);
+    let mut host = Host::default();
+    if prefs.fullscreen && window.set_fullscreen(true).is_ok() {
+        host.fullscreen = true;
+    }
+    let mouse = sdl.mouse();
+    let mut pointer = Pointer::new();
     let mut canvas = window.into_canvas();
     canvas.set_logical_size(
         WIDTH as u32,
@@ -190,7 +213,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
         Ok(stream) => Some(stream),
         Err(e) if smoke => return Err(e),
         Err(e) => {
-            eprintln!("Audio unavailable: {e}");
+            log(dir, &format!("Audio unavailable: {e}"));
             None
         }
     };
@@ -334,9 +357,11 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                         .name
                         .extend(text.chars().filter(|c| !c.is_control()).take(available));
                 }
+                Event::MouseMotion { .. } if typing || session.prompt() => pointer.moved(),
                 Event::MouseMotion { x, y, .. } | Event::MouseButtonDown { x, y, .. }
                     if !typing && !session.prompt() =>
                 {
+                    pointer.moved();
                     let (x, y) = logical_point(canvas.window().size(), x, y);
                     let click = matches!(event, Event::MouseButtonDown { .. });
                     let was_open = menu.active();
@@ -357,7 +382,9 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     repeat: false,
                     ..
                 } => {
-                    if typing {
+                    if key == Keycode::Return && keymod.intersects(Mod::LALTMOD | Mod::RALTMOD) {
+                        action = Some(Command::FullScreen);
+                    } else if typing {
                         match key {
                             Keycode::Backspace => {
                                 session.name.pop();
@@ -431,7 +458,20 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 if let Some(stream) = &stream {
                     stream.pause()?;
                 }
-                match files.command(action, &data, &mut session, canvas.window(), &mut pump) {
+                let outcome = if action == Command::FullScreen {
+                    let fullscreen = !host.fullscreen;
+                    match canvas.window_mut().set_fullscreen(fullscreen) {
+                        Ok(()) => {
+                            host.fullscreen = fullscreen;
+                            prefs.fullscreen = fullscreen;
+                            prefs.write(dir).map(|()| Outcome::Continue)
+                        }
+                        Err(e) => Err(e.to_string()),
+                    }
+                } else {
+                    files.command(action, &data, &mut session, canvas.window(), &mut pump)
+                };
+                match outcome {
                     Ok(Outcome::Quit) => return Ok(()),
                     Ok(Outcome::ResetAudio) => {
                         if let Some(stream) = &stream {
@@ -511,6 +551,10 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 }
             }
         }
+        let needed = !focus || typing || menu.active() || session.prompt();
+        if let Some(shown) = pointer.update(needed, Instant::now()) {
+            mouse.show_cursor(shown);
+        }
         let entering = session.mode == Mode::EnterName;
         if typing != entering {
             typing = entering;
@@ -528,7 +572,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             } else {
                 session.render(&data, &mut screen);
             }
-            menu.render(&mut screen, &data.font, &session);
+            menu.render(&mut screen, &data.font, &session, &host);
             screen.rgb(&mut pixels);
             present(&mut canvas, &pixels)?;
             dirty = false;
