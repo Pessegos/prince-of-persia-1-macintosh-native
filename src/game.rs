@@ -3,6 +3,7 @@
 
 use crate::{
     actor::{Actor, Event, Role, baseline},
+    combat::Combat,
     control::{self, Controls, Input, State, column, position},
     data::{GameData, guard_bank},
     environment::Environment,
@@ -30,6 +31,7 @@ pub struct Game {
     pub number: u8,
     pub level: Level,
     pub environment: Environment,
+    pub combat: Combat,
     pub player: Actor,
     pub clock: Clock,
     pub status: Status,
@@ -56,6 +58,7 @@ impl Game {
             .ok_or("Missing level")?
             .clone();
         let environment = Environment::new(&mut level, number);
+        let combat = Combat::new(&level, number);
         let entrance = match number {
             1 => 7,
             13 => 84,
@@ -78,6 +81,7 @@ impl Game {
             number,
             level,
             environment,
+            combat,
             player,
             clock,
             status: Status::Playing,
@@ -241,6 +245,22 @@ impl Game {
         self.environment
             .tick(&mut self.level, None, None, &mut self.sounds);
         self.floating = self.floating.saturating_sub(1);
+        self.combat.exit_open = self.environment.exit_open;
+        let world = Terrain {
+            data,
+            level: &self.level,
+            guard_bank: guard_bank(self.number),
+            floating: false,
+        };
+        let was_raised = self.combat.skeleton_raised;
+        self.controls.opponent = self.combat.prepare(&world, &self.player, self.has_sword);
+        if !was_raised
+            && self.combat.skeleton_raised
+            && let Some(bones) = self.level.tile_mut(Position { room: 1, tile: 15 })
+        {
+            bones.kind = 1;
+            bones.modifier = 0;
+        }
         let p = &mut self.player;
         if self.environment.hit_slabs(
             p.room,
@@ -268,8 +288,18 @@ impl Game {
         self.physics
             .advance(&world, &mut self.player, input.shift, &mut events)?;
         let contact = physics::contact(&self.player, &world);
+        let guard_world = Terrain {
+            floating: false,
+            ..world
+        };
+        self.combat
+            .tick(&guard_world, &mut self.player, &mut events)?;
+        let guard_contact = self
+            .combat
+            .foe()
+            .and_then(|guard| physics::contact(guard, &guard_world));
         self.physics.transition(&world, &mut self.player);
-        if let Some(pos) = contact {
+        for pos in [contact, guard_contact].into_iter().flatten() {
             self.environment
                 .contact(&mut self.level, pos, &mut self.sounds);
         }

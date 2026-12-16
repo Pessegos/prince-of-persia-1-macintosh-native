@@ -1,0 +1,673 @@
+//! One active opponent at a time. Sight is evaluated before the Prince moves.
+//! Guard decisions use his new pose, then both attacks resolve together.
+
+use crate::{
+    actor::{Actor, Event, Role, baseline},
+    control::{Opponent, column, edge_distance, floor, position},
+    level::{Level, Position, ROOMS, Tile},
+    physics::{Physics, Terrain},
+    sequence::Animations,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sight {
+    Hidden,
+    Obstructed,
+    Clear,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Spawn {
+    x: i16,
+    row: i8,
+    left: bool,
+    skill: usize,
+    color: u8,
+    role: Role,
+    corpse: Option<u8>,
+}
+
+#[derive(Clone, Debug)]
+struct Duel {
+    guard: Actor,
+    spawn: Spawn,
+    physics: Physics,
+    sight: Sight,
+    recovery: u8,
+    cautious: u8,
+    parried: u8,
+}
+
+#[derive(Clone, Debug)]
+pub struct Combat {
+    number: u8,
+    rooms: [Option<Spawn>; ROOMS],
+    current: Option<Duel>,
+    error: Option<String>,
+    random: Random,
+    pub exit_open: bool,
+    pub skeleton_raised: bool,
+    rising: bool,
+}
+
+impl Combat {
+    pub fn new(level: &Level, number: u8) -> Self {
+        let rooms = std::array::from_fn(|i| {
+            let guard = level.room(i as u8 + 1)?.guard?;
+            Some(Spawn {
+                x: 72 + 14 * i16::from(guard.tile % 10),
+                row: (guard.tile / 10) as i8,
+                left: guard.direction < 0,
+                skill: if guard.skill < 12 {
+                    usize::from(guard.skill)
+                } else {
+                    3
+                },
+                color: guard.color,
+                role: Role::Guard,
+                corpse: None,
+            })
+        });
+        Self {
+            number,
+            rooms,
+            current: None,
+            error: None,
+            random: Random(0x1234_5678),
+            exit_open: false,
+            skeleton_raised: false,
+            rising: false,
+        }
+    }
+
+    pub fn foe(&self) -> Option<&Actor> {
+        self.current.as_ref().map(|duel| &duel.guard)
+    }
+
+    pub fn colour(&self) -> u8 {
+        self.current.as_ref().map_or(0, |duel| duel.spawn.color)
+    }
+
+    fn enter(&mut self, world: &Terrain<'_>, player: &Actor) -> Result<(), String> {
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|duel| duel.guard.room == player.room)
+        {
+            return Ok(());
+        }
+        let Some(slot) = usize::from(player.room)
+            .checked_sub(1)
+            .filter(|i| *i < ROOMS)
+        else {
+            return Ok(());
+        };
+        if let Some(mut duel) = self.current.take() {
+            let guard = &mut duel.guard;
+            let old = usize::from(guard.room) - 1;
+            let links = world.level.room(guard.room).ok_or("Missing guard room")?;
+            // A pursuing guard can follow across an edge, unless another
+            // living guard already occupies the destination.
+            if guard.hp > 0 && guard.sword && self.rooms[slot].is_none_or(|s| s.corpse.is_some()) {
+                let shift = if links.left == player.room && guard.x < 91 {
+                    Some((140, 0))
+                } else if links.right == player.room && guard.x >= 165 {
+                    Some((-140, 0))
+                } else if links.up == player.room && guard.row < 0 {
+                    Some((0, 3))
+                } else if links.down == player.room && guard.row >= 3 {
+                    Some((0, -3))
+                } else {
+                    None
+                };
+                if let Some((dx, rows)) = shift {
+                    guard.x += dx;
+                    guard.y += i16::from(rows) * 63;
+                    guard.row += rows;
+                    guard.room = player.room;
+                    duel.physics = Physics::default();
+                    self.rooms[slot] = None;
+                    self.current = Some(duel);
+                    return Ok(());
+                }
+            }
+            if (0..3).contains(&guard.row) {
+                self.rooms[old] = Some(Spawn {
+                    x: guard.x,
+                    row: guard.row,
+                    left: guard.left,
+                    corpse: (guard.hp == 0).then_some(match guard.frame {
+                        177 => 51,
+                        178 => 54,
+                        _ => 22,
+                    }),
+                    ..duel.spawn
+                });
+            }
+        }
+        if self.number == 3
+            && player.room == 1
+            && self.exit_open
+            && !self.skeleton_raised
+            && matches!(column(player.foot(&world.data.animations)), 2 | 3)
+            && world
+                .level
+                .tile(Position { room: 1, tile: 15 })
+                .is_some_and(|t| t.kind == 21)
+        {
+            self.rooms[slot] = Some(Spawn {
+                x: 142,
+                row: 1,
+                left: true,
+                skill: 2,
+                color: 0,
+                role: Role::Skeleton,
+                corpse: None,
+            });
+            self.skeleton_raised = true;
+            self.rising = true;
+        }
+        if let Some(spawn) = self.rooms[slot].take() {
+            let anim = &world.data.animations;
+            let hp = anim
+                .table(0x5688, 16)
+                .get(usize::from(self.number))
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(anim.table(0x5694, 12)[spawn.skill]);
+            let seq = spawn.corpse.unwrap_or(if self.rising {
+                88
+            } else if spawn.role == Role::Skeleton {
+                63
+            } else {
+                77
+            });
+            let mut guard = Actor::new(
+                spawn.role,
+                Position {
+                    room: player.room,
+                    tile: spawn.row as u8 * 10,
+                },
+                spawn.left,
+                hp,
+                anim.start(seq)?,
+            );
+            guard.x = spawn.x;
+            guard.sword = spawn.role == Role::Skeleton;
+            guard.animate(anim, false, &mut Vec::new())?;
+            guard.action = 1;
+            if spawn.corpse.is_some() {
+                // Death sequences may move during their first frame. The
+                // stored position already includes the original movement.
+                guard.x = spawn.x;
+                guard.hp = 0;
+            }
+            self.current = Some(Duel {
+                guard,
+                spawn,
+                physics: Physics::default(),
+                sight: Sight::Hidden,
+                recovery: 0,
+                cautious: 0,
+                parried: 0,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn prepare(
+        &mut self,
+        world: &Terrain<'_>,
+        player: &Actor,
+        has_sword: bool,
+    ) -> Option<Opponent> {
+        if let Err(error) = self.enter(world, player) {
+            self.error = Some(error);
+            return None;
+        }
+        let duel = self.current.as_mut()?;
+        let guard = &duel.guard;
+        duel.sight = sight(world, player, guard);
+        (has_sword && duel.sight == Sight::Clear).then(|| Opponent {
+            distance: distance(player, guard),
+            frame: guard.frame,
+        })
+    }
+
+    pub fn tick(
+        &mut self,
+        world: &Terrain<'_>,
+        player: &mut Actor,
+        events: &mut Vec<Event>,
+    ) -> Result<(), String> {
+        if let Some(error) = self.error.take() {
+            return Err(error);
+        }
+        let Some(duel) = self.current.as_mut() else {
+            return Ok(());
+        };
+        if self.rising {
+            events.push(Event::Sound(5044));
+            self.rising = false;
+        }
+        if duel.guard.hp > 0 {
+            let noise = events
+                .iter()
+                .any(|e| matches!(e, Event::Sound(5008 | 5016 | 5017 | 5023)));
+            if let Some(seq) = duel.choose(world, player, &mut self.random, noise)
+                && !matches!(duel.guard.action, 4 | 5)
+            {
+                duel.guard.select(&world.data.animations, seq)?;
+            }
+        }
+        duel.physics
+            .advance(world, &mut duel.guard, false, events)?;
+        if duel.guard.y >= 211 {
+            if duel.guard.role == Role::Skeleton
+                && world
+                    .level
+                    .room(duel.guard.room)
+                    .is_some_and(|r| r.down == 3)
+            {
+                self.rooms[2] = Some(Spawn {
+                    x: 133,
+                    row: 1,
+                    left: false,
+                    ..duel.spawn
+                });
+            }
+            self.current = None;
+            return Ok(());
+        }
+        if duel.guard.hp > 0
+            && player.hp > 0
+            && player.room == duel.guard.room
+            && player.row == duel.guard.row
+            && !matches!(player.frame, 0 | 219..=228)
+        {
+            duel.resolve(world, player, events)?;
+        }
+        Ok(())
+    }
+}
+
+fn distance(actor: &Actor, other: &Actor) -> i16 {
+    let dx = (other.x - actor.x) * actor.facing();
+    if dx >= 0 && actor.left != other.left {
+        dx + 13
+    } else {
+        dx
+    }
+}
+
+fn tile(world: &Terrain<'_>, actor: &Actor, col: i16) -> Tile {
+    position(world.level, actor.room, col, actor.row)
+        .and_then(|pos| world.level.tile(pos))
+        .unwrap_or(Tile {
+            kind: 20,
+            flags: 0,
+            modifier: 0,
+        })
+}
+
+fn sight(world: &Terrain<'_>, player: &Actor, guard: &Actor) -> Sight {
+    if player.hp == 0
+        || guard.hp == 0
+        || player.row != guard.row
+        || player.room != guard.room
+        || matches!(player.frame, 0 | 219..=228)
+    {
+        return Sight::Hidden;
+    }
+    let a = column(player.foot(&world.data.animations));
+    let b = column(guard.foot(&world.data.animations));
+    let mut result = Sight::Clear;
+    for col in a.min(b)..=a.max(b) {
+        let t = tile(world, guard, col);
+        match t.kind {
+            18 if col == a.min(b) => continue,
+            4 if col == a.max(b) => continue,
+            7 | 12 | 20 => return Sight::Hidden,
+            11 | 18 => result = Sight::Obstructed,
+            4 if t.modifier < 112 => result = Sight::Obstructed,
+            k if !floor(k) => result = Sight::Obstructed,
+            _ => {}
+        }
+    }
+    result
+}
+
+// The Macintosh generator mixes the two words, multiplies, then folds the
+// previous low word into the result. Comparisons use a roll from 0 to 255.
+#[derive(Clone, Debug)]
+struct Random(u32);
+impl Random {
+    fn roll(&mut self) -> u8 {
+        let low = self.0 as u16;
+        let mixed = (low ^ 0x569a).wrapping_add((self.0 >> 16) as u16);
+        self.0 = u32::from(mixed) * 0x6a59;
+        ((self.0 as u16).wrapping_add(low) >> 8) as u8
+    }
+}
+
+impl Duel {
+    fn chance(&self, anim: &Animations, offset: usize, rng: &mut Random) -> bool {
+        anim.table(offset, 12)[self.spawn.skill] > rng.roll()
+    }
+
+    fn choose(
+        &mut self,
+        world: &Terrain<'_>,
+        player: &Actor,
+        rng: &mut Random,
+        noise: bool,
+    ) -> Option<u8> {
+        self.recovery = self.recovery.saturating_sub(1);
+        self.cautious = self.cautious.saturating_sub(1);
+        self.parried = self.parried.saturating_sub(1);
+        if matches!(player.frame, 151 | 162) {
+            self.cautious = 14;
+        }
+        let anim = &world.data.animations;
+        let guard = &mut self.guard;
+        let dist = distance(guard, player);
+        if !guard.sword {
+            if player.hp == 0 || guard.frame != 166 {
+                return None;
+            }
+            if dist < 0 && (guard.row != player.row || dist < -8) {
+                return (noise && dist < -4).then_some(80);
+            }
+            if self.sight != Sight::Hidden {
+                guard.sword = true;
+                return Some(90);
+            }
+            return None;
+        }
+        if guard.frame < 150 || guard.frame == 166 {
+            return None;
+        }
+        let ready = matches!(guard.frame, 158 | 170 | 171);
+        if self.sight == Sight::Hidden && guard.role != Role::Skeleton {
+            if ready {
+                guard.sword = false;
+                return Some(87);
+            }
+            return None;
+        }
+        if dist < -4 {
+            return Some(60);
+        }
+        if self.sight != Sight::Clear {
+            return (guard.frame == 161).then_some(57);
+        }
+        if dist >= 12 && (102..118).contains(&player.frame) && player.action == 5 {
+            return None;
+        }
+        if dist < 12 {
+            if !ready {
+                return (guard.frame == 161).then_some(57);
+            }
+            return Some(if guard.left == player.left { 57 } else { 56 });
+        }
+        if dist >= 35 {
+            if self.recovery != 0 {
+                return None;
+            }
+            if guard.left != player.left && matches!(player.frame,7..=14|34..=43) {
+                let threshold = if player.frame < 15 { 40 } else { 50 };
+                return (dist < threshold).then(|| attack(guard.frame)).flatten();
+            }
+            let col = column(guard.foot(anim));
+            let safe = (1..=2).any(|n| floor(tile(world, guard, col + n * guard.facing()).kind));
+            return ready.then_some(if safe { 56 } else { 57 });
+        }
+        if !player.sword {
+            if self.recovery != 0 {
+                return None;
+            }
+            return if dist < 29 {
+                attack(guard.frame)
+            } else {
+                ready.then_some(56)
+            };
+        }
+        let frame = guard.frame;
+        if dist >= 29 {
+            let advance =
+                (self.spawn.skill == 0 || self.cautious == 0) && self.chance(anim, 0x56ac, rng);
+            return (advance && ready).then_some(56);
+        }
+        let parry = matches!(player.frame, 152 | 153 | 162)
+            && self.chance(anim, if self.parried > 0 { 0x56b8 } else { 0x56c4 }, rng);
+        let counter = matches!(frame, 150 | 161);
+        let strike = self.recovery == 0
+            && !matches!(player.frame, 151 | 169)
+            && self.chance(anim, if counter { 0x56d0 } else { 0x56dc }, rng);
+        if strike && let Some(sequence) = attack(frame) {
+            return Some(sequence);
+        }
+        if frame == 161 {
+            return Some(57);
+        }
+        if parry && (ready || matches!(frame, 165 | 168)) && player.frame == 152 {
+            return Some(62);
+        }
+        (parry && frame == 167).then_some(61)
+    }
+}
+
+fn attack(frame: u8) -> Option<u8> {
+    match frame {
+        157 | 158 | 165 | 170 | 171 => Some(58),
+        150 | 161 => Some(66),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Strike {
+    None,
+    Parry,
+    Hit,
+    Miss,
+}
+
+fn strike(attacker: &Actor, defender: &Actor) -> Strike {
+    if !attacker.sword {
+        return Strike::None;
+    }
+    contact(
+        attacker.frame,
+        defender.frame,
+        defender.sword,
+        distance(attacker, defender),
+    )
+}
+
+fn contact(frame: u8, opponent: u8, armed: bool, distance: i16) -> Strike {
+    if !matches!(frame, 153 | 154) {
+        return Strike::None;
+    }
+    if (0..29).contains(&distance) && matches!(opponent, 150 | 161) {
+        return Strike::Parry;
+    }
+    if frame == 153 {
+        return Strike::None;
+    }
+    let minimum = if armed { 12 } else { 8 };
+    if (minimum..29).contains(&distance) {
+        Strike::Hit
+    } else {
+        Strike::Miss
+    }
+}
+
+fn react(
+    world: &Terrain<'_>,
+    attacker: &mut Actor,
+    defender: &mut Actor,
+    events: &mut Vec<Event>,
+) -> Result<Strike, String> {
+    let outcome = strike(attacker, defender);
+    match outcome {
+        Strike::Parry => {
+            defender.frame = 161;
+            attacker.select(&world.data.animations, 69)?;
+            attacker.animate(&world.data.animations, false, events)?;
+        }
+        Strike::Miss if defender.frame != 161 => events.push(Event::Sound(5011)),
+        _ => {}
+    }
+    Ok(outcome)
+}
+
+fn hurt(world: &Terrain<'_>, actor: &mut Actor, events: &mut Vec<Event>) -> Result<(), String> {
+    let anim = &world.data.animations;
+    if !actor.sword {
+        actor.hp = 0;
+    } else if actor.role != Role::Skeleton {
+        actor.hp = actor.hp.saturating_sub(1);
+    }
+    let foot = actor.foot(anim);
+    let distance = edge_distance(foot, actor.left);
+    let col = column(foot);
+    let behind = tile(world, actor, col - actor.facing());
+    let seq = if actor.hp == 0 && behind.kind == 0 && distance >= 4 {
+        actor.x += (distance - 20) * actor.facing();
+        actor.row += 1;
+        81
+    } else {
+        actor.y = baseline(actor.row);
+        actor.vy = 0;
+        if actor.hp == 0 {
+            if actor.role == Role::Guard && actor.left {
+                if behind.kind == 4 {
+                    actor.x = 65 + 14 * (col + 1) - 10;
+                } else if tile(world, actor, col).kind == 4 {
+                    actor.x = 65 + 14 * (col - 1) - 10;
+                }
+            }
+            85
+        } else {
+            74
+        }
+    };
+    actor.select(anim, seq)?;
+    events.push(Event::Sound(if actor.role == Role::Prince {
+        5013
+    } else {
+        5012
+    }));
+    actor.animate(anim, false, events)
+}
+
+impl Duel {
+    fn resolve(
+        &mut self,
+        world: &Terrain<'_>,
+        player: &mut Actor,
+        events: &mut Vec<Event>,
+    ) -> Result<(), String> {
+        let guard_hit = react(world, &mut self.guard, player, events)?;
+        if guard_hit == Strike::Parry {
+            self.parried = 4;
+        }
+        let player_hit = react(world, player, &mut self.guard, events)?;
+        // The Prince's blow has priority when both would connect.
+        if player_hit == Strike::Hit {
+            hurt(world, &mut self.guard, events)?;
+            self.recovery = world.data.animations.table(0x56a0, 12)[self.spawn.skill];
+        } else if guard_hit == Strike::Hit {
+            hurt(world, player, events)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_closed_gate_obstructs_pursuit_but_a_wall_blocks_sight() {
+        let data = crate::data::fixture(&[15]);
+        let mut level = data.levels[1].clone();
+        let cursor = data.animations.start(7).unwrap();
+        let mut player = Actor::new(
+            Role::Prince,
+            Position { room: 1, tile: 12 },
+            false,
+            3,
+            cursor,
+        );
+        let guard = Actor::new(Role::Guard, Position { room: 1, tile: 17 }, true, 3, cursor);
+        player.frame = 15;
+        for (kind, modifier, expected) in [
+            (1, 0, Sight::Clear),
+            (0, 0, Sight::Obstructed),
+            (4, 111, Sight::Obstructed),
+            (4, 112, Sight::Clear),
+            (20, 0, Sight::Hidden),
+        ] {
+            let tile = level.tile_mut(Position { room: 1, tile: 15 }).unwrap();
+            tile.kind = kind;
+            tile.modifier = modifier;
+            let world = Terrain {
+                level: &level,
+                data: &data,
+                guard_bank: 1750,
+                floating: false,
+            };
+            assert_eq!(sight(&world, &player, &guard), expected);
+        }
+    }
+
+    #[test]
+    fn guard_positions_are_derived_from_the_tile_even_with_unused_x_bytes() {
+        let mut bytes = [0; 2304];
+        bytes[2112] = 1;
+        bytes[2136..2160].fill(30);
+        bytes[2138] = 23;
+        bytes[2162] = 255;
+        bytes[2186] = 255;
+        bytes[2234] = 7;
+        bytes[2282] = 2;
+        let level = Level::parse(&bytes).unwrap();
+        let combat = Combat::new(&level, 2);
+        let spawn = combat.rooms[2].unwrap();
+        assert_eq!((spawn.x, spawn.row, spawn.left), (114, 2, true));
+        assert_eq!((spawn.skill, spawn.color), (7, 2));
+        assert!(combat.rooms[0].is_none());
+    }
+
+    #[test]
+    fn a_parry_can_land_one_tick_before_damage() {
+        for pose in [150, 161] {
+            assert_eq!(contact(152, pose, true, 18), Strike::None);
+            assert_eq!(contact(153, pose, true, 18), Strike::Parry);
+            assert_eq!(contact(154, pose, true, 18), Strike::Parry);
+        }
+        assert_eq!(contact(153, 171, true, 18), Strike::None);
+        assert_eq!(contact(154, 171, true, 18), Strike::Hit);
+        assert_eq!(contact(155, 171, true, 18), Strike::None);
+    }
+
+    #[test]
+    fn distance_window_depends_on_the_defenders_stance() {
+        assert_eq!(contact(154, 15, false, 7), Strike::Miss);
+        assert_eq!(contact(154, 15, false, 8), Strike::Hit);
+        assert_eq!(contact(154, 171, true, 11), Strike::Miss);
+        assert_eq!(contact(154, 171, true, 12), Strike::Hit);
+        assert_eq!(contact(154, 171, true, 28), Strike::Hit);
+        assert_eq!(contact(154, 171, true, 29), Strike::Miss);
+        assert_eq!(contact(154, 150, true, -1), Strike::Miss);
+    }
+
+    #[test]
+    fn deterministic_rolls_include_the_previous_low_word() {
+        let mut rng = Random(0x1234_5678);
+        let rolls: [u8; 5] = std::array::from_fn(|_| rng.roll());
+        assert_eq!(rolls, [21, 54, 71, 11, 65]);
+    }
+}

@@ -778,6 +778,34 @@ mod tests {
     }
 
     #[test]
+    fn holding_shift_through_recovery_does_not_repeat_a_strike() {
+        let level = level(&[]);
+        let mut state = standing(&level);
+        state.sword = true;
+        state.frame = 171;
+        let mut controls = Controls {
+            opponent: Some(Opponent {
+                distance: 22,
+                frame: 171,
+            }),
+            ..Controls::default()
+        };
+        let shift = Input {
+            shift: true,
+            ..Input::default()
+        };
+        assert_eq!(controls.decide(&state, shift), Some(75));
+        state.action = 5;
+        state.frame = 155;
+        assert_eq!(controls.decide(&state, shift), None);
+        state.action = 1;
+        state.frame = 157;
+        assert_eq!(controls.decide(&state, shift), None);
+        assert_eq!(controls.decide(&state, Input::default()), None);
+        assert_eq!(controls.decide(&state, shift), Some(75));
+    }
+
+    #[test]
     fn linked_room_coordinates_and_missing_boundaries() {
         let level = level(&[(1952, 2), (1958, 3)]);
         assert_eq!(
