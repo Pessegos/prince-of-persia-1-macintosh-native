@@ -257,9 +257,12 @@ impl Trial {
                 self.timeout = Some(36);
             }
             if let Some(timer) = &mut self.timeout {
-                *timer = timer.saturating_sub(1);
+                // CODE 3 checks the result before updating the display timer.
+                // An input ends the trial now, expiry on the following step.
                 if *timer == 0 || input != Input::default() {
                     game.status = Status::ReturnToTitle;
+                } else {
+                    *timer -= 1;
                 }
             }
             return Ok(());
@@ -433,7 +436,7 @@ pub(crate) mod tests {
         let (mut trial, mut game) = Trial::begin(&data, destination(), 1).unwrap();
         game.status = Status::Dead;
         game.player.frame = 185;
-        for _ in 0..42 {
+        for _ in 0..43 {
             trial
                 .step(&data, &mut game, Input::default(), false)
                 .unwrap();

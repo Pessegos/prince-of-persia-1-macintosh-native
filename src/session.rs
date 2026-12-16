@@ -489,7 +489,7 @@ mod tests {
             session.game.status = Status::Dead;
             session.game.player.frame = 185;
             session.game.player.hp = 0;
-            for _ in 0..43 {
+            for _ in 0..44 {
                 one_step(&mut session, &data);
             }
             assert_eq!(session.mode, Mode::Cinema(Scene::Opening));
