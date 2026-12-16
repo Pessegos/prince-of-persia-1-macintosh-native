@@ -3,3 +3,8 @@ name = "pop1mac"
 version = "0.1.0"
 edition = "2024"
 publish = false
+
+[dependencies]
+dirs = "6"
+sha2 = "0.10"
+tempfile = "3"

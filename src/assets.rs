@@ -1,0 +1,200 @@
+//! Import the Mac 1.0 game into a single, reproducible local file.
+use crate::{
+    hfs,
+    resource::{self, Resources},
+};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+const NAMES: [&str; 4] = [
+    "Prince of Persia",
+    "Persia(COLOR)",
+    "Persia(LC)",
+    "Persia(BW)",
+];
+const MAGIC: &[u8] = b"POP1MAC\x01";
+// Both supported images have the same data forks and 360 resource payloads.
+// Resource attributes, map order and volume-specific headers are deliberately omitted.
+const DIGEST: &str = "665ea25abdd7904811c70fb5f1ddd6ca5ff0681528b681c07a4bfa7c054d8fd6";
+const SIZE: usize = 1_648_692;
+pub const FILE_NAME: &str = "Macintosh.pop1";
+
+pub fn data_dir() -> Result<PathBuf, String> {
+    dirs::data_local_dir()
+        .map(|p| p.join("PoP1Mac"))
+        .ok_or_else(|| "No local data directory".into())
+}
+
+fn encode(files: &[hfs::File]) -> Result<Vec<u8>, String> {
+    let parent = files
+        .iter()
+        .find(|f| f.name == NAMES[0])
+        .ok_or("Prince of Persia was not found on this disk")?
+        .parent;
+    let mut out = MAGIC.to_vec();
+    for name in NAMES {
+        let mut matches = files
+            .iter()
+            .filter(|f| f.parent == parent && f.name == name);
+        let file = matches.next().ok_or_else(|| format!("Missing {name}"))?;
+        if matches.next().is_some() || file.data.len() + file.resource.len() > SIZE {
+            return Err(format!("Unexpected file layout for {name}"));
+        }
+        let resources = resource::parse(&file.resource)?;
+        out.extend((file.data.len() as u32).to_be_bytes());
+        out.extend((resources.len() as u32).to_be_bytes());
+        out.extend(&file.data);
+        for ((kind, id), bytes) in resources {
+            out.extend(kind);
+            out.extend(id.to_be_bytes());
+            out.extend((bytes.len() as u32).to_be_bytes());
+            out.extend(bytes);
+        }
+    }
+    Ok(out)
+}
+
+fn verify(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() != SIZE || format!("{:x}", Sha256::digest(bytes)) != DIGEST {
+        return Err("The data does not match the supported Macintosh 1.0 game".into());
+    }
+    Ok(())
+}
+
+fn read(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|f| f.take(limit as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if bytes.len() > limit {
+        return Err(format!("{} is too large", path.display()));
+    }
+    Ok(bytes)
+}
+
+fn replace(dir: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let mut pending = tempfile::NamedTempFile::new_in(dir)?;
+    pending.write_all(bytes)?;
+    pending.as_file().sync_all()?;
+    pending.persist(dir.join(FILE_NAME))?;
+    Ok(())
+}
+
+pub fn import(image: &Path, dir: &Path) -> Result<(), String> {
+    let files = hfs::files(&read(image, 64 * 1024 * 1024)?)?;
+    let bytes = encode(&files)?;
+    verify(&bytes)?;
+    replace(dir, &bytes).map_err(|e| format!("{}: {e}", dir.display()))
+}
+
+pub fn load(dir: &Path) -> Result<Vec<u8>, String> {
+    let bytes = read(&dir.join(FILE_NAME), SIZE)?;
+    verify(&bytes)?;
+    Ok(bytes)
+}
+
+pub struct Forks<'a> {
+    pub data: &'a [u8],
+    pub resources: Resources<'a>,
+}
+
+impl<'a> Forks<'a> {
+    pub fn get(&self, kind: &[u8; 4], id: i16) -> Result<&'a [u8], String> {
+        self.resources
+            .get(&(*kind, id))
+            .copied()
+            .ok_or_else(|| format!("Missing {} {id}", String::from_utf8_lossy(kind)))
+    }
+
+    fn unpack(bytes: &mut &'a [u8]) -> Result<Self, String> {
+        fn take<const N: usize>(bytes: &mut &[u8]) -> Result<[u8; N], String> {
+            let mut value = [0; N];
+            bytes
+                .read_exact(&mut value)
+                .map_err(|_| "Truncated import")?;
+            Ok(value)
+        }
+        fn number(b: &mut &[u8]) -> Result<usize, String> {
+            Ok(u32::from_be_bytes(take(b)?) as usize)
+        }
+        let len = number(bytes)?;
+        let count = number(bytes)?;
+        let data = bytes.split_off(..len).ok_or("Short data fork")?;
+        let mut resources = Resources::new();
+        for _ in 0..count {
+            let kind = take(bytes)?;
+            let id = i16::from_be_bytes(take(bytes)?);
+            let len = number(bytes)?;
+            let payload = bytes.split_off(..len).ok_or("Short resource data")?;
+            resources.insert((kind, id), payload);
+        }
+        Ok(Self { data, resources })
+    }
+}
+
+pub struct Assets<'a> {
+    pub app: Forks<'a>,
+    pub color: Forks<'a>,
+    pub lc: Forks<'a>,
+    pub monochrome: Forks<'a>,
+}
+
+impl<'a> Assets<'a> {
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, String> {
+        let mut b = bytes.strip_prefix(MAGIC).ok_or("Unknown import version")?;
+        let assets = Self {
+            app: Forks::unpack(&mut b)?,
+            color: Forks::unpack(&mut b)?,
+            lc: Forks::unpack(&mut b)?,
+            monochrome: Forks::unpack(&mut b)?,
+        };
+        if !b.is_empty() {
+            return Err("Unexpected trailing data".into());
+        }
+        Ok(assets)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn keeps_an_existing_import_on_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("Jogos de ação").join("PoP1Mac");
+        replace(&dir, b"first").unwrap();
+        replace(&dir, b"second").unwrap();
+        let invalid = root.path().join("Wrong.ISO");
+        fs::write(&invalid, [0; 2048]).unwrap();
+        assert!(import(&invalid, &dir).is_err());
+        assert_eq!(fs::read(dir.join(FILE_NAME)).unwrap(), b"second");
+        assert!(load(&dir).is_err());
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn groups_forks_only_from_the_same_folder() {
+        let mut files = NAMES.map(|name| hfs::File {
+            parent: 8,
+            name: name.into(),
+            data: name.as_bytes().into(),
+            resource: crate::resource::tests::fixture(),
+        });
+        let bytes = encode(&files).unwrap();
+        let a = Assets::parse(&bytes).unwrap();
+        assert_eq!(a.color.data, b"Persia(COLOR)");
+        assert_eq!(a.app.get(b"snd ", -2).unwrap(), [1, 2, 3]);
+        assert!(verify(&bytes).is_err());
+        for len in 0..bytes.len() {
+            assert!(Assets::parse(&bytes[..len]).is_err());
+        }
+        files[2].parent = 9;
+        assert!(encode(&files).is_err());
+        files[2].parent = 8;
+        files[2].name = "persia(lc)".into();
+        assert!(encode(&files).is_err());
+    }
+}

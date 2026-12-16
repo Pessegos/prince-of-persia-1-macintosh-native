@@ -61,7 +61,7 @@ pub fn parse(fork: &[u8]) -> Result<Resources<'_>, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     pub fn fixture() -> Vec<u8> {
