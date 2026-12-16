@@ -41,6 +41,10 @@ impl Environment {
     /// Prepare a freshly parsed level. The original transforms the editor's
     /// modifiers once, before entering the first room.
     pub fn new(level: &mut Level, number: u8) -> Self {
+        Self::seeded(level, number, 0x1234_5678)
+    }
+
+    pub(crate) fn seeded(level: &mut Level, number: u8, seed: u32) -> Self {
         let mut env = Self {
             exit_open: false,
             number,
@@ -48,7 +52,7 @@ impl Environment {
             row: 3,
             active: Vec::new(),
             slabs: Vec::new(),
-            seed: 0x1234_5678,
+            seed,
             last_creak: 0,
         };
         for room in 1..=ROOMS as u8 {

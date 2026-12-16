@@ -6,7 +6,7 @@ use crate::{
     combat::Combat,
     control::{self, Controls, Input, State, column, position},
     data::{GameData, guard_bank},
-    environment::Environment,
+    environment::{self, Environment},
     level::{Level, Position},
     mixer::STOP,
     physics::{self, Physics, Terrain},
@@ -56,6 +56,9 @@ pub struct Game {
     opening_cue: u8,
     room_delay: u8,
     grab_delay: u8,
+    pending_exit: bool,
+    expired_steps: u8,
+    pub(crate) entry_seed: u32,
     floating: u16,
     starting_hp: u8,
 }
@@ -66,12 +69,38 @@ impl Game {
     }
 
     pub fn start(data: &GameData, number: u8, hp: u8, clock: Clock) -> Result<Self, String> {
+        Self::start_seeded(data, number, hp, clock, 0x1234_5678)
+    }
+
+    pub(crate) fn dispatch(
+        data: &GameData,
+        number: u8,
+        hp: u8,
+        clock: Clock,
+        seed: u32,
+    ) -> Result<Self, String> {
+        // The level dispatcher always selects a bottle before loading the
+        // next room, including on an ordinary level change or a retry.
+        let mut next = seed;
+        environment::random_step(&mut next, 14);
+        let mut game = Self::start_seeded(data, number, hp, clock, next)?;
+        game.entry_seed = seed;
+        Ok(game)
+    }
+
+    pub fn start_seeded(
+        data: &GameData,
+        number: u8,
+        hp: u8,
+        clock: Clock,
+        seed: u32,
+    ) -> Result<Self, String> {
         let mut level = data
             .levels
             .get(usize::from(number))
             .ok_or("Missing level")?
             .clone();
-        let environment = Environment::new(&mut level, number);
+        let environment = Environment::seeded(&mut level, number, seed);
         let combat = Combat::new(&level, number);
         let entrance = match number {
             1 => 7,
@@ -116,6 +145,9 @@ impl Game {
             opening_cue: if number == 1 { 2 } else { 0 },
             room_delay: 2,
             grab_delay: 0,
+            pending_exit: false,
+            expired_steps: 0,
+            entry_seed: seed,
             floating: 0,
             starting_hp: hp,
         })
@@ -124,7 +156,13 @@ impl Game {
     pub fn retry(&mut self, data: &GameData) -> Result<(), String> {
         let checkpoint = self.story.checkpoint;
         let stats = (self.kills, self.deaths);
-        *self = Self::start(data, self.number, self.starting_hp, self.clock)?;
+        *self = Self::dispatch(
+            data,
+            self.number,
+            self.starting_hp,
+            self.clock,
+            self.environment.seed,
+        )?;
         (self.kills, self.deaths) = stats;
         if let Some(hp) = checkpoint {
             self.story.retry_checkpoint(
@@ -151,8 +189,22 @@ impl Game {
     }
 
     pub fn restore(data: &GameData, save: SaveGame) -> Result<Self, String> {
+        Self::restore_seeded(data, save, 0x1234_5678)
+    }
+
+    pub(crate) fn restore_seeded(
+        data: &GameData,
+        save: SaveGame,
+        seed: u32,
+    ) -> Result<Self, String> {
         save.encode()?;
-        let mut game = Self::start(data, save.level, save.hp, Clock::from_steps(save.remaining))?;
+        let mut game = Self::dispatch(
+            data,
+            save.level,
+            save.hp,
+            Clock::from_steps(save.remaining),
+            seed,
+        )?;
         if save.checkpoint {
             game.story.retry_checkpoint(
                 save.hp,
@@ -169,13 +221,19 @@ impl Game {
 
     fn advance_level(&mut self, data: &GameData) -> Result<(), String> {
         self.clock.advance(self.number, true, self.story.frozen());
-        if self.number == 14 {
+        if matches!(self.number, 14 | 15) {
             self.status = Status::Complete;
             return Ok(());
         }
         let health = self.player.hp;
         let stats = (self.kills, self.deaths);
-        *self = Self::start(data, self.number + 1, self.player.max_hp, self.clock)?;
+        *self = Self::dispatch(
+            data,
+            self.number + 1,
+            self.player.max_hp,
+            self.clock,
+            self.environment.seed,
+        )?;
         (self.kills, self.deaths) = stats;
         if self.number == 13 {
             self.player.hp = health;
@@ -275,14 +333,22 @@ impl Game {
             }
             Some(Item::Potion(4)) => self.flipped = !self.flipped,
             Some(Item::Potion(5)) => {
-                player.hp = player.hp.saturating_sub(1);
+                let damage = if self.number == 15 {
+                    player.max_hp.saturating_sub(1)
+                } else {
+                    1
+                };
+                player.hp = player.hp.saturating_sub(damage);
                 self.sounds.extend([STOP, 5013]);
             }
-            Some(Item::Potion(6)) => self.environment.contact(
-                &mut self.level,
-                Position { room: 8, tile: 0 },
-                &mut self.sounds,
-            ),
+            Some(Item::Potion(6)) => {
+                self.sounds.push(STOP);
+                self.environment.contact(
+                    &mut self.level,
+                    Position { room: 8, tile: 0 },
+                    &mut self.sounds,
+                );
+            }
             _ => (),
         }
     }
@@ -341,6 +407,10 @@ impl Game {
         self.retry_timer.is_some_and(|t| t >= 120 || t % 12 <= 3)
     }
 
+    pub fn show_timeout(&self) -> bool {
+        (1..=24).contains(&self.expired_steps)
+    }
+
     fn after_death(
         &mut self,
         data: &GameData,
@@ -357,6 +427,9 @@ impl Game {
         };
         let mut events = Vec::new();
         if !matches!(self.player.frame, 177 | 178 | 185) {
+            if matches!(self.player.frame, 15 | 158 | 166 | 171) {
+                self.player.select(&data.animations, 71)?;
+            }
             self.physics
                 .advance(&world, &mut self.player, false, &mut events)?;
             let room = self.player.room;
@@ -545,8 +618,11 @@ impl Game {
                     13 | 15 => (),
                     _ => self.sounds.push(5041),
                 },
-                Event::NextLevel => return self.advance_level(data),
+                Event::NextLevel => self.pending_exit = true,
             }
+        }
+        if self.pending_exit && !audio_busy {
+            return self.advance_level(data);
         }
         match self.story.step(
             data,
@@ -556,7 +632,11 @@ impl Game {
             &mut self.combat,
             &mut self.sounds,
         )? {
-            Transition::Next => return self.advance_level(data),
+            Transition::Next => {
+                self.advance_level(data)?;
+                self.sounds.push(STOP);
+                return Ok(());
+            }
             Transition::Complete => self.status = Status::Complete,
             Transition::Stay => (),
         }
@@ -565,12 +645,15 @@ impl Game {
             .zip(self.combat.foe())
             .is_some_and(|((room, hp), guard)| guard.room == room && guard.hp < hp);
         self.clock.advance(self.number, true, self.story.frozen());
-        if self.player.hp == 0 {
+        if self.clock.expired() && (1..=13).contains(&self.number) {
+            self.expired_steps = self.expired_steps.saturating_add(1);
+        }
+        if self.expired_steps > 24 && self.number <= 12 {
+            self.status = Status::TimeUp;
+        } else if self.player.hp == 0 {
             self.status = Status::Dead;
             self.reset_controls();
             self.deaths = self.deaths.saturating_add(1);
-        } else if self.clock.expired() {
-            self.status = Status::TimeUp;
         }
         Ok(())
     }
@@ -580,6 +663,34 @@ impl Game {
 mod tests {
     use super::*;
     use crate::data::fixture;
+
+    #[test]
+    fn expiry_message_lasts_twenty_four_steps_before_the_cutscene() {
+        let data = fixture(&[102; 40]);
+        let mut game = Game::new(&data).unwrap();
+        game.clock = Clock::from_steps(1);
+        for _ in 0..24 {
+            game.step(&data, Input::default()).unwrap();
+            assert!(game.show_timeout());
+            assert_eq!(game.status, Status::Playing);
+        }
+        game.step(&data, Input::default()).unwrap();
+        assert!(!game.show_timeout());
+        assert_eq!(game.status, Status::TimeUp);
+    }
+
+    #[test]
+    fn the_stair_command_survives_the_final_notes_of_the_exit_cue() {
+        let data = fixture(&[102, 0xf1, 0, 0, 0]);
+        let mut game = Game::new(&data).unwrap();
+        game.number = 15;
+        for _ in 0..2 {
+            game.step_with_audio(&data, Input::default(), true).unwrap();
+            assert_eq!(game.status, Status::Playing);
+        }
+        game.step(&data, Input::default()).unwrap();
+        assert_eq!(game.status, Status::Complete);
+    }
 
     #[test]
     fn falling_accelerates_and_retry_restores_the_original_room() {

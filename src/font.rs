@@ -273,7 +273,7 @@ impl Hud {
             "Paused..."
         } else if game.show_retry_prompt() {
             "Press any key to continue"
-        } else if game.status == Status::TimeUp {
+        } else if game.show_timeout() || game.status == Status::TimeUp {
             "Time has expired!"
         } else if self.steps != 0 {
             &self.message
