@@ -81,9 +81,11 @@ pub(crate) fn player_room(
     let mut falling = Vec::new();
     for slab in env.falling_slabs() {
         let x = i16::from(slab.position.tile % 10) * 64;
+        // The Mac reads the coordinate as an unsigned byte. A slab just
+        // across the seam at -1 must not show through from the room below.
         let y = if slab.position.room == 0 {
             continue;
-        } else if slab.position.room == number && slab.y < 210 {
+        } else if slab.position.room == number && (0..210).contains(&slab.y) {
             slab.y
         } else if level
             .room(number)
@@ -92,7 +94,7 @@ pub(crate) fn player_room(
             slab.y - 189
         } else if level
             .room(number)
-            .is_some_and(|r| r.down == slab.position.room && slab.y < 18)
+            .is_some_and(|r| r.down == slab.position.room && (0..18).contains(&slab.y))
         {
             slab.y + 192
         } else {
@@ -755,6 +757,24 @@ mod tests {
         bytes[2112] = 1;
         bytes[2136..2160].fill(30);
         bytes
+    }
+
+    #[test]
+    fn a_slab_crossing_at_negative_one_does_not_flash_at_the_bottom() {
+        let mut bytes = fixture();
+        bytes[1955] = 2;
+        bytes[13] = 11;
+        let mut level = Level::parse(&bytes).unwrap();
+        let mut env = Environment::new(&mut level, 2);
+        let pos = Position { room: 1, tile: 13 };
+        env.contact(&mut level, pos, &mut vec![]);
+        for _ in 0..16 {
+            env.tick(&mut level, None, None, &mut vec![]);
+        }
+        let slab = env.falling_slabs()[0];
+        assert_eq!((slab.position.room, slab.y), (2, -1));
+        let scene = player_room(&level, 1, false, &env, None, Overlaps::default());
+        assert!(scene.middle.is_empty());
     }
 
     #[test]

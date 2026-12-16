@@ -153,17 +153,26 @@ impl Screen {
         let bank = if pose.bank == 5 { guard } else { 400 };
         let shadow = (actor.role == Role::Shadow && !reflection)
             || (actor.role == Role::Prince && game.story.merging());
+        let body = data.sprite(bank, pose.sprite).map(|s| (s, x, y, shadow));
         // A living guard holds the sword even in his idle pose.
-        if !reflection
+        let sword = if !reflection
             && (actor.sword
                 || (229..238).contains(&actor.frame)
                 || (actor.role == Role::Guard && actor.hp != 0))
             && let Some((slot, dx, dy)) = data.animations.sword(pose)
-            && let Some(sword) = data.sprite(700, slot)
         {
-            self.blit(sword, x + dx * actor.facing(), y + dy, !actor.left, clip);
-        }
-        if let Some(sprite) = data.sprite(bank, pose.sprite) {
+            data.sprite(700, slot)
+                .map(|s| (s, x + dx * actor.facing(), y + dy, false))
+        } else {
+            None
+        };
+        // The Mac sorts guard shape 8 behind its sword during recovery.
+        let layers = if matches!(actor.role, Role::Guard | Role::Skeleton) && pose.sprite == 8 {
+            [body, sword]
+        } else {
+            [sword, body]
+        };
+        for (sprite, x, y, shadow) in layers.into_iter().flatten() {
             self.paint(sprite, x, y, !actor.left, clip, shadow);
         }
     }
@@ -262,7 +271,10 @@ impl Screen {
             }
             self.draw_actor(data, game, actor, reflection);
         }
-        if game.player_hurt {
+        // The mirror leaves the Prince with one heart without drawing a
+        // wound over the leap. The shadow carries off his old health.
+        let split = game.number == 4 && shadow.is_some() && (39..=43).contains(&player.frame);
+        if game.player_hurt && !split {
             self.impact(data, game, player);
             self.palette[2] = self.palette[9];
         }

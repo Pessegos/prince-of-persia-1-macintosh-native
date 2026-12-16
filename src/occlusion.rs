@@ -3,7 +3,7 @@
 //! before the Prince's foot positions.
 
 use crate::{
-    actor::{Actor, Bounds},
+    actor::{Actor, Bounds, Role},
     control::{floor, position},
     level::Level,
     sequence::Frame,
@@ -114,6 +114,11 @@ impl Overlaps {
                     self.mark(head_row, x, overlap);
                 }
             }
+        }
+        // The final pose of a fallen guard is assigned to cell 255.
+        // His body stays in front as the Prince walks past.
+        if actor.frame == 185 && matches!(actor.role, Role::Guard | Role::Skeleton) {
+            return 255;
         }
         let shift = i16::from(airborne || (135..=148).contains(&actor.frame));
         if actor.action == 1 {
@@ -271,6 +276,18 @@ mod tests {
             false,
         );
         assert_eq!((shadow.left, shadow.right), (272, 640));
+    }
+
+    #[test]
+    fn the_prince_walks_behind_a_fallen_guard() {
+        let data = crate::data::fixture(&[15]);
+        let mut actor = crate::game::Game::new(&data).unwrap().player;
+        let frame = actor.pose(&data.animations).unwrap();
+        let mut overlaps = Overlaps::default();
+        let prince = overlaps.actor(&actor, BOUNDS, frame);
+        actor.role = Role::Guard;
+        actor.frame = 185;
+        assert!(overlaps.actor(&actor, BOUNDS, frame) > prince);
     }
 
     #[test]
