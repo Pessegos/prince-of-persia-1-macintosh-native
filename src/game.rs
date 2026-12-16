@@ -585,7 +585,7 @@ impl Game {
         };
         let was_raised = self.combat.skeleton_raised;
         self.controls.opponent = self.combat.prepare(&world, &self.player, self.has_sword);
-        if self.number == 0 && self.player.sword && self.kills == 0 {
+        if self.number == 0 && self.player.sword && (self.kills == 0 || self.combat.lethal_hit) {
             input = self.combat.demo_input(&world, &self.player);
         }
         if let Some(opponent) = self.story.opponent(&self.player) {

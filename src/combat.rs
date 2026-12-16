@@ -315,7 +315,13 @@ impl Combat {
         let duel = self.current.as_mut()?;
         duel.player_was_armed = player.sword;
         let guard = &duel.guard;
-        duel.sight = sight(world, player, guard);
+        // CODE 3, $1924 checks the alive flag before $4d5c notices
+        // the guard's last injury. Both demo fighters can still roll.
+        duel.sight = if self.lethal_hit && player.hp > 0 {
+            line_of_sight(world, player, guard)
+        } else {
+            sight(world, player, guard)
+        };
         // CODE 4, $0d24. A loose floor obstructs sight but still permits
         // footwork when the Prince is standing on it with his sword out.
         let loose = player.sword
@@ -331,7 +337,7 @@ impl Combat {
     /// decisions on this step, including the demo's computer player.
     pub(crate) fn prepare_after_death(&mut self, world: &Terrain<'_>, player: &Actor, first: bool) {
         if let Some(duel) = self.current.as_mut() {
-            duel.sight = if first {
+            duel.sight = if first && (duel.guard.hp > 0 || self.lethal_hit) {
                 line_of_sight(world, player, &duel.guard)
             } else {
                 Sight::Hidden
@@ -363,9 +369,10 @@ impl Combat {
             events.push(Event::Sound(5044));
             self.rising = false;
         }
-        if duel.guard.hp > 0
+        if (duel.guard.hp > 0 || self.defeated)
             && (duel.guard.sword || self.jaffar_delay == 0)
             && let Some(seq) = duel.choose(world, player, &mut self.random, alerts_guard(events))
+            && duel.guard.hp > 0
             && !matches!(duel.guard.action, 4 | 5)
         {
             duel.guard.select(&world.data.animations, seq)?;
@@ -486,17 +493,14 @@ fn guard_chomper(level: &Level, guard: &Actor, foot_col: i16, bounds: Bounds) ->
 }
 
 fn sight(world: &Terrain<'_>, player: &Actor, guard: &Actor) -> Sight {
-    if player.hp == 0 {
+    if player.hp == 0 || guard.hp == 0 {
         return Sight::Hidden;
     }
     line_of_sight(world, player, guard)
 }
 
 fn line_of_sight(world: &Terrain<'_>, player: &Actor, guard: &Actor) -> Sight {
-    if guard.hp == 0
-        || player.row != guard.row
-        || player.room != guard.room
-        || matches!(player.frame, 0 | 219..=228)
+    if player.row != guard.row || player.room != guard.room || matches!(player.frame, 0 | 219..=228)
     {
         return Sight::Hidden;
     }
@@ -998,6 +1002,40 @@ mod tests {
             duel.choose(&world, &player, &mut combat.random, false),
             Some(58)
         );
+    }
+
+    #[test]
+    fn both_demo_fighters_decide_once_after_the_last_guard_hit() {
+        let data = crate::data::fixture(&[180]);
+        let world = Terrain {
+            data: &data,
+            level: &data.levels[1],
+            guard_bank: 1750,
+            floating: false,
+        };
+        let cursor = data.animations.start(7).unwrap();
+        let pos = Position { room: 1, tile: 12 };
+        let mut player = Actor::new(Role::Prince, pos, true, 3, cursor);
+        player.sword = true;
+        player.x = 106;
+        player.frame = 154;
+        let mut guard = Actor::new(Role::Guard, pos, false, 0, cursor);
+        guard.sword = true;
+        guard.x = 95;
+        guard.frame = 179;
+        let mut combat = Combat::new(world.level, 0);
+        combat.current = Some(Duel::shadow(guard));
+        combat.lethal_hit = true;
+        let mut expected = combat.random.clone();
+        expected.roll();
+        expected.roll();
+        assert!(combat.prepare(&world, &player, true).is_some());
+        combat.demo_input(&world, &player);
+        player.frame = 155;
+        combat.tick(&world, &mut player, &mut vec![]).unwrap();
+        assert_eq!(combat.random.0, expected.0);
+        assert_eq!(combat.foe().unwrap().frame, 180);
+        assert!(combat.prepare(&world, &player, true).is_none());
     }
 
     #[test]
