@@ -248,6 +248,16 @@ impl Environment {
         }
     }
 
+    fn plate_sound(&self, pos: Position, sounds: &mut Vec<i16>) {
+        if !self
+            .active
+            .iter()
+            .any(|&(p, m)| p == pos && matches!(m, Motion::Plate(2..)))
+        {
+            sounds.push(5003);
+        }
+    }
+
     /// Contact after movement. This also lets a guard operate a plate.
     pub fn contact(&mut self, level: &mut Level, pos: Position, sounds: &mut Vec<i16>) {
         let Some(tile) = level.tile_mut(pos) else {
@@ -255,13 +265,7 @@ impl Environment {
         };
         match tile.kind {
             6 | 15 => {
-                if !self
-                    .active
-                    .iter()
-                    .any(|&(p, m)| p == pos && matches!(m, Motion::Plate(2..)))
-                {
-                    sounds.push(5003);
-                }
+                self.plate_sound(pos, sounds);
                 self.press_plate(level, pos);
             }
             11 if tile.flags & 0x20 == 0 && (tile.modifier == 0 || tile.modifier >= 128) => {
@@ -273,11 +277,12 @@ impl Environment {
     }
 
     /// A body left on a plate holds its target open or closed permanently.
-    pub fn hold_plate(&mut self, level: &mut Level, pos: Position) {
+    pub fn hold_plate(&mut self, level: &mut Level, pos: Position, sounds: &mut Vec<i16>) {
         if let Some(tile) = level.tile_mut(pos).filter(|t| matches!(t.kind, 6 | 15)) {
+            self.plate_sound(pos, sounds);
             let source = if tile.kind == 15 { 14 } else { 6 };
             let event = tile.modifier;
-            tile.kind = 1;
+            tile.kind = if source == 14 { 1 } else { 5 };
             self.trigger(level, event, source);
         }
     }
@@ -828,6 +833,28 @@ mod tests {
         retry.creak(&mut sounds);
         assert_ne!(sounds[0], sounds[2]);
         assert_eq!(retry.last_creak, sounds[2]);
+    }
+
+    #[test]
+    fn a_body_landing_on_a_plate_clicks_only_if_it_was_released() {
+        for kind in [6, 15] {
+            for previously_pressed in [false, true] {
+                let mut level = Level::parse(&fixture()).unwrap();
+                let mut env = Environment::new(&mut level, 8);
+                level.tile_mut(PLATE).unwrap().kind = kind;
+                let mut sounds = vec![];
+                if previously_pressed {
+                    env.contact(&mut level, PLATE, &mut sounds);
+                }
+                env.hold_plate(&mut level, PLATE, &mut sounds);
+                env.hold_plate(&mut level, PLATE, &mut sounds);
+                assert_eq!(sounds, [5003]);
+                assert_eq!(
+                    level.tile(PLATE).unwrap().kind,
+                    if kind == 6 { 5 } else { 1 }
+                );
+            }
+        }
     }
 
     #[test]

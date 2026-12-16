@@ -524,7 +524,8 @@ impl Game {
         self.combat.tick(&world, &mut self.player, &mut events)?;
         self.combat.sync(&mut self.environment);
         if let Some(pos) = physics::contact(&self.player, &world) {
-            self.environment.hold_plate(&mut self.level, pos);
+            self.environment
+                .hold_plate(&mut self.level, pos, &mut self.sounds);
         }
         for event in events {
             match event {
@@ -639,7 +640,8 @@ impl Game {
                 events.push(Event::Noise);
             }
             if self.player.hp == 0 {
-                self.environment.hold_plate(&mut self.level, pos);
+                self.environment
+                    .hold_plate(&mut self.level, pos, &mut self.sounds);
             }
             self.environment
                 .contact(&mut self.level, pos, &mut self.sounds);
@@ -696,7 +698,8 @@ impl Game {
         if self.combat.foe().is_some_and(|foe| foe.hp == 0)
             && let Some(pos) = guard_contact
         {
-            self.environment.hold_plate(&mut self.level, pos);
+            self.environment
+                .hold_plate(&mut self.level, pos, &mut self.sounds);
         }
         if let Some(pos) = guard_contact {
             self.environment
