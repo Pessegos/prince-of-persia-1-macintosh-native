@@ -368,7 +368,15 @@ impl Session {
                         let time = format!("{:>2}:{:02}", score.minutes, score.seconds);
                         let time_x = 495 - data.font.width(&time);
                         let y = 190 + i as i16 * 20;
-                        data.font.draw_clipped(screen, 145, y, &score.name, 0, clip);
+                        // Keep a space before the time. A long row can use
+                        // the left margin without shifting the other names.
+                        let name_clip = crate::occlusion::Clip {
+                            right: clip.right.min(time_x - 4),
+                            ..clip
+                        };
+                        let name_x = (time_x - 4 - data.font.width(&score.name)).clamp(32, 145);
+                        data.font
+                            .draw_clipped(screen, name_x, y, &score.name, 0, name_clip);
                         data.font.draw_clipped(screen, time_x, y, &time, 0, clip);
                     }
                 }
@@ -423,10 +431,20 @@ impl Session {
         font.center(screen, 172, "Please enter your name", 1);
         font.center(screen, 189, "for the historical record:", 1);
         panel(screen, 172, 195, 296, 21);
-        font.draw(screen, 177, 211, &self.name, 1);
+        // Text input appends at the end. Scroll the field with the caret
+        // without changing the name stored in the score record.
+        let field = crate::occlusion::Clip {
+            left: 177,
+            top: 196,
+            right: 463,
+            bottom: 215,
+        };
+        let width = font.width(&self.name);
+        let start = field.left.min(field.right - width);
+        font.draw_clipped(screen, start, 211, &self.name, 1, field);
         screen.fill(
             Fill {
-                x: 177 + font.width(&self.name),
+                x: start + width,
                 y: 198,
                 width: 1,
                 height: 15,
@@ -593,6 +611,48 @@ mod tests {
             .count();
         data.animations = crate::sequence::Animations::parse(&globals, &vec![0; 2 * runs]).unwrap();
         data
+    }
+
+    #[test]
+    fn a_wide_name_scrolls_in_the_field_and_stops_before_the_time() {
+        let mut data = victory_data();
+        // A 16-pixel solid bar in the registered symbol slot. Other
+        // characters advance ten pixels without drawing any ink.
+        let strike = [
+            0x9000u16, 93, 93, 16, 0, 0, 16, 1, 9, 1, 0, 0, 1, 0xffff, 0, 16, 16, 16, 10,
+        ];
+        data.font = crate::font::Font::decode(strike.map(u16::to_be_bytes).as_flattened()).unwrap();
+        let mut session = Session::new(&data, HighScores::default()).unwrap();
+        session.set_mode(Mode::Cinema(Scene::Victory));
+        session.skip(&data).unwrap();
+        for _ in 0..3000 {
+            session.tick(&data, Input::default()).unwrap();
+            if session.mode == Mode::EnterName {
+                break;
+            }
+        }
+        assert_eq!(session.mode, Mode::EnterName);
+        session.name = "®".repeat(20);
+        let mut screen = Screen::new(data.palette);
+        session.render(&data, &mut screen);
+        let field = &screen.pixels[210 * 640..211 * 640];
+        assert_eq!(field[173..177], [0; 4]);
+        assert_eq!(field[177..464], [1; 287]);
+        assert_eq!(field[464..467], [0; 3]);
+        assert_eq!(screen.pixels[198 * 640 + 463], 1);
+
+        assert!(session.scores.insert(session.score().unwrap()).unwrap());
+        session.name = "®".into();
+        assert!(session.scores.insert(session.score().unwrap()).unwrap());
+        session.resume_victory();
+        session.render(&data, &mut screen);
+        assert_eq!(session.scores.visible()[0].name, "®".repeat(20));
+        let row = &screen.pixels[189 * 640..190 * 640];
+        assert_eq!(row[121..441], [0; 320]);
+        assert_eq!(row[441..495], [16; 54]);
+        let next = &screen.pixels[209 * 640..210 * 640];
+        assert_eq!(next[121..145], [16; 24]);
+        assert_eq!(next[145..161], [0; 16]);
     }
 
     #[test]

@@ -114,6 +114,12 @@ impl Font {
                 '‘' | '’' => '\'',
                 '“' | '”' => '"',
                 '–' | '—' => '-',
+                '\u{a0}' => ' ',
+                // FONT 25616 puts these three symbols in ASCII slots.
+                // The high Mac Roman slots themselves have no ink.
+                '•' => '@',
+                '®' => ']',
+                '©' => '^',
                 c if c.is_ascii_graphic() || c == ' ' => c.to_ascii_uppercase(),
                 _ => '?',
             };
@@ -320,6 +326,23 @@ mod tests {
         }
         bytes.extend([0, 4, 255, 255, 1, 2]);
         bytes
+    }
+
+    #[test]
+    fn mac_roman_symbols_use_the_games_custom_slots() {
+        let font = Font {
+            glyphs: (0..256)
+                .map(|start| Glyph {
+                    start,
+                    ..Glyph::default()
+                })
+                .collect(),
+            ..Font::default()
+        };
+        for (c, slot) in [('•', '@'), ('®', ']'), ('©', '^'), ('\u{a0}', ' ')] {
+            assert_eq!(font.glyph(c).start, slot as usize);
+            assert_eq!(font.glyph(slot).start, slot as usize);
+        }
     }
 
     #[test]
