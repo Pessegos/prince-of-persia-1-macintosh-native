@@ -174,6 +174,7 @@ pub struct Cinema {
     music_ticks: u16,
     queued: Option<i16>,
     scores: bool,
+    name_prompt: bool,
     princess: Option<Performer>,
     visitor: Option<Performer>,
     flame: usize,
@@ -200,6 +201,7 @@ impl Cinema {
             music_ticks: 0,
             queued: None,
             scores: false,
+            name_prompt: false,
             princess: None,
             visitor: None,
             flame: 0,
@@ -212,6 +214,10 @@ impl Cinema {
 
     pub fn enable_scores(&mut self, display: bool) {
         self.scores = display;
+    }
+
+    pub(crate) fn take_name_prompt(&mut self) -> bool {
+        std::mem::take(&mut self.name_prompt)
     }
 
     /// The caller supplies the six saved names and times over this card.
@@ -597,7 +603,12 @@ impl Cinema {
                 self.picture(Scores, Cut);
                 2
             }
-            12 => 1,
+            // CODE 3 $26c2 opens the modal over the existing table.
+            // The following cue redraws it with the new entry.
+            12 => {
+                self.name_prompt = true;
+                1
+            }
             13 => 90,
             14 => {
                 self.picture(Sky, Cut);

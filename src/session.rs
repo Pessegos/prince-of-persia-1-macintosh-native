@@ -9,7 +9,8 @@ use crate::{
     graphics::ColourCycle,
     mixer::Mixer,
     save::{HighScores, SaveGame, Score},
-    screen::Screen,
+    scenery::Fill,
+    screen::{FULL, Screen},
     timing::{Clock, Pacer},
     trial::Trial,
 };
@@ -22,6 +23,9 @@ pub enum Mode {
     EnterName,
 }
 
+// Centres of the buttons in the name dialog, widened for the game font.
+const NAME_BUTTONS: [(i16, &str, bool); 2] = [(242, "Cancel", false), (392, "OK", true)];
+
 pub struct Session {
     pub game: Game,
     pub mode: Mode,
@@ -33,6 +37,7 @@ pub struct Session {
     pub music: bool,
     pub scores: HighScores,
     pub name: String,
+    defeat_time: u32,
     cinema: Cinema,
     demo: Demo,
     pacer: Pacer,
@@ -62,6 +67,7 @@ impl Session {
             music: true,
             scores,
             name: String::new(),
+            defeat_time: 0,
             cinema,
             demo: Demo::default(),
             pacer: Pacer::default(),
@@ -92,7 +98,7 @@ impl Session {
 
     fn seed(&self) -> u32 {
         match self.mode {
-            Mode::Cinema(_) => self.cinema.seed,
+            Mode::Cinema(_) | Mode::EnterName => self.cinema.seed,
             _ => self.game.environment.seed,
         }
     }
@@ -102,7 +108,7 @@ impl Session {
             Mode::Cinema(Scene::Interlude { .. }) => self.game.entry_seed,
             _ => self.seed(),
         };
-        if matches!(self.mode, Mode::Cinema(_)) {
+        if matches!(self.mode, Mode::Cinema(_) | Mode::EnterName) {
             self.colours = self.cinema.colours;
         }
         self.mode = mode;
@@ -114,7 +120,10 @@ impl Session {
             self.cinema = Cinema::start(scene);
             self.cinema.seed = seed;
             self.cinema.colours = self.colours;
-            self.cinema.enable_scores(!self.scores.visible().is_empty());
+            self.cinema.enable_scores(match scene {
+                Scene::Victory => self.scores.qualifies(self.game.clock.steps()),
+                _ => !self.scores.visible().is_empty(),
+            });
         }
     }
 
@@ -132,6 +141,7 @@ impl Session {
             self.seed(),
         )?);
         self.trial = None;
+        self.defeat_time = 0;
         self.hud.enter(&self.game);
         self.saved = false;
         self.set_mode(Mode::Playing);
@@ -148,6 +158,7 @@ impl Session {
             self.trial = Some(trial);
             self.game.replace(game);
         }
+        self.defeat_time = 0;
         self.hud.enter(&self.game);
         self.saved = true;
         self.set_mode(Mode::Playing);
@@ -194,26 +205,40 @@ impl Session {
         match self.mode {
             Mode::Cinema(Scene::Opening) | Mode::Demo => self.new_game(data)?,
             Mode::Cinema(Scene::Interlude { .. }) => self.finish_interlude(data)?,
-            Mode::Cinema(Scene::Victory) => self.finish(),
             Mode::Cinema(Scene::TimeUp) => self.title(),
             _ => (),
         }
         Ok(())
     }
 
-    fn finish(&mut self) {
-        if self.scores.qualifies(self.game.clock.steps()) {
+    /// Keep the victory scene and its music in place across the modal dialog.
+    pub fn resume_victory(&mut self) {
+        if self.mode == Mode::EnterName {
             self.name.clear();
-            self.set_mode(Mode::EnterName);
-        } else {
-            self.title();
+            self.mode = Mode::Cinema(Scene::Victory);
         }
+    }
+
+    /// Return true for OK and false for Cancel.
+    pub fn name_button(&self, x: i16, y: i16) -> Option<bool> {
+        if self.mode != Mode::EnterName || !(226..246).contains(&y) {
+            return None;
+        }
+        NAME_BUTTONS.into_iter().find_map(|(centre, _, submit)| {
+            (centre - 36..centre + 36).contains(&x).then_some(submit)
+        })
     }
 
     pub fn score(&self) -> Result<Score, String> {
         let mut save = self.game.snapshot();
         save.hp = self.game.player.max_hp;
-        Score::new(self.name.trim(), &save, self.sounds, self.music)
+        Score::at(
+            self.name.trim(),
+            &save,
+            self.sounds,
+            self.music,
+            self.defeat_time,
+        )
     }
 
     /// Advance one TickCount tick. Return true when the picture changes.
@@ -226,7 +251,10 @@ impl Session {
             for sound in self.cinema.sounds.drain(..) {
                 self.mixer.play(data, sound);
             }
-            if done {
+            if self.cinema.take_name_prompt() {
+                self.name.clear();
+                self.mode = Mode::EnterName;
+            } else if done {
                 match scene {
                     Scene::Opening => {
                         self.game.replace(Game::start_seeded(
@@ -240,8 +268,7 @@ impl Session {
                         self.set_mode(Mode::Demo);
                     }
                     Scene::Interlude { .. } => self.finish_interlude(data)?,
-                    Scene::TimeUp => self.title(),
-                    Scene::Victory => self.finish(),
+                    Scene::TimeUp | Scene::Victory => self.title(),
                 }
             }
             return Ok(true);
@@ -287,6 +314,12 @@ impl Session {
         let previous = self.game.number;
         self.game.step_with_audio(data, input, self.mixer.busy())?;
         self.mixer.trigger(data, &self.game.sounds);
+        if self.game.number == 13 && self.game.combat.defeated {
+            // CODE 3 $565e freezes the clock, requests the time display
+            // and stamps the record when Jaffar's defeat is announced.
+            self.defeat_time = Score::timestamp();
+            self.hud.show_time(&self.game);
+        }
         self.hud.step(&self.game);
         match self.game.status {
             Status::Complete => self.set_mode(Mode::Cinema(Scene::Victory)),
@@ -316,7 +349,7 @@ impl Session {
 
     pub fn render(&self, data: &GameData, screen: &mut Screen) {
         match self.mode {
-            Mode::Cinema(_) => {
+            Mode::Cinema(_) | Mode::EnterName => {
                 self.cinema.render(data, screen);
                 if self.cinema.show_scores() {
                     for (i, score) in self.scores.visible().iter().enumerate() {
@@ -326,6 +359,9 @@ impl Session {
                         data.font
                             .draw(screen, 495 - data.font.width(&time), y, &time, 0);
                     }
+                }
+                if self.mode == Mode::EnterName {
+                    self.draw_name_dialog(data, screen);
                 }
             }
             Mode::Demo => {
@@ -341,12 +377,57 @@ impl Session {
                     self.hud.render(screen, data, &self.game, self.paused);
                 }
             }
-            Mode::EnterName => {
-                screen.palette = data.palette;
-                screen.pixels.fill(1);
-                data.font.center(screen, 182, "Enter your name", 0);
-                data.font.center(screen, 212, &format!("{}_", self.name), 0);
+        }
+    }
+
+    fn draw_name_dialog(&self, data: &GameData, screen: &mut Screen) {
+        // DLOG 1002 and DITL 2002. Reflow the system text for FONT 25616.
+        let panel = |screen: &mut Screen, x, y, width, height| {
+            screen.fill(
+                Fill {
+                    x,
+                    y,
+                    width,
+                    height,
+                    colour: 1,
+                },
+                FULL,
+            );
+            screen.fill(
+                Fill {
+                    x: x + 1,
+                    y: y + 1,
+                    width: width - 2,
+                    height: height - 2,
+                    colour: 0,
+                },
+                FULL,
+            );
+        };
+        panel(screen, 150, 133, 340, 134);
+        panel(screen, 152, 135, 336, 130);
+        let font = &data.font;
+        font.center(screen, 155, "Hail, Prince!", 1);
+        font.center(screen, 172, "Please enter your name", 1);
+        font.center(screen, 189, "for the historical record:", 1);
+        panel(screen, 172, 195, 296, 21);
+        font.draw(screen, 177, 211, &self.name, 1);
+        screen.fill(
+            Fill {
+                x: 177 + font.width(&self.name),
+                y: 198,
+                width: 1,
+                height: 15,
+                colour: 1,
+            },
+            FULL,
+        );
+        for (x, label, submit) in NAME_BUTTONS {
+            if submit {
+                panel(screen, x - 39, 223, 78, 26);
             }
+            panel(screen, x - 36, 226, 72, 20);
+            font.draw(screen, x - font.width(label) / 2, 242, label, 1);
         }
     }
 }
@@ -355,6 +436,86 @@ impl Session {
 mod tests {
     use super::*;
     use crate::data::fixture;
+
+    fn victory_data() -> GameData {
+        let mut data = fixture(&[1; 128]);
+        let mut globals = data.animations.table(0x69e8, 0x69e8).to_vec();
+        // All of the chamber actors can use the same stationary sequence.
+        let sequences = globals.len() - 0x74;
+        globals[sequences..].fill(1);
+        let runs = globals
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .filter(|w| **w == [0, 0])
+            .count();
+        data.animations = crate::sequence::Animations::parse(&globals, &vec![0; 2 * runs]).unwrap();
+        data
+    }
+
+    #[test]
+    fn a_first_victory_interrupts_the_score_card_once_and_resumes_after_ok_or_cancel() {
+        let data = victory_data();
+        for submit in [false, true] {
+            let mut session = Session::new(&data, HighScores::default()).unwrap();
+            session.defeat_time = 3_900_000_000;
+            session.set_mode(Mode::Cinema(Scene::Victory));
+            session.skip(&data).unwrap();
+            assert_eq!(session.mode, Mode::Cinema(Scene::Victory));
+            for _ in 0..3000 {
+                session.tick(&data, Input::default()).unwrap();
+                if session.mode == Mode::EnterName {
+                    break;
+                }
+            }
+            assert_eq!(session.mode, Mode::EnterName);
+            assert!(session.cinema.show_scores());
+            assert_eq!(session.name_button(242, 236), Some(false));
+            assert_eq!(session.name_button(392, 236), Some(true));
+            assert_eq!(session.name_button(320, 236), None);
+            assert!(!session.tick(&data, Input::default()).unwrap());
+
+            session.name = "Príncipe".into();
+            if submit {
+                let score = session.score().unwrap();
+                assert_eq!(score.timestamp, session.defeat_time);
+                assert!(session.scores.insert(score).unwrap());
+            }
+            session.resume_victory();
+            assert_eq!(session.name_button(392, 236), None);
+            assert!(session.cinema.show_scores());
+            assert!(session.name.is_empty());
+            for _ in 0..1500 {
+                session.tick(&data, Input::default()).unwrap();
+                assert_ne!(session.mode, Mode::EnterName);
+                if session.mode == Mode::Cinema(Scene::Opening) {
+                    break;
+                }
+            }
+            assert_eq!(session.mode, Mode::Cinema(Scene::Opening));
+            assert_eq!(session.scores.visible().len(), usize::from(submit));
+        }
+    }
+
+    #[test]
+    fn a_tie_for_sixth_skips_the_victory_card_and_name_dialog() {
+        let data = victory_data();
+        let mut session = Session::new(&data, HighScores::default()).unwrap();
+        let score = Score::new("Prince", &session.game.snapshot(), true, true).unwrap();
+        for _ in 0..6 {
+            assert!(session.scores.insert(score.clone()).unwrap());
+        }
+        session.set_mode(Mode::Cinema(Scene::Victory));
+        for _ in 0..3500 {
+            session.tick(&data, Input::default()).unwrap();
+            assert!(!session.cinema.show_scores());
+            assert_ne!(session.mode, Mode::EnterName);
+            if session.mode == Mode::Cinema(Scene::Opening) {
+                break;
+            }
+        }
+        assert_eq!(session.mode, Mode::Cinema(Scene::Opening));
+    }
 
     #[test]
     fn skipping_the_opening_starts_a_fresh_game_and_pause_freezes_both_clocks() {

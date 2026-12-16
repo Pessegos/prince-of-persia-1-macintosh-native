@@ -192,6 +192,18 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     ..
                 } => focus = true,
                 Event::Window { .. } => (),
+                Event::MouseButtonDown { x, y, .. } if typing => {
+                    let (x, y) = logical_point(canvas.window().size(), x, y);
+                    match session.name_button(x, y) {
+                        Some(false) => session.resume_victory(),
+                        Some(true) => {
+                            if let Err(e) = submit_score(&mut session, dir) {
+                                report(canvas.window(), &e);
+                            }
+                        }
+                        None => (),
+                    }
+                }
                 Event::MouseButtonDown { .. }
                 | Event::KeyDown {
                     keycode: Some(Keycode::Return | Keycode::KpEnter),
@@ -241,7 +253,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                             Keycode::Backspace => {
                                 session.name.pop();
                             }
-                            Keycode::Escape => session.title(),
+                            Keycode::Escape => session.resume_victory(),
                             Keycode::Return | Keycode::KpEnter => {
                                 if let Err(e) = submit_score(&mut session, dir) {
                                     report(canvas.window(), &e);
@@ -401,11 +413,11 @@ fn ticks(start: Instant) -> u64 {
 
 fn submit_score(session: &mut Session, dir: &Path) -> std::result::Result<(), String> {
     let mut updated = session.scores.clone();
-    if updated.insert(session.score()?)? {
+    if !session.name.trim().is_empty() && updated.insert(session.score()?)? {
         updated.write(&dir.join("HIGH"))?;
         session.scores = updated;
     }
-    session.title();
+    session.resume_victory();
     Ok(())
 }
 

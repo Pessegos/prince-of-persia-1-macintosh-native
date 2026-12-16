@@ -168,16 +168,30 @@ fn time_left(remaining: u16) -> (u8, u8) {
 }
 
 impl Score {
+    /// Macintosh system time is stored in whole seconds since 1904.
+    pub(crate) fn timestamp() -> u32 {
+        let seconds = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        (seconds + 2_082_844_800) as u32
+    }
+
     pub fn new(name: &str, game: &SaveGame, sounds: bool, music: bool) -> Result<Self, String> {
+        Self::at(name, game, sounds, music, Self::timestamp())
+    }
+
+    pub(crate) fn at(
+        name: &str,
+        game: &SaveGame,
+        sounds: bool,
+        music: bool,
+        timestamp: u32,
+    ) -> Result<Self, String> {
         if game.remaining > HOUR {
             return Err("Invalid time remaining".into());
         }
         let (minutes, seconds) = time_left(game.remaining);
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
-            + 2_082_844_800;
         let score = Self {
             name: name.chars().take(NAME_LIMIT).collect(),
             minutes,
@@ -187,7 +201,7 @@ impl Score {
             hp: game.hp,
             kills: game.kills as u8,
             deaths: game.deaths as u8,
-            timestamp: timestamp as u32,
+            timestamp,
         };
         score.validate()?;
         Ok(score)
