@@ -12,6 +12,9 @@ pub struct Preferences {
     pub fullscreen: bool,
     /// The manual challenge between the first and second levels.
     pub challenge: bool,
+    pub muted: bool,
+    /// Master, music and sound volumes in percent of the recorded level.
+    pub volumes: [u8; 3],
     /// Lines this version does not know, kept for a later one.
     other: Vec<(String, String)>,
 }
@@ -21,6 +24,8 @@ impl Default for Preferences {
         Self {
             fullscreen: false,
             challenge: true,
+            muted: false,
+            volumes: [100; 3],
             other: Vec::new(),
         }
     }
@@ -44,6 +49,19 @@ impl Preferences {
             match key {
                 "fullscreen" => flag(&mut prefs.fullscreen),
                 "manual challenge" => flag(&mut prefs.challenge),
+                "muted" => flag(&mut prefs.muted),
+                "volume" | "music volume" | "sound volume" => {
+                    let slot = match key {
+                        "volume" => 0,
+                        "music volume" => 1,
+                        _ => 2,
+                    };
+                    if let Ok(level) = value.parse::<u8>()
+                        && level <= 100
+                    {
+                        prefs.volumes[slot] = level;
+                    }
+                }
                 "" => (),
                 _ if !prefs.other.iter().any(|(k, _)| k == key) => {
                     prefs.other.push((key.into(), value.into()));
@@ -56,15 +74,27 @@ impl Preferences {
 
     pub fn text(&self) -> String {
         let flag = |on: bool| if on { "on" } else { "off" };
+        let [volume, music, sound] = self.volumes;
         let mut text = format!(
-            "fullscreen = {}\nmanual challenge = {}\n",
+            "fullscreen = {}\nmanual challenge = {}\nmuted = {}\nvolume = {volume}\nmusic volume = {music}\nsound volume = {sound}\n",
             flag(self.fullscreen),
-            flag(self.challenge)
+            flag(self.challenge),
+            flag(self.muted),
         );
         for (key, value) in &self.other {
             text += &format!("{key} = {value}\n");
         }
         text
+    }
+
+    /// The Mac has one channel: whichever of music and effects is playing
+    /// takes its own volume.
+    pub fn gain(&self, music: bool) -> f32 {
+        if self.muted {
+            return 0.0;
+        }
+        let part = self.volumes[if music { 1 } else { 2 }];
+        f32::from(self.volumes[0]) * f32::from(part) / 10_000.0
     }
 
     /// A missing file means the defaults.
@@ -111,19 +141,33 @@ mod tests {
         let mut prefs = Preferences::parse("future = 3\nfullscreen = off\n");
         prefs.fullscreen = true;
         prefs.challenge = false;
+        prefs.volumes = [80, 0, 100];
         prefs.write(dir.path()).unwrap();
         let read = Preferences::read(dir.path()).unwrap();
         assert_eq!(read, prefs);
         assert_eq!(
             read.text(),
-            "fullscreen = on\nmanual challenge = off\nfuture = 3\n"
+            "fullscreen = on\nmanual challenge = off\nmuted = off\nvolume = 80\nmusic volume = 0\nsound volume = 100\nfuture = 3\n"
         );
     }
 
     #[test]
     fn damaged_values_keep_their_defaults() {
-        let prefs =
-            Preferences::parse("fullscreen = maybe\nmanual challenge = 1\nno equals sign\n = 4\n");
+        let prefs = Preferences::parse(
+            "fullscreen = maybe\nmanual challenge = 1\nvolume = 250\nmusic volume = -3\nno equals sign\n = 4\n",
+        );
         assert_eq!(prefs, Preferences::default());
+    }
+
+    #[test]
+    fn mute_and_both_volumes_scale_the_single_channel() {
+        let mut prefs = Preferences {
+            volumes: [50, 40, 100],
+            ..Preferences::default()
+        };
+        assert!((prefs.gain(true) - 0.2).abs() < 1e-6);
+        assert!((prefs.gain(false) - 0.5).abs() < 1e-6);
+        prefs.muted = true;
+        assert_eq!(prefs.gain(false), 0.0);
     }
 }

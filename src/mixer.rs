@@ -194,6 +194,11 @@ impl Mixer {
         }
     }
 
+    /// Whether the shared channel is playing music rather than an effect.
+    pub fn music_playing(&self) -> bool {
+        self.music.is_some()
+    }
+
     pub fn music_ticks(&self) -> u32 {
         if self.music.is_some() {
             (self.music_frames / TICK) as u32

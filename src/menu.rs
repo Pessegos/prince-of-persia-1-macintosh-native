@@ -11,7 +11,27 @@ use pop1mac::{
 #[derive(Default)]
 pub struct Host {
     pub fullscreen: bool,
+    pub muted: bool,
+    /// Master, music and sound volumes in percent.
+    pub volumes: [u8; 3],
 }
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Slider {
+    Master,
+    Music,
+    Sound,
+}
+
+impl Slider {
+    pub fn index(self) -> usize {
+        self as usize
+    }
+}
+
+// Ten steps of ten percent, drawn where a shortcut would be.
+const CELL: i16 = 8;
+const BAR: i16 = 10 * CELL;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Command {
@@ -31,6 +51,11 @@ pub enum Command {
     Restart,
     FullScreen,
     Challenge,
+    Mute,
+    /// A volume row in the menu.
+    Volume(Slider),
+    /// A new level for a volume row, chosen in the open menu.
+    SetVolume(Slider, u8),
 }
 
 use Command::*;
@@ -38,7 +63,10 @@ use Command::*;
 impl Command {
     pub fn enabled(self, session: &Session) -> bool {
         if session.in_trial() {
-            return matches!(self, Quit | About | FullScreen);
+            return matches!(
+                self,
+                Quit | About | FullScreen | Mute | Volume(_) | SetVolume(..)
+            );
         }
         match self {
             End => session.active(),
@@ -66,6 +94,10 @@ impl Command {
             Restart => "Restart Level",
             FullScreen => "Full Screen",
             Challenge => "Manual Challenge",
+            Mute => "Mute",
+            Volume(Slider::Master) | SetVolume(Slider::Master, _) => "Master Volume",
+            Volume(Slider::Music) | SetVolume(Slider::Music, _) => "Music Volume",
+            Volume(Slider::Sound) | SetVolume(Slider::Sound, _) => "Sound Volume",
         }
     }
 
@@ -82,6 +114,7 @@ impl Command {
             Quit if mac => "Cmd+Q",
             Quit => "Ctrl+Q",
             FullScreen => "Alt+Enter",
+            Mute => "Alt+T",
             _ => return None,
         })
     }
@@ -90,6 +123,7 @@ impl Command {
         match self {
             FullScreen => host.fullscreen,
             Challenge => session.challenge,
+            Mute => host.muted,
             Pause => session.paused,
             Sounds => session.sounds,
             Music => session.music,
@@ -128,7 +162,19 @@ const GROUPS: [(&str, MenuItems); 4] = [
             Some(Restart),
         ],
     ),
-    ("Options", &[Some(FullScreen), None, Some(Challenge)]),
+    (
+        "Options",
+        &[
+            Some(FullScreen),
+            None,
+            Some(Mute),
+            Some(Volume(Slider::Master)),
+            Some(Volume(Slider::Music)),
+            Some(Volume(Slider::Sound)),
+            None,
+            Some(Challenge),
+        ],
+    ),
 ];
 const ROW: i16 = 23;
 
@@ -201,7 +247,11 @@ impl Menu {
             .iter()
             .flatten()
             .map(|cmd| {
-                font.width(cmd.label()) + cmd.shortcut().map_or(0, |keys| font.width(keys) + 24)
+                let extra = match cmd {
+                    Volume(_) => BAR + 24,
+                    _ => cmd.shortcut().map_or(0, |keys| font.width(keys) + 24),
+                };
+                font.width(cmd.label()) + extra
             })
             .max()
             .unwrap_or(0)
@@ -231,11 +281,28 @@ impl Menu {
             }
         }
         if click {
+            // A volume row takes the level under the pointer and stays open.
+            if let Some(Volume(slider)) = self.current() {
+                let bar = left + Self::width(font, items) - 12 - BAR;
+                return (bar - CELL..bar + BAR).contains(&x).then(|| {
+                    let level = ((x - bar).div_euclid(CELL) + 1).clamp(0, 10);
+                    SetVolume(slider, level as u8 * 10)
+                });
+            }
             let command = self.current();
             self.close();
             return command;
         }
         None
+    }
+
+    /// Left and Right change the volume of a selected volume row.
+    pub fn adjust(&self, step: i16, host: &Host) -> Option<Command> {
+        let Some(Volume(slider)) = self.current() else {
+            return None;
+        };
+        let level = (i16::from(host.volumes[slider.index()]) / 10 + step).clamp(0, 10);
+        Some(SetVolume(slider, level as u8 * 10))
     }
 
     pub fn render(&self, screen: &mut Screen, font: &Font, session: &Session, host: &Host) {
@@ -293,6 +360,18 @@ impl Menu {
                     let right = x + w - 12 - font.width(keys);
                     font.draw(screen, right, y + 18, keys, foreground);
                 }
+                if let Volume(slider) = cmd {
+                    let bar = x + w - 12 - BAR;
+                    let filled = host.volumes[slider.index()].div_ceil(10) as i16;
+                    for cell in 0..10 {
+                        let left = bar + cell * CELL;
+                        if cell < filled {
+                            rect(screen, left, y + 7, CELL - 2, 10, foreground);
+                        } else {
+                            rect(screen, left, y + 16, CELL - 2, 1, foreground);
+                        }
+                    }
+                }
                 if !cmd.enabled(session) {
                     for yy in y..y + ROW {
                         for xx in (x + (yy & 1)..x + w).step_by(2) {
@@ -323,6 +402,37 @@ mod tests {
         assert_eq!(menu.current(), Some(FullScreen));
         menu.horizontal(1);
         assert_eq!(menu.current(), Some(About));
+    }
+
+    #[test]
+    fn volume_rows_follow_the_pointer_and_the_arrow_keys() {
+        let mut menu = Menu::default();
+        let font = Font::default();
+        let options = Menu::columns(&font)[3].0;
+        let bar = options + Menu::width(&font, GROUPS[3].1) - 12 - BAR;
+        let host = Host {
+            volumes: [100, 30, 0],
+            ..Host::default()
+        };
+        menu.pointer(&font, options + 2, 5, true);
+        let music = ROW * 5 + 3;
+        assert_eq!(
+            menu.pointer(&font, bar + 3 * CELL + 1, music, true),
+            Some(SetVolume(Slider::Music, 40))
+        );
+        assert!(menu.active());
+        assert_eq!(
+            menu.pointer(&font, bar - 2, music, true),
+            Some(SetVolume(Slider::Music, 0))
+        );
+        assert_eq!(menu.pointer(&font, options + 4, music, true), None);
+        assert!(menu.active());
+        assert_eq!(menu.adjust(1, &host), Some(SetVolume(Slider::Music, 40)));
+        assert_eq!(menu.adjust(-1, &host), Some(SetVolume(Slider::Music, 20)));
+        menu.vertical(1);
+        assert_eq!(menu.adjust(-1, &host), Some(SetVolume(Slider::Sound, 0)));
+        menu.vertical(1);
+        assert_eq!(menu.adjust(1, &host), None);
     }
 
     #[test]

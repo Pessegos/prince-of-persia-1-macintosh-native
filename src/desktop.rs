@@ -30,7 +30,7 @@ use std::{
 use crate::{
     dialogs::{Files, Outcome, Pick, TITLE, choose, report},
     host::{Pointer, initial_scale, keep_aspect, log, set_icon},
-    menu::{Command, Host, Menu},
+    menu::{Command, Host, Menu, Slider},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -182,7 +182,11 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     let mut window = builder.build()?;
     keep_aspect(&window);
     set_icon(&window);
-    let mut host = Host::default();
+    let mut host = Host {
+        muted: prefs.muted,
+        volumes: prefs.volumes,
+        ..Host::default()
+    };
     if prefs.fullscreen && window.set_fullscreen(true).is_ok() {
         host.fullscreen = true;
     }
@@ -383,8 +387,13 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     repeat: false,
                     ..
                 } => {
-                    if key == Keycode::Return && keymod.intersects(Mod::LALTMOD | Mod::RALTMOD) {
+                    // AltGr arrives as Ctrl+Alt and types characters instead.
+                    let alt = keymod.intersects(Mod::LALTMOD | Mod::RALTMOD)
+                        && !keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD);
+                    if alt && key == Keycode::Return {
                         action = Some(Command::FullScreen);
+                    } else if alt && key == Keycode::T && !typing {
+                        action = Some(Command::Mute);
                     } else if typing {
                         match key {
                             Keycode::Backspace => {
@@ -407,8 +416,13 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                             Keycode::Escape | Keycode::F10 => menu.close(),
                             Keycode::Up => menu.vertical(-1),
                             Keycode::Down => menu.vertical(1),
-                            Keycode::Left => menu.horizontal(-1),
-                            Keycode::Right => menu.horizontal(1),
+                            Keycode::Left | Keycode::Right => {
+                                let step = if key == Keycode::Left { -1 } else { 1 };
+                                action = menu.adjust(step, &host);
+                                if action.is_none() {
+                                    menu.horizontal(step);
+                                }
+                            }
                             Keycode::Return | Keycode::Space => action = menu.current(),
                             _ => (),
                         }
@@ -455,7 +469,9 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 _ => continue,
             }
             if let Some(action) = action {
-                menu.close();
+                if !matches!(action, Command::Volume(_) | Command::SetVolume(..)) {
+                    menu.close();
+                }
                 if let Some(stream) = &stream {
                     stream.pause()?;
                 }
@@ -475,6 +491,21 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     Command::Challenge => {
                         session.challenge = !session.challenge;
                         prefs.challenge = session.challenge;
+                        prefs.write(dir).map(|()| Outcome::Continue)
+                    }
+                    Command::Mute => {
+                        host.muted = !host.muted;
+                        prefs.muted = host.muted;
+                        prefs.write(dir).map(|()| Outcome::Continue)
+                    }
+                    Command::Volume(_) => Ok(Outcome::Continue),
+                    Command::SetVolume(slider, level) => {
+                        host.volumes[slider.index()] = level;
+                        prefs.volumes = host.volumes;
+                        if slider == Slider::Master && level > 0 {
+                            host.muted = false;
+                            prefs.muted = false;
+                        }
                         prefs.write(dir).map(|()| Outcome::Continue)
                     }
                     _ => files.command(action, &data, &mut session, canvas.window(), &mut pump),
@@ -546,9 +577,13 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 // Scenes wait for cues to finish even if the device could
                 // not open and the player later enabled sound in the menu.
                 let mut samples = [0.0; SAMPLES_PER_TICK];
+                let gain = prefs.gain(session.mixer.music_playing());
                 session.mixer.mix(&data, &mut samples);
                 if smoke {
                     has_audio |= samples.iter().any(|&v| v != 0.0);
+                }
+                if gain != 1.0 {
+                    samples.iter_mut().for_each(|v| *v *= gain);
                 }
                 if let Some(stream) = &stream {
                     backlog.queue(stream, &samples)?;
