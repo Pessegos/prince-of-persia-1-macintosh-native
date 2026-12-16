@@ -1,3 +1,4 @@
+pub mod actor;
 pub mod assets;
 pub mod audio;
 pub mod data;
