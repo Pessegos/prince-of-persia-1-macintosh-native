@@ -493,6 +493,17 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             dirty = true;
         }
 
+        // Coming back to the window should not drop the player into a jump
+        // or a fight. The game's own dialogs have given the focus back by
+        // now; any other change pauses until the player resumes.
+        if !focus && !session.paused && Command::Pause.enabled(&session) {
+            if session.toggle_pause()
+                && let Some(stream) = &stream
+            {
+                prime_audio(stream)?;
+            }
+            dirty = true;
+        }
         let freeze = !focus || menu.active() || session.paused;
         if freeze != stopped {
             stopped = freeze;
