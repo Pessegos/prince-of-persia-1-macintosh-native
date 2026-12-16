@@ -1,0 +1,31 @@
+# Original media and Macintosh resources, including in case-sensitive checkouts
+*.[hH][fF][sS]
+*.[hH][fF][vV]
+*.[iI][sS][oO]
+*.[dD][sS][kK]
+*.[dD][mM][gG]
+*.[iI][mM][gG]
+*.[dD][cC]42
+*.[rR][oO][mM]
+*.[rR][sS][rR][cC]
+/originals/
+/roms/
+
+# Local imports, original captures and player data
+/assets/*
+!/assets/README.md
+/extracted/
+/rendered/
+/captures/
+/saves/
+/local/
+*.local.md
+*.log
+
+# Builds and developer tools
+target/
+/dist/
+__pycache__/
+.venv/
+.DS_Store
+Thumbs.db
