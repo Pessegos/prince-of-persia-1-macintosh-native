@@ -7,7 +7,7 @@ use crate::{
     environment::{self, Environment},
     level::{Level, Position, ROOMS, Tile},
     physics::{Physics, Terrain},
-    sequence::Animations,
+    sequence::{Animations, Frame},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -300,6 +300,9 @@ impl Combat {
             return Ok(());
         };
         let alive = duel.guard.hp > 0 && duel.guard.role == Role::Guard;
+        if player.hp == 0 {
+            duel.sight = Sight::Hidden;
+        }
         if duel.player_was_armed && !player.sword && player.frame == 102 {
             duel.pursuing = true;
         }
@@ -647,7 +650,12 @@ fn react(
     Ok(outcome)
 }
 
-fn hurt(world: &Terrain<'_>, actor: &mut Actor, events: &mut Vec<Event>) -> Result<(), String> {
+fn hurt(
+    world: &Terrain<'_>,
+    actor: &mut Actor,
+    pose: Option<Frame>,
+    events: &mut Vec<Event>,
+) -> Result<(), String> {
     let anim = &world.data.animations;
     if !actor.sword {
         actor.hp = 0;
@@ -655,7 +663,11 @@ fn hurt(world: &Terrain<'_>, actor: &mut Actor, events: &mut Vec<Event>) -> Resu
         actor.hp = actor.hp.saturating_sub(1);
     }
     let foot = actor.foot(anim);
-    let distance = edge_distance(foot, actor.left);
+    // At impact the Macintosh still has the guard's pose loaded when
+    // measuring the distance to the edge, even if the Prince was hit.
+    // The column used to look behind the victim belongs to the victim.
+    let impact = pose.map_or(foot, |p| p.foot_x(actor.x, actor.left));
+    let distance = edge_distance(impact, actor.left);
     let col = column(foot);
     let behind = tile(world, actor, col - actor.facing());
     let seq = if actor.hp == 0 && behind.kind == 0 && distance >= 4 {
@@ -699,12 +711,13 @@ impl Duel {
             self.parried = 4;
         }
         let player_hit = react(world, player, &mut self.guard, events)?;
+        let pose = self.guard.pose(&world.data.animations);
         // The Prince's blow has priority when both would connect.
         if player_hit == Strike::Hit {
-            hurt(world, &mut self.guard, events)?;
+            hurt(world, &mut self.guard, pose, events)?;
             self.recovery = world.data.animations.table(0x56a0, 12)[self.spawn.skill];
         } else if guard_hit == Strike::Hit {
-            hurt(world, player, events)?;
+            hurt(world, player, pose, events)?;
         }
         Ok(())
     }
@@ -713,6 +726,56 @@ impl Duel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn successive_room_and_guard_choices_consume_one_stream() {
+        let data = crate::data::fixture(&[15]);
+        let mut level = data.levels[1].clone();
+        let mut environment = Environment::new(&mut level, 1);
+        let mut combat = Combat::new(&level, 1);
+        let mut expected = environment.seed;
+        environment::random_step(&mut expected, 3);
+        environment::random_step(&mut environment.seed, 3);
+        combat.sync(&mut environment);
+        assert_eq!(
+            combat.random.roll(),
+            environment::random_step(&mut expected, 256)
+        );
+        combat.sync(&mut environment);
+        assert_eq!(environment.seed, expected);
+    }
+
+    #[test]
+    fn pursuit_after_a_fall_requires_a_safe_landing_one_row_below() {
+        let data = crate::data::fixture(&[15]);
+        let mut level = data.levels[1].clone();
+        let cursor = data.animations.start(7).unwrap();
+        let player = Actor::new(
+            Role::Prince,
+            Position { room: 1, tile: 15 },
+            true,
+            3,
+            cursor,
+        );
+        let mut guard = Actor::new(Role::Guard, Position { room: 1, tile: 3 }, false, 3, cursor);
+        guard.frame = 158;
+        guard.sword = true;
+        for (kind, sequence) in [(1, 56), (0, 57), (2, 57), (11, 57)] {
+            let mut duel = Duel::shadow(guard.clone());
+            duel.pursuing = true;
+            level.tile_mut(Position { room: 1, tile: 14 }).unwrap().kind = kind;
+            let world = Terrain {
+                data: &data,
+                level: &level,
+                guard_bank: 1750,
+                floating: false,
+            };
+            assert_eq!(
+                duel.choose(&world, &player, &mut Random(0), false),
+                Some(sequence)
+            );
+        }
+    }
 
     #[test]
     fn a_closed_gate_obstructs_pursuit_but_a_wall_blocks_sight() {

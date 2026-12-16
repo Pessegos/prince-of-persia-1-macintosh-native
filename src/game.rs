@@ -356,7 +356,11 @@ impl Game {
         if !matches!(self.player.frame, 177 | 178 | 185) {
             self.physics
                 .advance(&world, &mut self.player, false, &mut events)?;
+            let room = self.player.room;
             self.physics.transition(&world, &mut self.player);
+            if self.player.room != room {
+                self.combat.enter(&world, &self.player)?;
+            }
         } else if self.number != 0 {
             self.death_age = self.death_age.saturating_add(1);
             if self.death_age == 7 {
