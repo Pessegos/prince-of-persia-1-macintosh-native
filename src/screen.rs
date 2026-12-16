@@ -156,13 +156,16 @@ impl Screen {
         }
     }
 
-    pub fn render(&mut self, data: &GameData, game: &Game, foe: Option<&Actor>, variant: u8) {
+    pub fn render(&mut self, data: &GameData, game: &Game) {
+        let foe = game.combat.foe();
+        let variant = game.combat.colour();
         let player = &game.player;
         let foe = foe.filter(|a| a.room == player.room);
         self.palette = *foe
             .and_then(|_| data.guard_colours.get(variant as usize))
             .unwrap_or(&data.palette);
-        self.pixels.fill(1);
+        self.pixels[..384 * WIDTH].fill(2);
+        self.pixels[384 * WIDTH..].fill(1);
         let col = column(player.foot(&data.animations));
         let tile = ((0..10).contains(&col) && (0..3).contains(&player.row))
             .then(|| player.row as u8 * 10 + col as u8);
