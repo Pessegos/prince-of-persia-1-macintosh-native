@@ -7,6 +7,7 @@ pub mod control;
 pub mod data;
 pub mod demo;
 pub mod environment;
+pub mod font;
 pub mod game;
 pub mod graphics;
 pub mod hfs;

@@ -3,6 +3,7 @@
 use crate::{
     assets::Assets,
     audio::{self, Sound},
+    font::Font,
     graphics::{self, Palette, Sprite},
     level::Level,
     music::Music,
@@ -32,6 +33,7 @@ pub struct GameData {
     pub guard_colours: Vec<Palette>,
     pub sounds: BTreeMap<i16, Sound>,
     pub music: Music,
+    pub font: Font,
     banks: BTreeMap<i16, Vec<Option<Sprite>>>,
 }
 
@@ -76,6 +78,7 @@ impl GameData {
             guard_colours,
             sounds,
             music: Music::decode(&app.resources)?,
+            font: Font::decode(app.get(b"FONT", 25616)?)?,
             banks,
         })
     }
@@ -119,6 +122,7 @@ pub(crate) fn fixture(script: &[u8]) -> GameData {
         guard_colours: vec![],
         sounds: BTreeMap::new(),
         music: Music::default(),
+        font: Font::default(),
         banks: BTreeMap::new(),
     }
 }
