@@ -197,6 +197,8 @@ pub struct Controls {
     pub offset_x: i16,
     pub face_left: bool,
     pub pickup: Option<Position>,
+    /// Also true when a strike is queued during the draw or recovery.
+    pub(crate) attack_requested: bool,
     /// Against an incoming frame 153, advance the parry once immediately.
     pub quick_parry: bool,
 }
@@ -223,6 +225,7 @@ impl Controls {
         self.offset_x = 0;
         self.face_left = false;
         self.pickup = None;
+        self.attack_requested = false;
         self.quick_parry = false;
         if input.left && input.right {
             input.left = false;
@@ -580,6 +583,7 @@ impl Controls {
             return Some(60);
         }
         if self.keys.shift == Key::Pending {
+            self.attack_requested = true;
             let attack = match s.frame {
                 157 | 158 | 170 | 171 | 165 => Some(75),
                 150 | 161 => Some(66),
@@ -734,6 +738,32 @@ mod tests {
             Some(10)
         );
         assert_eq!(controls.decide(&state, Input::default()), Some(23));
+    }
+
+    #[test]
+    fn a_queued_attack_warns_the_guard_before_the_sword_is_ready() {
+        let level = level(&[]);
+        let mut state = standing(&level);
+        state.sword = true;
+        state.frame = 208;
+        let mut controls = Controls {
+            opponent: Some(Opponent {
+                distance: 34,
+                frame: 158,
+            }),
+            ..Controls::default()
+        };
+        let shift = Input {
+            shift: true,
+            ..Input::default()
+        };
+        assert_eq!(controls.decide(&state, shift), None);
+        assert!(controls.attack_requested);
+        state.frame = 158;
+        assert_eq!(controls.decide(&state, shift), Some(75));
+        assert!(controls.attack_requested);
+        assert_eq!(controls.decide(&state, shift), None);
+        assert!(!controls.attack_requested);
     }
 
     #[test]

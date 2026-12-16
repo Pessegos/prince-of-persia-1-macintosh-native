@@ -268,10 +268,27 @@ impl Physics {
         grab: bool,
         events: &mut Vec<Event>,
     ) -> Result<(), String> {
+        self.advance_with_guard(world, actor, grab, None, events)
+    }
+
+    pub(crate) fn advance_with_guard(
+        &mut self,
+        world: &Terrain<'_>,
+        actor: &mut Actor,
+        grab: bool,
+        guard: Option<&Actor>,
+        events: &mut Vec<Event>,
+    ) -> Result<(), String> {
         let animations = &world.data.animations;
         actor.animate(animations, world.floating, events)?;
         actor.accelerate(world.floating);
         let bounds = actor.bounds(world.data, world.guard_bank);
+        // The Mac keeps the pre-impact bounds for the wall check below.
+        if guard.is_some_and(|foe| crate::combat::blocks_path(actor, foe)) {
+            actor.y = baseline(actor.row);
+            actor.vy = 0;
+            world.next_frame(actor, 47, events)?;
+        }
         if actor.action != 7
             && let Some(previous) = self.previous.replace(bounds)
         {

@@ -91,8 +91,23 @@ impl Combat {
         self.current.as_ref().map(|duel| &duel.guard)
     }
 
+    pub(crate) fn blocker(&self) -> Option<&Actor> {
+        self.current
+            .as_ref()
+            .filter(|duel| duel.visible())
+            .map(|duel| &duel.guard)
+    }
+
     pub fn colour(&self) -> u8 {
         self.current.as_ref().map_or(0, |duel| duel.spawn.color)
+    }
+
+    /// CODE 4, $0dca. A pending strike makes the guard hesitate even
+    /// when the Prince cannot start a new animation this step.
+    pub(crate) fn attack_requested(&mut self) {
+        if let Some(duel) = self.current.as_mut() {
+            duel.cautious = 15;
+        }
     }
 
     /// Hand off the single random stream at the start and end of combat.
@@ -248,6 +263,7 @@ impl Combat {
                 // Death sequences may move during their first frame. The
                 // stored position already includes the original movement.
                 guard.x = spawn.x;
+                guard.y = baseline(guard.row);
                 guard.hp = 0;
             }
             self.current = Some(Duel {
@@ -259,7 +275,9 @@ impl Combat {
                 cautious: 0,
                 parried: 0,
                 player_was_armed: false,
-                pursuing: false,
+                // Falling in combat sets the pursuit flag (CODE 3, $499a).
+                // The skeleton keeps it when it reappears one room below.
+                pursuing: spawn.role == Role::Skeleton && player.room == 3,
             });
         }
         Ok(())
@@ -351,6 +369,17 @@ impl Combat {
         self.defeated = alive && duel.guard.hp == 0;
         Ok(())
     }
+}
+
+/// CODE 3, $1832. Sight was established before either character moved.
+/// The Prince's position and facing now include the current animation step.
+pub(crate) fn blocks_path(player: &Actor, guard: &Actor) -> bool {
+    !player.sword
+        && guard.sword
+        && guard.action < 2
+        && player.left != guard.left
+        && player.room == guard.room
+        && (-15..=15).contains(&distance(player, guard))
 }
 
 pub(crate) fn distance(actor: &Actor, other: &Actor) -> i16 {
@@ -492,7 +521,7 @@ impl Duel {
             return None;
         }
         let ready = matches!(guard.frame, 158 | 170 | 171);
-        if self.sight == Sight::Hidden && guard.role != Role::Skeleton {
+        if self.sight == Sight::Hidden {
             // After knocking the Prince off a ledge the guard still
             // advances. He will follow down one storey onto solid ground,
             // but backs away from a deeper shaft or a dangerous landing.
@@ -512,7 +541,7 @@ impl Duel {
                 self.pursuing = safe(ahead) && (floor(ahead) || drop);
                 return ready.then_some(if self.pursuing { 56 } else { 57 });
             }
-            if ready {
+            if ready && guard.role != Role::Skeleton {
                 guard.sword = false;
                 return Some(87);
             }
@@ -746,6 +775,39 @@ mod tests {
     }
 
     #[test]
+    fn the_fallen_skeleton_advances_while_the_prince_climbs_down() {
+        let data = crate::data::fixture(&[15]);
+        let world = Terrain {
+            data: &data,
+            level: &data.levels[1],
+            guard_bank: 2750,
+            floating: false,
+        };
+        let cursor = data.animations.start(7).unwrap();
+        let mut player = Actor::new(Role::Prince, Position { room: 1, tile: 7 }, true, 3, cursor);
+        player.frame = 138;
+        player.action = 3;
+        let mut skeleton = Actor::new(
+            Role::Skeleton,
+            Position { room: 1, tile: 14 },
+            false,
+            3,
+            cursor,
+        );
+        skeleton.sword = true;
+        skeleton.frame = 158;
+        let mut duel = Duel::shadow(skeleton);
+        duel.observe(&world, &player);
+        assert_eq!(duel.choose(&world, &player, &mut Random(0), false), None);
+        assert!(duel.guard.sword);
+        duel.pursuing = true;
+        assert_eq!(
+            duel.choose(&world, &player, &mut Random(0), false),
+            Some(56)
+        );
+    }
+
+    #[test]
     fn pursuit_after_a_fall_requires_a_safe_landing_one_row_below() {
         let data = crate::data::fixture(&[15]);
         let mut level = data.levels[1].clone();
@@ -839,6 +901,34 @@ mod tests {
         assert_eq!(contact(153, 171, true, 18), Strike::None);
         assert_eq!(contact(154, 171, true, 18), Strike::Hit);
         assert_eq!(contact(155, 171, true, 18), Strike::None);
+    }
+
+    #[test]
+    fn an_armed_guard_stops_a_jump_at_the_inclusive_contact_limits() {
+        let data = crate::data::fixture(&[15]);
+        let cursor = data.animations.start(7).unwrap();
+        let pos = Position { room: 1, tile: 5 };
+        let mut player = Actor::new(Role::Prince, pos, false, 3, cursor);
+        let mut guard = Actor::new(Role::Guard, pos, true, 3, cursor);
+        guard.x = 142;
+        guard.sword = true;
+        guard.action = 1;
+        for (x, blocked) in [(139, false), (140, true), (157, true), (158, false)] {
+            player.x = x;
+            assert_eq!(blocks_path(&player, &guard), blocked);
+        }
+        player.x = 140;
+        guard.left = false;
+        assert!(!blocks_path(&player, &guard));
+        guard.left = true;
+        guard.action = 2;
+        assert!(!blocks_path(&player, &guard));
+        guard.action = 1;
+        player.sword = true;
+        assert!(!blocks_path(&player, &guard));
+        player.sword = false;
+        guard.sword = false;
+        assert!(!blocks_path(&player, &guard));
     }
 
     #[test]

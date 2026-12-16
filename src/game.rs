@@ -215,6 +215,9 @@ impl Game {
             level: &self.level,
         };
         let selection = self.controls.decide(&state, input);
+        if self.controls.attack_requested {
+            self.combat.attack_requested();
+        }
         p.x += self.controls.offset_x;
         p.left |= self.controls.face_left;
         if let Some(pos) = self.controls.pickup
@@ -482,8 +485,13 @@ impl Game {
             floating: self.floating > 0,
         };
         let falling = matches!(self.player.action, 3 | 4);
-        self.physics
-            .advance(&world, &mut self.player, input.shift, &mut events)?;
+        self.physics.advance_with_guard(
+            &world,
+            &mut self.player,
+            input.shift,
+            self.combat.blocker(),
+            &mut events,
+        )?;
         if falling && self.player.frame == 80 {
             self.grab_delay = 12;
         }
