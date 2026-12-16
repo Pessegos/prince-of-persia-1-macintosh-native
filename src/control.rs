@@ -202,6 +202,11 @@ pub struct Controls {
     pub(crate) attack_requested: bool,
     /// Against an incoming frame 153, advance the parry once immediately.
     pub quick_parry: bool,
+    /// CODE 4, $03fa. Set when an opponent comes within reach of the
+    /// standing Prince. Only a deliberate sheathe or living out of reach
+    /// with the sword drawn clears it, so losing the sword in a fall keeps
+    /// the duel's death music (CODE 3, $5616).
+    pub(crate) engaged: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -218,6 +223,7 @@ impl Controls {
     pub(crate) fn reset(&mut self) {
         *self = Self {
             catch_delay: self.catch_delay,
+            engaged: self.engaged,
             ..Self::default()
         };
     }
@@ -332,6 +338,7 @@ impl Controls {
             && (self.sheathed_in.is_none() || held.shift)
             && (-10..90).contains(&enemy.distance)
         {
+            self.engaged = true;
             if (-6..0).contains(&enemy.distance) {
                 return Some(self.turn(s));
             }
@@ -615,7 +622,11 @@ impl Controls {
         }
         let enemy = match self.opponent {
             Some(enemy) if enemy.distance < 90 => enemy,
-            _ => return (s.frame == 171).then_some(92),
+            _ => {
+                // CODE 4, $0d5e.
+                self.engaged = false;
+                return (s.frame == 171).then_some(92);
+            }
         };
         if enemy.distance < -4 {
             return Some(60);
@@ -641,6 +652,8 @@ impl Controls {
             }
             self.keys.down = Key::Used;
             self.sheathed_in = Some(s.room);
+            // CODE 4, $0e0e.
+            self.engaged = false;
             return Some(93);
         }
         if self.keys.up == Key::Pending {
@@ -898,12 +911,21 @@ mod tests {
             down: true,
             ..Input::default()
         };
+        controls.engaged = true;
         assert_eq!(controls.decide(&state, down), Some(93));
+        assert!(!controls.engaged);
         state.frame = 15;
         state.sword = false;
         assert_eq!(controls.decide(&state, Input::default()), None);
         state.room = 2;
         assert_eq!(controls.decide(&state, Input::default()), Some(55));
+        assert!(controls.engaged);
+        // Out of reach with the sword drawn, the duel is over.
+        state.frame = 158;
+        state.sword = true;
+        controls.opponent = None;
+        controls.decide(&state, Input::default());
+        assert!(!controls.engaged);
     }
 
     #[test]

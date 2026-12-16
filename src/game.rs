@@ -539,7 +539,7 @@ impl Game {
                 if *age == 7 {
                     self.sounds.push(if self.story.shadow_meter().is_some() {
                         5032
-                    } else if self.player.sword {
+                    } else if self.controls.engaged {
                         5028
                     } else {
                         5024
@@ -1199,6 +1199,23 @@ mod tests {
         assert_eq!(beeps, 10);
         game.step(&data, Input::default()).unwrap();
         assert_eq!(game.status, Status::ReturnToTitle);
+    }
+
+    #[test]
+    fn the_duel_death_music_follows_the_engagement_not_the_sword_in_hand() {
+        let data = fixture(&[102]);
+        for (engaged, sword, cue) in [(true, false, 5028), (false, true, 5024)] {
+            let mut game = Game::new(&data).unwrap();
+            game.status = Status::Dead;
+            game.player.frame = 177;
+            game.player.hp = 0;
+            game.player.sword = sword;
+            game.controls.engaged = engaged;
+            for _ in 0..7 {
+                game.step(&data, Input::default()).unwrap();
+            }
+            assert!(game.sounds.contains(&cue), "{engaged} {sword}");
+        }
     }
 
     #[test]
