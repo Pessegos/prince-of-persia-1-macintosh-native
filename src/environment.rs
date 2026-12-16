@@ -115,9 +115,16 @@ impl Environment {
         env
     }
 
+    pub(crate) fn visible_room(&self) -> u8 {
+        self.room
+    }
+
     /// Torches, potions and the sword animate while their room is visible.
     /// Chompers start in staggered phases when the Prince enters their row.
     pub fn enter(&mut self, level: &mut Level, pos: Position) {
+        if pos.room == 0 {
+            return;
+        }
         if self.room != pos.room {
             self.room = pos.room;
             self.row = 3;

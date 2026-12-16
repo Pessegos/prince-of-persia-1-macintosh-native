@@ -489,11 +489,12 @@ impl Game {
         }
         // A fall out of the map has no floor on which to finish the
         // animation. CODE 3, $4bf8 sets the terminal pose directly.
-        if self.player.y >= 211
-            && self
-                .level
-                .room(self.player.room)
-                .is_none_or(|r| r.down == 0)
+        if self.player.room == 0
+            || self.player.y >= 211
+                && self
+                    .level
+                    .room(self.player.room)
+                    .is_none_or(|r| r.down == 0)
         {
             self.player.frame = 185;
         }
@@ -594,6 +595,16 @@ impl Game {
         }
         if self.status != Status::Playing {
             return Ok(());
+        }
+        // CODE 3, $4bf8. A missing room link is noticed on the step
+        // following the crossing. There is no further falling animation.
+        if self.player.room == 0 {
+            self.player.hp = 0;
+            self.player.frame = 185;
+            self.status = Status::Dead;
+            self.deaths = self.deaths.saturating_add(1);
+            self.reset_controls();
+            return self.after_death(data, false, audio_busy);
         }
         let hp = self.player.hp;
         let foe = self.combat.foe().map(|g| (g.room, g.hp));
@@ -1085,6 +1096,35 @@ mod tests {
         game.step_with_audio(&data, Input::default(), true).unwrap();
         assert_eq!(game.status, Status::TimeUp);
         assert!(!game.show_retry_prompt());
+    }
+
+    #[test]
+    fn falling_past_a_missing_link_keeps_the_last_room_until_retry() {
+        let data = fixture(&[106; 8]);
+        let mut game = Game::new(&data).unwrap();
+        game.room_delay = 0;
+        game.player.row = 3;
+        game.player.action = 4;
+        game.player.y = 205;
+        game.player.vy = 30;
+        game.step(&data, Input::default()).unwrap();
+        assert_eq!(
+            (game.player.room, game.player.y, game.player.hp),
+            (0, 238, 3)
+        );
+        assert_eq!(game.environment.visible_room(), 1);
+        game.step(&data, Input::default()).unwrap();
+        assert_eq!(
+            (game.player.frame, game.player.y, game.player.hp),
+            (185, 238, 0)
+        );
+        assert_eq!((game.status, game.deaths), (Status::Dead, 1));
+        for _ in 0..7 {
+            game.step(&data, Input::default()).unwrap();
+        }
+        assert!(game.show_retry_prompt());
+        game.retry(&data).unwrap();
+        assert_eq!((game.player.room, game.deaths), (1, 1));
     }
 
     #[test]

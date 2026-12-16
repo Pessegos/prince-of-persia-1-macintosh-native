@@ -194,6 +194,11 @@ impl Actor {
             self.x += self.facing() * self.vx;
         }
         self.y += self.vy;
+        // The fall can outlast the two-step room transition lockout.
+        // Vertical movement is a byte in the original actor record.
+        if self.y >= 256 {
+            self.y -= 256;
+        }
     }
 }
 

@@ -393,9 +393,11 @@ impl Physics {
             return;
         };
         let bounds = actor.bounds(world.data, world.guard_bank);
-        let (next, dx, dy) = if !matches!(actor.action, 3..=5) && (-16..10).contains(&actor.y) {
+        let y = i16::from(actor.y as u8);
+        let top = if y >= 192 { y - 256 } else { y };
+        let (next, dx, dy) = if !matches!(actor.action, 3..=5) && (-16..10).contains(&top) {
             (room.up, 0, 189)
-        } else if actor.y >= 211 {
+        } else if y >= 211 {
             (room.down, 0, -189)
         } else if actor.action == 7 || matches!(actor.frame,135..=149|110..=119|150..=162|166..=168)
         {
@@ -411,13 +413,13 @@ impl Physics {
         } else {
             return;
         };
+        actor.room = next;
         if next == 0 {
-            actor.hp = 0;
+            actor.y = y;
             return;
         }
-        actor.room = next;
         actor.x += dx;
-        actor.y += dy;
+        actor.y = (y + dy).rem_euclid(256);
         actor.row = ((actor.y + 60) / 63 % 4 - 1) as i8;
         if let Some(b) = self.previous.as_mut() {
             b.left += dx;

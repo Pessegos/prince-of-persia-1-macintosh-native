@@ -260,15 +260,20 @@ impl Screen {
         let foe = game.combat.foe();
         let variant = game.combat.colour();
         let player = &game.player;
-        let foe = foe.filter(|a| a.room == player.room);
+        let room = if player.room == 0 {
+            game.environment.visible_room()
+        } else {
+            player.room
+        };
+        let foe = foe.filter(|a| a.room == room);
         self.palette = *foe
             .and_then(|_| data.guard_colours.get(variant as usize))
             .unwrap_or(&data.palette);
         self.pixels[..384 * WIDTH].fill(2);
         self.pixels[384 * WIDTH..].fill(1);
         let col = column(player.foot(&data.animations));
-        let tile = Some((player.row, col));
-        let shadow = game.story.shadow().filter(|a| a.room == player.room);
+        let tile = (player.room != 0).then_some((player.row, col));
+        let shadow = game.story.shadow().filter(|a| a.room == room);
         let enemy = foe.or(shadow);
         let mut overlaps = Overlaps::default();
         let mut actors = [
@@ -278,7 +283,7 @@ impl Screen {
             (game.story.reflection(), true),
         ]
         .map(|(actor, reflection)| match actor {
-            Some(actor) if actor.room == player.room => {
+            Some(actor) if actor.room == room => {
                 Self::actor_layers(data, game, actor, reflection, &mut overlaps)
             }
             _ => [None, None],
@@ -287,7 +292,7 @@ impl Screen {
         sort_layers(actors);
         let list = scenery::player_room(
             &game.level,
-            player.room,
+            room,
             palace(game.number),
             &game.environment,
             tile,
