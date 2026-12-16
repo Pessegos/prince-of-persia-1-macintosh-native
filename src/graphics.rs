@@ -2,11 +2,17 @@
 
 pub type Palette = [[u8; 3]; 256];
 
+#[derive(Clone, Copy, Debug)]
+struct Swatch {
+    rgb: [u8; 3],
+    source: u8,
+}
+
 /// Five colours change together in the 8-bit display mode. The Macintosh
 /// uses the same random sequence for these colours and the guards' decisions.
 /// Advance once per picture, independently of window redraws.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct ColourCycle(Option<[[u8; 3]; 5]>);
+pub struct ColourCycle(Option<[Swatch; 5]>);
 
 impl ColourCycle {
     pub fn advance(&mut self, palette: &Palette, seed: &mut u32) {
@@ -24,20 +30,44 @@ impl ColourCycle {
                         _ => 7,
                     }
                 } else {
-                    196 + usize::from(random_step(seed, 3))
+                    196 + random_step(seed, 3)
                 }
             } else if roll < 99 {
                 2
             } else {
-                199 + usize::from(random_step(seed, 2))
+                199 + random_step(seed, 2)
             };
-            palette[index]
+            Swatch {
+                rgb: palette[usize::from(index)],
+                source: index,
+            }
         }));
     }
 
     pub fn apply(&self, palette: &mut Palette) {
-        if let Some(colours) = &self.0 {
-            palette[196..=200].copy_from_slice(colours);
+        if let Some(colours) = self.0 {
+            palette[196..=200].copy_from_slice(&colours.map(|c| c.rgb));
+        }
+    }
+
+    /// Scale the active palette after cycling. The Mac multiplies each
+    /// 16-bit channel by brightness / 256 before taking its high byte.
+    pub fn fade(&self, palette: &mut Palette, low: &Palette, brightness: u16) {
+        if brightness >= 256 {
+            return;
+        }
+        let brightness = u32::from(brightness);
+        for (index, rgb) in palette.iter_mut().enumerate() {
+            let source = match self.0 {
+                Some(cycle) if (196..=200).contains(&index) => {
+                    usize::from(cycle[index - 196].source)
+                }
+                _ => index,
+            };
+            for (high, low) in rgb.iter_mut().zip(low[source]) {
+                let channel = u16::from_be_bytes([*high, low]);
+                *high = ((u32::from(channel) * brightness) >> 16) as u8;
+            }
         }
     }
 }
@@ -59,17 +89,25 @@ pub struct Sprite {
 
 /// Read a QuickDraw colour table, keeping the high byte of each RGB component.
 pub fn palette(clut: &[u8]) -> Result<Palette, String> {
+    palette_bytes(clut).map(|(high, _)| high)
+}
+
+/// Keep the low bytes of the base table for fades. Full brightness and
+/// guard colour substitutions only need the high bytes.
+pub(crate) fn palette_bytes(clut: &[u8]) -> Result<(Palette, Palette), String> {
     let (header, entries) = clut.split_at_checked(8).ok_or("Missing clut header")?;
     let count = usize::from(u16::from_be_bytes([header[6], header[7]])) + 1;
     if count > 256 || entries.len() != count * 8 {
         return Err("Invalid clut length".into());
     }
-    let mut colours = [[0; 3]; 256];
+    let mut high = [[0; 3]; 256];
+    let mut low = [[0; 3]; 256];
     for entry in entries.as_chunks::<8>().0 {
         let index = usize::from(u16::from_be_bytes([entry[0], entry[1]]));
-        *colours.get_mut(index).ok_or("Invalid clut index")? = [entry[2], entry[4], entry[6]];
+        *high.get_mut(index).ok_or("Invalid clut index")? = [entry[2], entry[4], entry[6]];
+        low[index] = [entry[3], entry[5], entry[7]];
     }
-    Ok(colours)
+    Ok((high, low))
 }
 
 /// SHPD describes one compressed region of the graphics data fork. The
@@ -275,6 +313,39 @@ mod tests {
         table[8] = 1;
         assert!(palette(&table).is_err());
         assert!(palette(&table[..15]).is_err());
+    }
+
+    #[test]
+    fn fades_keep_the_low_byte_until_after_scaling() {
+        let mut table = vec![0; 8];
+        table.extend([0, 5, 0xfa, 0xe0, 0x99, 0x99, 0xff, 0xff]);
+        let (base, low) = palette_bytes(&table).unwrap();
+        let cycle = ColourCycle::default();
+        for (brightness, expected) in [
+            (0, [0, 0, 0]),
+            (192, [188, 115, 191]),
+            (256, [250, 153, 255]),
+        ] {
+            let mut active = base;
+            cycle.fade(&mut active, &low, brightness);
+            assert_eq!(active[5], expected);
+            assert_eq!(active[0], [0; 3]);
+        }
+    }
+
+    #[test]
+    fn a_cycled_colour_fades_with_its_source_entry() {
+        let mut base = [[0; 3]; 256];
+        let mut low = [[0; 3]; 256];
+        base[7] = [250; 3];
+        low[7] = [224; 3];
+        let mut cycle = ColourCycle::default();
+        cycle.advance(&base, &mut 0x5938_3c7d);
+        cycle.apply(&mut base);
+        cycle.fade(&mut base, &low, 192);
+        assert_eq!(base[7], [188; 3]);
+        assert_eq!(base[196..199], [[188; 3]; 3]);
+        assert_eq!(base[199..201], [[0; 3]; 2]);
     }
 
     #[test]

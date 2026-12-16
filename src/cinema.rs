@@ -678,15 +678,10 @@ impl Cinema {
         } else {
             self.draw(data, screen, picture, FULL);
         }
+        self.colours
+            .fade(&mut screen.palette, &data.palette_low, brightness);
         if self.flash > 0 && self.ticks == 5 {
             screen.palette[2] = screen.palette[7];
-        }
-        if brightness != 256 {
-            for colour in &mut screen.palette {
-                for channel in colour {
-                    *channel = ((u16::from(*channel) * brightness) >> 8) as u8;
-                }
-            }
         }
     }
 

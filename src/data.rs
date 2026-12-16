@@ -30,6 +30,7 @@ pub struct GameData {
     pub levels: Vec<Level>,
     pub animations: Animations,
     pub palette: Palette,
+    pub(crate) palette_low: Palette,
     pub guard_colours: Vec<Palette>,
     pub sounds: BTreeMap<i16, Sound>,
     pub music: Music,
@@ -48,7 +49,7 @@ impl GameData {
             levels.push(Level::parse(app.get(b"LEVL", id)?)?);
         }
         let animations = Animations::parse(app.get(b"DATA", 0)?, app.get(b"ZERO", 0)?)?;
-        let palette = graphics::palette(app.get(b"clut", 2000)?)?;
+        let (palette, palette_low) = graphics::palette_bytes(app.get(b"clut", 2000)?)?;
         let mut guard_colours = Vec::new();
         for id in 3000..3007 {
             let mut colours = palette;
@@ -75,6 +76,7 @@ impl GameData {
             levels,
             animations,
             palette,
+            palette_low,
             guard_colours,
             sounds,
             music: Music::decode(&app.resources)?,
@@ -120,6 +122,7 @@ pub(crate) fn fixture(script: &[u8]) -> GameData {
         levels: vec![level; 2],
         animations: Animations::parse(&globals, &counts).unwrap(),
         palette: [[0; 3]; 256],
+        palette_low: [[0; 3]; 256],
         guard_colours: vec![],
         sounds: BTreeMap::new(),
         music: Music::default(),
