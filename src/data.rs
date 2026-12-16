@@ -9,10 +9,26 @@ use crate::{
 };
 use std::collections::BTreeMap;
 
+pub fn palace(number: u8) -> bool {
+    matches!(number, 4..=6 | 10 | 11 | 14)
+}
+
+pub fn guard_bank(number: u8) -> i16 {
+    match number {
+        3 => 2750,
+        6 => 3750,
+        12 => 4750,
+        13 => 5750,
+        14 | 15 => 0,
+        _ => 1750,
+    }
+}
+
 pub struct GameData {
     pub levels: Vec<Level>,
     pub animations: Animations,
     pub palette: Palette,
+    pub guard_colours: Vec<Palette>,
     pub sounds: BTreeMap<i16, Sound>,
     banks: BTreeMap<i16, Vec<Option<Sprite>>>,
 }
@@ -29,6 +45,13 @@ impl GameData {
         }
         let animations = Animations::parse(app.get(b"DATA", 0)?, app.get(b"ZERO", 0)?)?;
         let palette = graphics::palette(app.get(b"clut", 2000)?)?;
+        let mut guard_colours = Vec::new();
+        for id in 3000..3007 {
+            let mut colours = palette;
+            let table = graphics::palette(app.get(b"clut", id)?)?;
+            colours[105..118].copy_from_slice(&table[..13]);
+            guard_colours.push(colours);
+        }
         for (kind, id) in color.resources.keys() {
             if kind == b"SHPD" {
                 let bank = graphics::decode_bank(
@@ -48,6 +71,7 @@ impl GameData {
             levels,
             animations,
             palette,
+            guard_colours,
             sounds,
             banks,
         })

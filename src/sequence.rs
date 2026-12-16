@@ -47,6 +47,24 @@ impl Frame {
 }
 
 impl Animations {
+    /// Fixed-size tables addressed relative to A5 in Macintosh 1.0.
+    pub(crate) fn table(&self, distance_from_end: usize, len: usize) -> &[u8] {
+        &self.globals[GLOBAL_SIZE - distance_from_end..][..len]
+    }
+
+    /// Sword shape and signed registration offsets for a character pose.
+    pub fn sword(&self, pose: Frame) -> Option<(usize, i16, i16)> {
+        if pose.sword == 0 || pose.sword > 63 {
+            return None;
+        }
+        let entry = self.table(0x4ccc - 4 * usize::from(pose.sword), 4);
+        (entry[0] != 255).then_some((
+            usize::from(entry[0]) + 1,
+            2 * i16::from(entry[1] as i8),
+            2 * i16::from(entry[2] as i8),
+        ))
+    }
+
     pub fn parse(data: &[u8], zero: &[u8]) -> Result<Self, String> {
         let (words, data_tail) = data.as_chunks::<2>();
         let (counts, zero_tail) = zero.as_chunks::<2>();
