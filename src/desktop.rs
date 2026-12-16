@@ -269,6 +269,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
         * 60
         / 1_000_000_000) as u32;
     let mut session = Session::boot(&data, scores, tick_count)?;
+    session.challenge = prefs.challenge;
     if stream.is_none() {
         session.audio(false, false);
     } else if !smoke {
@@ -458,18 +459,25 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 if let Some(stream) = &stream {
                     stream.pause()?;
                 }
-                let outcome = if action == Command::FullScreen {
-                    let fullscreen = !host.fullscreen;
-                    match canvas.window_mut().set_fullscreen(fullscreen) {
-                        Ok(()) => {
-                            host.fullscreen = fullscreen;
-                            prefs.fullscreen = fullscreen;
-                            prefs.write(dir).map(|()| Outcome::Continue)
+                let outcome = match action {
+                    _ if !action.enabled(&session) => Ok(Outcome::Continue),
+                    Command::FullScreen => {
+                        let fullscreen = !host.fullscreen;
+                        match canvas.window_mut().set_fullscreen(fullscreen) {
+                            Ok(()) => {
+                                host.fullscreen = fullscreen;
+                                prefs.fullscreen = fullscreen;
+                                prefs.write(dir).map(|()| Outcome::Continue)
+                            }
+                            Err(e) => Err(e.to_string()),
                         }
-                        Err(e) => Err(e.to_string()),
                     }
-                } else {
-                    files.command(action, &data, &mut session, canvas.window(), &mut pump)
+                    Command::Challenge => {
+                        session.challenge = !session.challenge;
+                        prefs.challenge = session.challenge;
+                        prefs.write(dir).map(|()| Outcome::Continue)
+                    }
+                    _ => files.command(action, &data, &mut session, canvas.window(), &mut pump),
                 };
                 match outcome {
                     Ok(Outcome::Quit) => return Ok(()),

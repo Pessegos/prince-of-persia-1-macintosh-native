@@ -30,6 +30,7 @@ pub enum Command {
     Time,
     Restart,
     FullScreen,
+    Challenge,
 }
 
 use Command::*;
@@ -64,6 +65,7 @@ impl Command {
             Time => "Time Remaining",
             Restart => "Restart Level",
             FullScreen => "Full Screen",
+            Challenge => "Manual Challenge",
         }
     }
 
@@ -87,6 +89,7 @@ impl Command {
     fn checked(self, session: &Session, host: &Host) -> bool {
         match self {
             FullScreen => host.fullscreen,
+            Challenge => session.challenge,
             Pause => session.paused,
             Sounds => session.sounds,
             Music => session.music,
@@ -125,7 +128,7 @@ const GROUPS: [(&str, MenuItems); 4] = [
             Some(Restart),
         ],
     ),
-    ("Options", &[Some(FullScreen)]),
+    ("Options", &[Some(FullScreen), None, Some(Challenge)]),
 ];
 const ROW: i16 = 23;
 

@@ -7,11 +7,23 @@ use std::{
 
 pub const FILE_NAME: &str = "Preferences.txt";
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Preferences {
     pub fullscreen: bool,
+    /// The manual challenge between the first and second levels.
+    pub challenge: bool,
     /// Lines this version does not know, kept for a later one.
     other: Vec<(String, String)>,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            fullscreen: false,
+            challenge: true,
+            other: Vec::new(),
+        }
+    }
 }
 
 impl Preferences {
@@ -31,6 +43,7 @@ impl Preferences {
             };
             match key {
                 "fullscreen" => flag(&mut prefs.fullscreen),
+                "manual challenge" => flag(&mut prefs.challenge),
                 "" => (),
                 _ if !prefs.other.iter().any(|(k, _)| k == key) => {
                     prefs.other.push((key.into(), value.into()));
@@ -43,7 +56,11 @@ impl Preferences {
 
     pub fn text(&self) -> String {
         let flag = |on: bool| if on { "on" } else { "off" };
-        let mut text = format!("fullscreen = {}\n", flag(self.fullscreen));
+        let mut text = format!(
+            "fullscreen = {}\nmanual challenge = {}\n",
+            flag(self.fullscreen),
+            flag(self.challenge)
+        );
         for (key, value) in &self.other {
             text += &format!("{key} = {value}\n");
         }
@@ -93,15 +110,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut prefs = Preferences::parse("future = 3\nfullscreen = off\n");
         prefs.fullscreen = true;
+        prefs.challenge = false;
         prefs.write(dir.path()).unwrap();
         let read = Preferences::read(dir.path()).unwrap();
         assert_eq!(read, prefs);
-        assert_eq!(read.text(), "fullscreen = on\nfuture = 3\n");
+        assert_eq!(
+            read.text(),
+            "fullscreen = on\nmanual challenge = off\nfuture = 3\n"
+        );
     }
 
     #[test]
     fn damaged_values_keep_their_defaults() {
-        let prefs = Preferences::parse("fullscreen = maybe\nno equals sign\n = 4\n");
+        let prefs =
+            Preferences::parse("fullscreen = maybe\nmanual challenge = 1\nno equals sign\n = 4\n");
         assert_eq!(prefs, Preferences::default());
     }
 }

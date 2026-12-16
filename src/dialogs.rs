@@ -238,7 +238,7 @@ impl Files<'_> {
                 return Ok(Outcome::ResetAudio);
             }
             // The window handles the port's own choices.
-            FullScreen => (),
+            FullScreen | Challenge => (),
         }
         Ok(Outcome::Continue)
     }

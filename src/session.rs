@@ -35,6 +35,8 @@ pub struct Session {
     pub saved: bool,
     pub sounds: bool,
     pub music: bool,
+    /// The port can leave out the manual challenge after the first level.
+    pub challenge: bool,
     pub scores: HighScores,
     pub name: String,
     defeat_time: u32,
@@ -74,6 +76,7 @@ impl Session {
             saved: true,
             sounds: true,
             music: true,
+            challenge: true,
             scores,
             name: String::new(),
             defeat_time: 0,
@@ -156,7 +159,7 @@ impl Session {
     pub fn new_game(&mut self, data: &GameData) -> Result<(), String> {
         // CODE 2 $1f5e draws once before every level, including New Game.
         let game = Game::dispatch(data, 1, 3, Clock::default(), self.seed(), false)?;
-        if self.trial_level == Some(1) {
+        if self.challenge && self.trial_level == Some(1) {
             self.begin_trial(data, game.snapshot(), game.entry_seed)?;
         } else {
             self.game.replace(game);
@@ -187,7 +190,7 @@ impl Session {
     pub fn open(&mut self, data: &GameData, save: SaveGame) -> Result<(), String> {
         save.encode()?;
         let seed = self.seed();
-        if self.trial_level.is_some() {
+        if self.challenge && self.trial_level.is_some() {
             self.begin_trial(data, save, seed)?;
         } else {
             self.game.replace(Game::restore_seeded(data, save, seed)?);
@@ -403,7 +406,7 @@ impl Session {
             Status::ReturnToTitle => self.title(),
             Status::Playing if previous != self.game.number => {
                 self.saved = false;
-                if self.trial_level == Some(self.game.number) {
+                if self.challenge && self.trial_level == Some(self.game.number) {
                     self.begin_trial(data, self.game.snapshot(), self.game.entry_seed)?;
                     self.set_mode(Mode::Playing);
                 } else if let Some(scene) =
@@ -602,6 +605,34 @@ mod tests {
             session.open(&data, save).unwrap();
             assert!(!session.in_trial());
             assert_eq!(session.game.snapshot(), save);
+        }
+    }
+
+    #[test]
+    fn without_the_manual_challenge_the_second_level_follows_the_first() {
+        let data = trial_data();
+        for challenge in [true, false] {
+            let mut session = Session::new(&data, HighScores::default()).unwrap();
+            session.challenge = challenge;
+            session.new_game(&data).unwrap();
+            assert!(!session.in_trial());
+            one_step(&mut session, &data);
+            session.skip(&data).unwrap();
+            assert_eq!(session.in_trial(), challenge);
+            assert_eq!(session.game.number, if challenge { 15 } else { 2 });
+            let save = SaveGame {
+                level: 5,
+                hp: 6,
+                remaining: 1200,
+                kills: 12,
+                deaths: 5,
+                checkpoint: false,
+            };
+            session.open(&data, save).unwrap();
+            assert_eq!(session.in_trial(), challenge);
+            if !challenge {
+                assert_eq!(session.game.snapshot(), save);
+            }
         }
     }
 
