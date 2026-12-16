@@ -10,6 +10,7 @@ use crate::{
     save::{HighScores, SaveGame, Score},
     screen::Screen,
     timing::{Clock, Pacer},
+    trial::Trial,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -35,10 +36,17 @@ pub struct Session {
     demo: Demo,
     pacer: Pacer,
     ticks: u64,
+    trial: Option<Trial>,
+    trial_passed: bool,
+    first_seed: Option<u32>,
 }
 
 impl Session {
     pub fn new(data: &GameData, scores: HighScores) -> Result<Self, String> {
+        Self::seeded(data, scores, 0x1234_5678)
+    }
+
+    pub fn seeded(data: &GameData, scores: HighScores, seed: u32) -> Result<Self, String> {
         let mut cinema = Cinema::start(Scene::Opening);
         cinema.enable_scores(!scores.visible().is_empty());
         Ok(Self {
@@ -56,6 +64,9 @@ impl Session {
             demo: Demo::default(),
             pacer: Pacer::default(),
             ticks: 0,
+            trial: None,
+            trial_passed: false,
+            first_seed: Some(seed),
         })
     }
 
@@ -89,11 +100,14 @@ impl Session {
     }
 
     pub fn title(&mut self) {
+        self.trial = None;
         self.set_mode(Mode::Cinema(Scene::Opening));
     }
 
     pub fn new_game(&mut self, data: &GameData) -> Result<(), String> {
-        self.game = Game::new(data)?;
+        let seed = self.first_seed.take().unwrap_or(self.game.environment.seed);
+        self.game = Game::start_seeded(data, 1, 3, Clock::default(), seed)?;
+        self.trial = None;
         self.hud.enter(&self.game);
         self.saved = false;
         self.set_mode(Mode::Playing);
@@ -101,7 +115,16 @@ impl Session {
     }
 
     pub fn open(&mut self, data: &GameData, save: SaveGame) -> Result<(), String> {
-        self.game = Game::restore(data, save)?;
+        save.encode()?;
+        let seed = self.first_seed.unwrap_or(self.game.environment.seed);
+        if self.trial_passed {
+            self.game = Game::restore_seeded(data, save, seed)?;
+        } else {
+            let (trial, game) = Trial::begin(data, save, seed)?;
+            self.trial = Some(trial);
+            self.game = game;
+        }
+        self.first_seed = None;
         self.hud.enter(&self.game);
         self.saved = true;
         self.set_mode(Mode::Playing);
@@ -109,12 +132,26 @@ impl Session {
     }
 
     pub fn retry(&mut self, data: &GameData) -> Result<(), String> {
-        if self.mode == Mode::Playing && !self.game.clock.expired() {
+        if self.mode == Mode::Playing && self.trial.is_none() && !self.game.clock.expired() {
             self.game.retry(data)?;
             self.hud.enter(&self.game);
             self.set_mode(Mode::Playing);
         }
         Ok(())
+    }
+
+    pub fn in_trial(&self) -> bool {
+        self.trial.is_some()
+    }
+
+    pub fn prompt(&self) -> bool {
+        self.trial.as_ref().is_some_and(Trial::prompt)
+    }
+
+    pub fn dismiss(&mut self) {
+        if let Some(trial) = &mut self.trial {
+            trial.dismiss();
+        }
     }
 
     pub fn skip(&mut self, data: &GameData) -> Result<(), String> {
@@ -179,6 +216,27 @@ impl Session {
             }
             return Ok(true);
         }
+        if let Some(trial) = self.trial.as_mut() {
+            if trial.prompt() {
+                return Ok(false);
+            }
+            trial.step(data, &mut self.game, input, self.mixer.busy())?;
+            self.mixer.trigger(data, &self.game.sounds);
+            trial.after_audio(self.mixer.busy());
+            match self.game.status {
+                Status::Complete => {
+                    self.game = trial.resume_seeded(data, self.game.environment.seed)?;
+                    self.trial = None;
+                    self.trial_passed = true;
+                    self.hud.enter(&self.game);
+                    let scene = Scene::before(self.game.number, self.game.clock.minutes());
+                    self.set_mode(scene.map_or(Mode::Playing, Mode::Cinema));
+                }
+                Status::ReturnToTitle => self.title(),
+                _ => (),
+            }
+            return Ok(true);
+        }
         let previous = self.game.number;
         self.game.step_with_audio(data, input, self.mixer.busy())?;
         self.mixer.trigger(data, &self.game.sounds);
@@ -189,7 +247,15 @@ impl Session {
             Status::ReturnToTitle => self.title(),
             Status::Playing if previous != self.game.number => {
                 self.saved = false;
-                if let Some(scene) = Scene::before(self.game.number, self.game.clock.minutes()) {
+                if self.game.number == 2 && !self.trial_passed {
+                    let (trial, game) =
+                        Trial::begin(data, self.game.snapshot(), self.game.entry_seed)?;
+                    self.game = game;
+                    self.trial = Some(trial);
+                    self.set_mode(Mode::Playing);
+                } else if let Some(scene) =
+                    Scene::before(self.game.number, self.game.clock.minutes())
+                {
                     self.set_mode(Mode::Cinema(scene));
                 }
             }
@@ -215,7 +281,11 @@ impl Session {
             Mode::Demo => screen.render(data, &self.game),
             Mode::Playing => {
                 screen.render(data, &self.game);
-                self.hud.render(screen, data, &self.game, self.paused);
+                if let Some(trial) = &self.trial {
+                    trial.render(data, &self.game, screen);
+                } else {
+                    self.hud.render(screen, data, &self.game, self.paused);
+                }
             }
             Mode::EnterName => {
                 screen.palette = data.palette;
@@ -264,6 +334,7 @@ mod tests {
             deaths: 5,
             checkpoint: false,
         };
+        s.trial_passed = true;
         s.open(&data, save).unwrap();
         assert_eq!(s.game.snapshot(), save);
         assert!(s.saved);

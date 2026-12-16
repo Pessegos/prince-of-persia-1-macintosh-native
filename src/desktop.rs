@@ -148,7 +148,10 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
         }
         HighScores::default()
     });
-    let mut session = Session::new(&data, scores)?;
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos() as u32;
+    let mut session = Session::seeded(&data, scores, seed)?;
     if stream.is_none() {
         session.audio(false, false);
     } else if !smoke {
@@ -189,6 +192,15 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     ..
                 } => focus = true,
                 Event::Window { .. } => (),
+                Event::MouseButtonDown { .. }
+                | Event::KeyDown {
+                    keycode: Some(Keycode::Return | Keycode::KpEnter),
+                    repeat: false,
+                    ..
+                } if session.prompt() => {
+                    session.dismiss();
+                    pending = Input::default();
+                }
                 Event::TextInput { text, .. } if typing => {
                     let available = 20_usize.saturating_sub(session.name.chars().count());
                     session

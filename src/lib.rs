@@ -24,3 +24,4 @@ pub mod sequence;
 pub mod session;
 pub mod story;
 pub mod timing;
+pub mod trial;

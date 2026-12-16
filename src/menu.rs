@@ -27,6 +27,9 @@ use Command::*;
 
 impl Command {
     pub fn enabled(self, session: &Session) -> bool {
+        if session.in_trial() {
+            return matches!(self, Quit | About);
+        }
         match self {
             Save | SaveAs | End => session.active(),
             Restart => session.mode == Mode::Playing && !session.game.clock.expired(),
