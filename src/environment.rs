@@ -261,7 +261,14 @@ impl Environment {
                     t.modifier = (t.modifier + 3) & !3;
                     Motion::Raise { permanent: false }
                 }
-                (4, 14) => Motion::Raise { permanent: true },
+                (4, 14) => {
+                    // CODE 4, $2544. A permanent raise latches a fully
+                    // open gate on contact, before its next animation step.
+                    if t.modifier >= 188 {
+                        t.modifier = 255;
+                    }
+                    Motion::Raise { permanent: true }
+                }
                 (4, 6) if t.modifier != 0 => Motion::Slam(0),
                 _ => continue,
             };
@@ -431,8 +438,10 @@ impl Environment {
                         let frame = self.random(256);
                         if frame < 9 && frame != *m {
                             frame
+                        } else if *m < 8 {
+                            *m + 1
                         } else {
-                            m.wrapping_add(1) % 9
+                            0
                         }
                     }
                     10 => {
@@ -503,11 +512,18 @@ impl Environment {
                 sounds.push(mixer::STOP);
                 self.exit_open = true;
                 if self.number == 4 {
-                    // The mirror lookup changes the current tile before
-                    // the last door height is written back in this level.
+                    // CODE 4, $216e and $1bb4. The mirror lookup changes
+                    // the destination room but keeps the door's tile index.
+                    // The torch there returns to frame zero on its next step.
                     if let Some(mirror) = level.tile_mut(Position { room: 4, tile: 4 }) {
                         mirror.kind = 13;
                         mirror.flags = 0;
+                    }
+                    if let Some(target) = level.tile_mut(Position {
+                        room: 4,
+                        tile: pos.tile,
+                    }) {
+                        target.modifier = 43;
                     }
                 } else {
                     *m = 43;
@@ -816,16 +832,41 @@ mod tests {
     }
 
     #[test]
+    fn a_permanent_raise_latches_an_open_gate_immediately() {
+        for (height, expected) in [(187, 187), (188, 255), (235, 255)] {
+            let mut level = Level::parse(&fixture()).unwrap();
+            let mut env = Environment::new(&mut level, 5);
+            level.tile_mut(GATE).unwrap().modifier = height;
+            env.hold_plate(&mut level, PLATE, &mut vec![]);
+            assert_eq!(level.tile(GATE).unwrap().modifier, expected);
+            env.tick(&mut level, None, None, &mut vec![]);
+            assert_eq!(level.tile(GATE).unwrap().modifier, 255);
+        }
+    }
+
+    #[test]
     fn installing_the_mirror_leaves_the_door_one_pixel_lower() {
-        let mut level = Level::parse(&fixture()).unwrap();
+        let exit = Position { room: 2, tile: 12 };
+        let torch = Position { room: 4, tile: 12 };
+        let mut bytes = fixture();
+        bytes[34] = 0;
+        bytes[42] = 16;
+        bytes[102] = 19;
+        bytes[1441] = 0x80 | 0x40 | 12;
+        let mut level = Level::parse(&bytes).unwrap();
         let mut env = Environment::new(&mut level, 4);
+        env.enter(&mut level, torch);
         env.press_plate(&mut level, PLATE);
         for _ in 0..43 {
             env.tick(&mut level, None, None, &mut Vec::new());
         }
         assert!(env.exit_open);
-        assert_eq!(level.tile(EXIT).unwrap().modifier, 42);
+        assert_eq!(level.tile(exit).unwrap().modifier, 42);
         assert_eq!(level.tile(Position { room: 4, tile: 4 }).unwrap().kind, 13);
+        assert_eq!(level.tile(torch).unwrap().modifier, 43);
+        env.seed = 0;
+        env.tick(&mut level, None, None, &mut vec![]);
+        assert_eq!(level.tile(torch).unwrap().modifier, 0);
     }
 
     #[test]
