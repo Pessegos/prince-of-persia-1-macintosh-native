@@ -30,15 +30,13 @@ jobs:
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
       - run: cargo +stable test --locked
       - run: cargo +stable build --release --locked
-      - name: Launch a clean copy without game data
+      - name: Package and launch a clean install
+        id: package
         shell: pwsh
-        env:
-          SDL_VIDEO_DRIVER: dummy
-          SDL_AUDIO_DRIVER: dummy
-        run: |
-          $name = if ($IsWindows) { 'pop1mac.exe' } else { 'pop1mac' }
-          $folder = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'Instalação limpa')
-          Copy-Item -LiteralPath "target/release/$name" -Destination $folder
-          Set-Location -LiteralPath $folder
-          & "./$name" --data-dir 'Game data' --smoke
-          if ($LASTEXITCODE) { throw 'Launch failed' }
+        run: ./scripts/package.ps1
+      - name: Upload the verified package
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.package.outputs.archive }}
+          archive: false
+          if-no-files-found: error
