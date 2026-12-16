@@ -30,6 +30,10 @@ pub struct Extras {
     /// Ctrl draws the sword with nobody in sight. A sword drawn that way
     /// stays out until Down puts it away.
     pub free_sword: bool,
+    /// Up from the second pose of a run start waits for the running jump,
+    /// as Up after the first pose does in the PoP2 port. The Mac and DOS
+    /// still take a standing jump until the fourth pose.
+    pub early_run_jump: bool,
 }
 
 impl Extras {
@@ -37,6 +41,13 @@ impl Extras {
         held_jumps: true,
         quiet_sheathe: true,
         free_sword: true,
+        early_run_jump: true,
+    };
+
+    /// A new player's choices: all but the early running jump.
+    pub const DEFAULT: Self = Self {
+        early_run_jump: false,
+        ..Self::ALL
     };
 }
 
@@ -355,7 +366,10 @@ impl Controls {
         match s.frame {
             15 | 50..=52 => self.standing(s, held),
             48 if held.left && !held.shift && !held.up => Some(43),
-            0..=3 if held.left && held.up => self.jump(),
+            // The extra leaves Up pending at poses 2 and 3, for running().
+            0..=3 if held.left && held.up && !(s.extras.early_run_jump && s.frame >= 2) => {
+                self.jump()
+            }
             67..=69 if held.left || self.keys.forward == Key::Pending => self.jump(),
             4..=14 => self.running(s, held),
             87..=99 => self.hanging(s, held),
@@ -855,6 +869,37 @@ mod tests {
         assert_eq!(controls.offset_x, 3);
         assert_eq!(controls.decide(&state, DIAGONAL), None);
         assert_eq!(controls.offset_x, 0);
+    }
+
+    #[test]
+    fn early_running_jump_keeps_up_from_the_second_pose() {
+        let level = level(&[]);
+        for extras in [Extras::default(), Extras::ALL] {
+            let early = extras.early_run_jump;
+            for frame in 1..=3 {
+                let mut state = State {
+                    extras,
+                    ..standing(&level)
+                };
+                let mut controls = Controls::default();
+                assert_eq!(controls.decide(&state, RIGHT), Some(1));
+                state.action = 1;
+                state.frame = frame;
+                let standing_jump = !early || frame == 1;
+                let choice = controls.decide(&state, DIAGONAL);
+                assert_eq!(choice, standing_jump.then_some(3), "{frame} {early}");
+                if standing_jump {
+                    continue;
+                }
+                // Up stays pending and still needs holding at take-off.
+                for frame in 4..=6 {
+                    state.frame = frame;
+                    assert_eq!(controls.decide(&state, DIAGONAL), None);
+                }
+                state.frame = 7;
+                assert_eq!(controls.decide(&state, DIAGONAL), Some(4));
+            }
+        }
     }
 
     #[test]

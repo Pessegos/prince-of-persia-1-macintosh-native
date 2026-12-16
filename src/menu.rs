@@ -65,6 +65,7 @@ pub enum Command {
     Controller,
     LevelColours,
     HeldJumps,
+    EarlyJump,
     QuietSheathe,
     FreeSword,
     LetterKeys,
@@ -87,6 +88,7 @@ impl Command {
                     | Controller
                     | LevelColours
                     | HeldJumps
+                    | EarlyJump
                     | QuietSheathe
                     | FreeSword
                     | LetterKeys
@@ -127,6 +129,7 @@ impl Command {
             Controller => "Use Controller",
             LevelColours => "DOS Level Colours",
             HeldJumps => "Hold Up to Keep Jumping",
+            EarlyJump => "Early Running Jump",
             QuietSheathe => "No Crouch After Sheathing",
             FreeSword => "Draw Sword with Ctrl",
             LetterKeys => "Move with Letter Keys",
@@ -158,6 +161,7 @@ impl Command {
             Controller => host.controller,
             LevelColours => host.level_colours,
             HeldJumps => session.game.extras.held_jumps,
+            EarlyJump => session.game.extras.early_run_jump,
             QuietSheathe => session.game.extras.quiet_sheathe,
             FreeSword => session.game.extras.free_sword,
             LetterKeys => host.letter_keys,
@@ -221,6 +225,7 @@ const GROUPS: [(&str, MenuItems); 5] = [
         "Controls",
         &[
             Some(HeldJumps),
+            Some(EarlyJump),
             Some(QuietSheathe),
             Some(FreeSword),
             None,

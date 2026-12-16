@@ -703,10 +703,14 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                         prefs.challenge = session.challenge;
                         prefs.write(dir).map(|()| Outcome::Continue)
                     }
-                    Command::HeldJumps | Command::QuietSheathe | Command::FreeSword => {
+                    Command::HeldJumps
+                    | Command::EarlyJump
+                    | Command::QuietSheathe
+                    | Command::FreeSword => {
                         let extras = &mut session.game.extras;
                         let flag = match action {
                             Command::HeldJumps => &mut extras.held_jumps,
+                            Command::EarlyJump => &mut extras.early_run_jump,
                             Command::QuietSheathe => &mut extras.quiet_sheathe,
                             _ => &mut extras.free_sword,
                         };

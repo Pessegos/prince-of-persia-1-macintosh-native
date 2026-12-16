@@ -40,7 +40,7 @@ impl Default for Preferences {
             volumes: [100; 3],
             room_numbers: false,
             level_colours: false,
-            extras: Extras::ALL,
+            extras: Extras::DEFAULT,
             letter_keys: false,
             other: Vec::new(),
         }
@@ -72,6 +72,7 @@ impl Preferences {
                 "held running jumps" => flag(&mut prefs.extras.held_jumps),
                 "quiet sheathe" => flag(&mut prefs.extras.quiet_sheathe),
                 "draw sword with ctrl" => flag(&mut prefs.extras.free_sword),
+                "early running jump" => flag(&mut prefs.extras.early_run_jump),
                 "letter keys" => flag(&mut prefs.letter_keys),
                 "volume" | "music volume" | "sound volume" => {
                     let slot = match key {
@@ -99,7 +100,7 @@ impl Preferences {
         let flag = |on: bool| if on { "on" } else { "off" };
         let [volume, music, sound] = self.volumes;
         let mut text = format!(
-            "fullscreen = {}\nmanual challenge = {}\ncontroller = {}\nmuted = {}\nvolume = {volume}\nmusic volume = {music}\nsound volume = {sound}\nmap room numbers = {}\ndos level colours = {}\nheld running jumps = {}\nquiet sheathe = {}\ndraw sword with ctrl = {}\nletter keys = {}\n",
+            "fullscreen = {}\nmanual challenge = {}\ncontroller = {}\nmuted = {}\nvolume = {volume}\nmusic volume = {music}\nsound volume = {sound}\nmap room numbers = {}\ndos level colours = {}\nheld running jumps = {}\nquiet sheathe = {}\ndraw sword with ctrl = {}\nearly running jump = {}\nletter keys = {}\n",
             flag(self.fullscreen),
             flag(self.challenge),
             flag(self.controller),
@@ -109,6 +110,7 @@ impl Preferences {
             flag(self.extras.held_jumps),
             flag(self.extras.quiet_sheathe),
             flag(self.extras.free_sword),
+            flag(self.extras.early_run_jump),
             flag(self.letter_keys),
         );
         for (key, value) in &self.other {
@@ -176,14 +178,22 @@ mod tests {
         prefs.room_numbers = true;
         prefs.level_colours = true;
         prefs.extras.quiet_sheathe = false;
+        prefs.extras.early_run_jump = true;
         prefs.letter_keys = true;
         prefs.write(dir.path()).unwrap();
         let read = Preferences::read(dir.path()).unwrap();
         assert_eq!(read, prefs);
         assert_eq!(
             read.text(),
-            "fullscreen = on\nmanual challenge = off\ncontroller = off\nmuted = off\nvolume = 80\nmusic volume = 0\nsound volume = 100\nmap room numbers = on\ndos level colours = on\nheld running jumps = on\nquiet sheathe = off\ndraw sword with ctrl = on\nletter keys = on\nfuture = 3\n"
+            "fullscreen = on\nmanual challenge = off\ncontroller = off\nmuted = off\nvolume = 80\nmusic volume = 0\nsound volume = 100\nmap room numbers = on\ndos level colours = on\nheld running jumps = on\nquiet sheathe = off\ndraw sword with ctrl = on\nearly running jump = on\nletter keys = on\nfuture = 3\n"
         );
+    }
+
+    #[test]
+    fn new_players_start_without_the_early_running_jump() {
+        let extras = Preferences::default().extras;
+        assert!(!extras.early_run_jump && extras.held_jumps);
+        assert!(extras.quiet_sheathe && extras.free_sword);
     }
 
     #[test]
