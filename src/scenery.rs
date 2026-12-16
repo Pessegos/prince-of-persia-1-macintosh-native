@@ -147,6 +147,9 @@ fn draw_room(
             tile: index as u8,
         };
         let mut tile = level.tile(pos).unwrap_or(fallback);
+        if tile.kind == 13 && env.is_some_and(|e| e.mirror_pending) {
+            tile.kind = 1;
+        }
         if matches!(tile.kind, 6 | 15) && env.is_some_and(|e| e.pressed(pos)) {
             tile.kind = if tile.kind == 6 { 5 } else { 1 };
             tile.modifier = 0;
@@ -764,6 +767,36 @@ mod tests {
         bytes[2112] = 1;
         bytes[2136..2160].fill(30);
         bytes
+    }
+
+    #[test]
+    fn the_mirror_appears_on_reentry_even_below_the_top_row() {
+        let mut bytes = fixture();
+        bytes[42] = 16;
+        bytes[94] = 1;
+        bytes[107] = 15;
+        bytes[1440] = 0x80 | 0x40 | 12;
+        let mut level = Level::parse(&bytes).unwrap();
+        let mut env = Environment::new(&mut level, 4);
+        let plate = Position { room: 4, tile: 17 };
+        env.enter(&mut level, plate);
+        let draw = |level: &Level, env: &Environment| {
+            player_room(level, 4, true, env, None, Overlaps::default())
+        };
+        let floor = draw(&level, &env);
+        env.press_plate(&mut level, plate);
+        for _ in 0..43 {
+            env.tick(&mut level, None, None, &mut vec![]);
+        }
+        assert_eq!(level.tile(Position { room: 4, tile: 4 }).unwrap().kind, 13);
+        let waiting = draw(&level, &env);
+        assert_eq!(waiting.back, floor.back);
+        assert_eq!(waiting.front, floor.front);
+        env.enter(&mut level, Position { room: 11, tile: 10 });
+        env.enter(&mut level, plate);
+        let revealed = draw(&level, &env);
+        assert!(revealed.back.iter().any(|d| d.slot == 75));
+        assert!(revealed.front.iter().any(|d| d.slot == 77));
     }
 
     #[test]

@@ -28,6 +28,7 @@ pub struct Slab {
 #[derive(Clone, Debug)]
 pub struct Environment {
     pub exit_open: bool,
+    pub(crate) mirror_pending: bool,
     number: u8,
     room: u8,
     row: u8,
@@ -50,6 +51,7 @@ impl Environment {
     pub(crate) fn seeded(level: &mut Level, number: u8, seed: u32) -> Self {
         let mut env = Self {
             exit_open: false,
+            mirror_pending: false,
             number,
             room: 0,
             row: 3,
@@ -128,6 +130,7 @@ impl Environment {
         if self.room != pos.room {
             self.room = pos.room;
             self.row = 3;
+            self.mirror_pending = false;
             self.active.retain(|(_, m)| !matches!(m, Motion::Flicker));
             for tile in 0..30 {
                 let p = Position {
@@ -519,6 +522,9 @@ impl Environment {
                     if let Some(mirror) = level.tile_mut(Position { room: 4, tile: 4 }) {
                         mirror.kind = 13;
                         mirror.flags = 0;
+                        // The room is already on screen. The Mac reveals
+                        // the mirror the next time it paints the whole room.
+                        self.mirror_pending = self.room == 4;
                     }
                     if let Some(target) = level.tile_mut(Position {
                         room: 4,
