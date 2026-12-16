@@ -61,7 +61,7 @@ impl Terrain<'_> {
         edge_distance(actor.foot(&self.data.animations), actor.left)
     }
 
-    fn shift_out_of_wall(&self, actor: &mut Actor, col: i16) {
+    fn shift_out_of_wall(&self, actor: &mut Actor, col: i16) -> i16 {
         if self.tile(actor, col, actor.row).kind == 20 {
             let d = self.edge(actor);
             let delta = if d < 8 && self.tile(actor, col + actor.facing(), actor.row).kind != 20 {
@@ -70,6 +70,9 @@ impl Terrain<'_> {
                 6 - d
             };
             actor.x += actor.facing() * delta;
+            self.col(actor)
+        } else {
+            col
         }
     }
 
@@ -208,10 +211,16 @@ impl Terrain<'_> {
             let Some((l, r)) = barrier(col, tile, bounds.height) else {
                 continue;
             };
-            let delta = if !actor.left && previous.hit_right() <= l && bounds.hit_right() > l {
-                l - bounds.hit_right()
-            } else if actor.left && previous.hit_left() >= r && bounds.hit_left() < r {
-                r - bounds.hit_left()
+            let (delta, crossing) = if (!actor.left || actor.sword)
+                && previous.hit_right() <= l
+                && bounds.hit_right() > l
+            {
+                (l - bounds.hit_right(), 1)
+            } else if (actor.left || actor.sword)
+                && previous.hit_left() >= r
+                && bounds.hit_left() < r
+            {
+                (r - bounds.hit_left(), -1)
             } else {
                 continue;
             };
@@ -219,8 +228,8 @@ impl Terrain<'_> {
                 continue;
             }
             actor.x += delta;
-            let surface = if tile.kind == 20 || (actor.left && matches!(tile.kind, 7 | 12)) {
-                self.tile(actor, col - actor.facing(), actor.row)
+            let surface = if tile.kind == 20 || (crossing < 0 && matches!(tile.kind, 7 | 12)) {
+                self.tile(actor, col - crossing, actor.row)
             } else {
                 tile
             };
@@ -238,6 +247,12 @@ impl Terrain<'_> {
                     return Ok(());
                 }
                 actor.vy = 0;
+                if actor.sword && actor.facing() != crossing {
+                    // Backing into a wall has a separate, silent recoil.
+                    self.next_frame(actor, 65, events)?;
+                    actor.x += actor.facing();
+                    return Ok(());
+                }
                 let seq = if actor.sword {
                     64
                 } else if matches!(actor.frame,24|25|40..=42|102..=106) {
@@ -251,6 +266,44 @@ impl Terrain<'_> {
             break;
         }
         Ok(())
+    }
+
+    fn guard_bump(
+        &self,
+        actor: &mut Actor,
+        col: i16,
+        bounds: Bounds,
+        events: &mut Vec<Event>,
+    ) -> Result<i16, String> {
+        if actor.action != 1 || actor.hp == 0 || !actor.sword {
+            return Ok(col);
+        }
+        // CODE 4, $1898. A guard checks the obstruction behind his
+        // current stance, even when it was already there on the last step.
+        let bars = |at| {
+            let tile = self.tile(actor, at, actor.row);
+            matches!(tile.kind, 4 | 7) && barrier(at, tile, bounds.height).is_some()
+        };
+        let wall = self.tile(actor, col, actor.row).kind == 20;
+        let at = if wall || bars(col) {
+            col
+        } else if !actor.left && bars(col - 1) {
+            col - 1
+        } else {
+            return Ok(col);
+        };
+        let x = 65 + 14 * at;
+        let gap = if actor.left {
+            x + if wall { 0 } else { 8 } - bounds.hit_right()
+        } else {
+            bounds.hit_left() - x - if wall { 13 } else { 15 }
+        };
+        if (-12..0).contains(&gap) {
+            actor.x -= actor.facing() * gap;
+            self.next_frame(actor, 65, events)?;
+            return Ok(self.col(actor));
+        }
+        Ok(col)
     }
 
     fn closing_gate(
@@ -307,6 +360,10 @@ fn spike_state(modifier: u8) -> u8 {
 }
 
 impl Physics {
+    pub(crate) fn overlap(&self) -> Option<Bounds> {
+        self.previous
+    }
+
     pub fn advance(
         &mut self,
         world: &Terrain<'_>,
@@ -331,8 +388,7 @@ impl Physics {
         let bounds = actor.bounds(world.data, world.guard_bank);
         // CODE 3 computes the foot column before a landing, wall impact
         // or sword hit can advance the actor to a second pose.
-        let col = world.col(actor);
-        self.impact = Some((col, bounds));
+        let mut col = world.col(actor);
         let supported = supported_pose(actor, animations);
         // The Mac keeps the pre-impact bounds for the wall check below.
         if guard.is_some_and(|foe| crate::combat::blocks_path(actor, foe)) {
@@ -340,7 +396,9 @@ impl Physics {
             actor.vy = 0;
             world.next_frame(actor, 47, events)?;
         }
-        if let Some(previous) = self.previous {
+        if actor.role != Role::Prince {
+            col = world.guard_bump(actor, col, bounds, events)?;
+        } else if let Some(previous) = self.previous {
             if actor.action != 7 {
                 world.bump(actor, bounds, previous, events)?;
             }
@@ -351,6 +409,7 @@ impl Physics {
         if actor.action != 7 {
             self.previous = Some(bounds);
         }
+        self.impact = Some((col, bounds));
         match actor.action {
             4 => {
                 if actor.vy >= 31 && !self.screamed {
@@ -358,8 +417,8 @@ impl Physics {
                     self.screamed = true;
                 }
                 if actor.y >= baseline(actor.row) {
-                    world.shift_out_of_wall(actor, col);
-                    if floor(world.ahead(actor, 0).kind) {
+                    let landing = world.shift_out_of_wall(actor, col);
+                    if floor(world.tile(actor, landing, actor.row).kind) {
                         world.land(actor, events)?;
                         self.screamed = false;
                     } else {
@@ -373,8 +432,8 @@ impl Physics {
             2 | 3 | 6 => (),
             5 if actor.frame != 109 => (),
             _ if supported_pose(actor, animations) => {
-                world.shift_out_of_wall(actor, col);
-                if !floor(world.ahead(actor, 0).kind) {
+                let standing = world.shift_out_of_wall(actor, col);
+                if !floor(world.tile(actor, standing, actor.row).kind) {
                     world.start_fall(actor, events)?;
                 }
             }
@@ -495,6 +554,85 @@ mod tests {
         assert_eq!(contact_at(&actor, &world, fall, true).unwrap().tile, 21);
         assert_eq!(contact_at(&actor, &world, landing, true).unwrap().tile, 22);
         assert_eq!(contact_at(&actor, &world, landing, false), None);
+    }
+
+    #[test]
+    fn backing_into_a_wall_recoils_silently_without_turning() {
+        let data = crate::data::fixture(&[160]);
+        let mut level = data.levels[1].clone();
+        let pos = Position { room: 1, tile: 28 };
+        *level.tile_mut(Position { tile: 29, ..pos }).unwrap() = WALL;
+        let world = Terrain {
+            data: &data,
+            level: &level,
+            guard_bank: 1750,
+            floating: false,
+        };
+        let mut player = Actor::new(
+            Role::Prince,
+            pos,
+            true,
+            3,
+            data.animations.start(7).unwrap(),
+        );
+        player.sword = true;
+        player.action = 1;
+        player.frame = 156;
+        player.x = 186;
+        let bounds = Bounds {
+            left: 181,
+            right: 197,
+            height: 23,
+            inset: 0,
+        };
+        let previous = Bounds {
+            right: 191,
+            ..bounds
+        };
+        let mut events = Vec::new();
+        world
+            .bump(&mut player, bounds, previous, &mut events)
+            .unwrap();
+        assert_eq!((player.frame, player.x, player.left), (160, 179, true));
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn a_guard_recoils_from_a_closed_gate_but_can_back_under_a_raised_one() {
+        let data = crate::data::fixture(&[160]);
+        let pos = Position { room: 1, tile: 18 };
+        for (height, frame, x) in [(0, 160, 173), (188, 158, 174)] {
+            let mut level = data.levels[1].clone();
+            *level.tile_mut(pos).unwrap() = Tile {
+                kind: 4,
+                flags: 0,
+                modifier: height,
+            };
+            let world = Terrain {
+                data: &data,
+                level: &level,
+                guard_bank: 1750,
+                floating: false,
+            };
+            let mut guard =
+                Actor::new(Role::Guard, pos, true, 3, data.animations.start(7).unwrap());
+            guard.sword = true;
+            guard.action = 1;
+            guard.frame = 158;
+            guard.x = 174;
+            let bounds = Bounds {
+                left: 174,
+                right: 186,
+                height: 29,
+                inset: 0,
+            };
+            let mut events = Vec::new();
+            world
+                .guard_bump(&mut guard, 8, bounds, &mut events)
+                .unwrap();
+            assert_eq!((guard.frame, guard.x), (frame, x));
+            assert!(events.is_empty());
+        }
     }
 
     #[test]

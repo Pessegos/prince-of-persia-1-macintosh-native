@@ -406,10 +406,11 @@ impl Game {
     fn player_traps(&mut self, data: &GameData, events: &mut Vec<Event>) -> Result<(), String> {
         if let Some((_, bounds)) = self.physics.impact {
             let p = &mut self.player;
-            for col in column(bounds.hit_left())..=column(bounds.hit_right()) + 1 {
+            let collision = self.physics.overlap().unwrap_or(bounds);
+            for col in column(collision.hit_left())..=column(collision.hit_right()) + 1 {
                 let jaw = 64 + 14 * col;
-                if bounds.hit_left() <= jaw
-                    && bounds.hit_right() > jaw
+                if collision.hit_left() <= jaw
+                    && collision.hit_right() > jaw
                     && let Some(pos) = position(&self.level, p.room, col, p.row)
                     && let Some(tile) = self.level.tile_mut(pos)
                     && tile.kind == 18

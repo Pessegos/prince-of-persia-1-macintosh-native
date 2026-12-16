@@ -102,11 +102,12 @@ pub(crate) fn fixture(script: &[u8]) -> GameData {
     bytes[2136..2160].fill(30);
     let level = Level::parse(&bytes).unwrap();
 
-    // Both entrance sequences use the same synthetic script.
+    // Entrance, recoil and fall sequences use the same synthetic script.
     let mut globals = vec![0; 0x69e8];
     let end = globals.len();
-    globals[end - 0x74 + 5] = 1;
-    globals[end - 0x74 + 7] = 1;
+    for sequence in [5, 7, 51, 65, 81, 85, 88] {
+        globals[end - 0x74 + sequence] = 1;
+    }
     globals[end - 0x318..end - 0x314].copy_from_slice(&(-0x800_i32).to_be_bytes());
     globals[end - 0x800..end - 0x800 + script.len()].copy_from_slice(script);
     let counts = vec![
