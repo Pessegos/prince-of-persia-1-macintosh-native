@@ -407,7 +407,14 @@ impl Physics {
                 world.bump(actor, bounds, previous, events)?;
             }
             // Turning keeps the intersection flags of the last pose.
-            let current = if actor.action == 7 { previous } else { bounds };
+            let current = if actor.action == 7 {
+                Bounds {
+                    height: bounds.height,
+                    ..previous
+                }
+            } else {
+                bounds
+            };
             world.closing_gate(actor, col, current, previous, events);
         }
         if actor.action != 7 {
