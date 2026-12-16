@@ -294,6 +294,9 @@ impl Screen {
         self.palette = *foe
             .and_then(|_| data.guard_colours.get(variant as usize))
             .unwrap_or(&data.palette);
+        if data.level_colours {
+            crate::graphics::level_colours(game.number, &mut self.palette);
+        }
         self.pixels[..384 * WIDTH].fill(2);
         self.pixels[384 * WIDTH..].fill(1);
         let col = column(player.foot(&data.animations));

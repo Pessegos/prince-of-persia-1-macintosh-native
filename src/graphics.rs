@@ -72,6 +72,78 @@ impl ColourCycle {
     }
 }
 
+/// From version 1.3 the DOS game colours the dungeon of six levels: green
+/// for 3 and 7, olive for 8 and 9, sand for 12 and 13. These replace the
+/// Mac's stone entries 41 to 47 and 52 to 59, which only scenery uses. The
+/// Mac lightness is kept and the hue taken from the DOS palettes.
+const LEVEL_COLOURS: [[[u8; 3]; 15]; 3] = [
+    [
+        [0, 43, 28],
+        [15, 62, 48],
+        [33, 82, 55],
+        [55, 108, 63],
+        [103, 137, 90],
+        [142, 176, 139],
+        [185, 221, 197],
+        [0, 42, 27],
+        [20, 68, 55],
+        [38, 90, 58],
+        [59, 110, 66],
+        [104, 138, 90],
+        [129, 161, 120],
+        [162, 196, 166],
+        [192, 228, 204],
+    ],
+    [
+        [0, 0, 0],
+        [34, 36, 22],
+        [60, 60, 36],
+        [80, 85, 60],
+        [107, 111, 88],
+        [126, 128, 110],
+        [156, 156, 136],
+        [0, 0, 0],
+        [51, 55, 31],
+        [72, 75, 50],
+        [89, 93, 69],
+        [107, 111, 88],
+        [117, 120, 101],
+        [139, 139, 121],
+        [162, 162, 142],
+    ],
+    [
+        [75, 51, 11],
+        [92, 70, 30],
+        [110, 86, 41],
+        [143, 115, 48],
+        [166, 150, 85],
+        [188, 177, 134],
+        [213, 205, 185],
+        [74, 50, 9],
+        [97, 76, 36],
+        [115, 91, 46],
+        [146, 118, 51],
+        [167, 150, 86],
+        [181, 169, 117],
+        [198, 188, 158],
+        [220, 212, 192],
+    ],
+];
+
+/// Give a level the DOS 1.3 dungeon colours, if it has them. DOS also
+/// recolours the final palace room, which the port leaves alone.
+pub fn level_colours(number: u8, palette: &mut Palette) {
+    let scheme = match number {
+        3 | 7 => 0,
+        8 | 9 => 1,
+        12 | 13 => 2,
+        _ => return,
+    };
+    let colours = &LEVEL_COLOURS[scheme];
+    palette[41..48].copy_from_slice(&colours[..7]);
+    palette[52..60].copy_from_slice(&colours[7..]);
+}
+
 /// A skipped pixel. The colour file uses indices 0 through 200, including
 /// opaque black, so the mask can travel with the palette indices.
 pub const TRANSPARENT: u8 = 255;
@@ -279,6 +351,22 @@ fn decode_shape(data: &[u8], budget: &mut usize) -> Result<Sprite, &'static str>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dos_level_colours_change_only_the_stone_of_six_levels() {
+        let base: Palette = std::array::from_fn(|i| [i as u8; 3]);
+        for number in 0..=15 {
+            let mut colours = base;
+            level_colours(number, &mut colours);
+            let changed: Vec<usize> = (0..256).filter(|&i| colours[i] != base[i]).collect();
+            if [3, 7, 8, 9, 12, 13].contains(&number) {
+                let stone: Vec<usize> = (41..48).chain(52..60).collect();
+                assert_eq!(changed, stone, "level {number}");
+            } else {
+                assert!(changed.is_empty(), "level {number}");
+            }
+        }
+    }
 
     #[test]
     fn palette_animation_uses_the_same_draws_as_the_macintosh() {

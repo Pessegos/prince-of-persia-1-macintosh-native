@@ -11,6 +11,7 @@ use pop1mac::{
 #[derive(Default)]
 pub struct Host {
     pub fullscreen: bool,
+    pub level_colours: bool,
     pub controller: bool,
     pub muted: bool,
     /// Master, music and sound volumes in percent.
@@ -60,6 +61,7 @@ pub enum Command {
     Screenshot,
     Screenshots,
     Controller,
+    LevelColours,
 }
 
 use Command::*;
@@ -77,6 +79,7 @@ impl Command {
                     | Screenshot
                     | Screenshots
                     | Controller
+                    | LevelColours
             );
         }
         match self {
@@ -112,6 +115,7 @@ impl Command {
             Screenshot => "Take Screenshot",
             Screenshots => "Show Screenshots",
             Controller => "Use Controller",
+            LevelColours => "DOS Level Colours",
         }
     }
 
@@ -140,6 +144,7 @@ impl Command {
             Challenge => session.challenge,
             Mute => host.muted,
             Controller => host.controller,
+            LevelColours => host.level_colours,
             Pause => session.paused,
             Sounds => session.sounds,
             Music => session.music,
@@ -182,6 +187,7 @@ const GROUPS: [(&str, MenuItems); 4] = [
         "Options",
         &[
             Some(FullScreen),
+            Some(LevelColours),
             None,
             Some(Mute),
             Some(Volume(Slider::Master)),
@@ -456,7 +462,7 @@ mod tests {
             ..Host::default()
         };
         menu.pointer(&font, options + 2, 5, true);
-        let music = ROW * 5 + 3;
+        let music = ROW * 6 + 3;
         assert_eq!(
             menu.pointer(&font, bar + 3 * CELL + 1, music, true),
             Some(SetVolume(Slider::Music, 40))

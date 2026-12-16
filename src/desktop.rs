@@ -188,6 +188,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     keep_aspect(&window);
     set_icon(&window);
     let mut host = Host {
+        level_colours: prefs.level_colours,
         controller: prefs.controller,
         muted: prefs.muted,
         volumes: prefs.volumes,
@@ -276,7 +277,8 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     }
 
     let bytes = assets::load(dir)?;
-    let data = GameData::decode(&Assets::parse(&bytes)?)?;
+    let mut data = GameData::decode(&Assets::parse(&bytes)?)?;
+    data.level_colours = prefs.level_colours;
     let mut screen = Screen::new(data.palette);
     let mut files = Files { dir, current: None };
     let scores = HighScores::read(&dir.join("HIGH")).unwrap_or_else(|e| {
@@ -660,6 +662,12 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     Command::Controller => {
                         host.controller = !host.controller;
                         prefs.controller = host.controller;
+                        prefs.write(dir).map(|()| Outcome::Continue)
+                    }
+                    Command::LevelColours => {
+                        host.level_colours = !host.level_colours;
+                        data.level_colours = host.level_colours;
+                        prefs.level_colours = host.level_colours;
                         prefs.write(dir).map(|()| Outcome::Continue)
                     }
                     Command::Challenge => {
