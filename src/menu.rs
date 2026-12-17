@@ -86,6 +86,8 @@ pub enum Command {
     /// Open the saved games, to save (true) or to load.
     Saves(bool),
     SaveNew(String),
+    /// Give a save another name.
+    Rename(PathBuf, String),
     Overwrite(PathBuf),
     Load(PathBuf),
     Delete(PathBuf),
@@ -906,6 +908,14 @@ impl GameMenu {
     }
 
     /// Characters typed into a new save's name.
+    pub fn pad_name(&mut self, button: Button) -> Option<Command> {
+        let browser = self.saves.as_mut().filter(|_| self.page == Page::Saves)?;
+        match browser.pad(button) {
+            saves::Reply::Command(command) => Some(command),
+            _ => None,
+        }
+    }
+
     pub fn text(&mut self, typed: &str) {
         if let Some(browser) = self.saves.as_mut().filter(|_| self.page == Page::Saves) {
             browser.text(typed);

@@ -1012,7 +1012,12 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     Press::Pad(pad) => host.buttons.action(pad),
                 };
                 let listening = menu.as_ref().is_some_and(GameMenu::listening_buttons);
-                if let (true, Some(open), Press::Pad(pad)) = (listening, &mut menu, press) {
+                if naming && let (Some(open), Press::Pad(Pad::Button(button))) = (&mut menu, press)
+                {
+                    // The D-pad writes a save's name as in the Hall of Fame.
+                    repeat.start(button, Instant::now());
+                    action = open.pad_name(button);
+                } else if let (true, Some(open), Press::Pad(pad)) = (listening, &mut menu, press) {
                     if open.bind_pad(pad, &mut host) {
                         action = Some(Command::Bindings);
                     }
@@ -1120,6 +1125,16 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                             Outcome::Continue
                         })
                     }
+                    Command::Rename(ref path, ref name) => saves::rename(path, name).map(|to| {
+                        if files.current.as_deref() == Some(path.as_path()) {
+                            files.current = Some(to.clone());
+                        }
+                        if let Some(browser) = menu.as_mut().and_then(|open| open.saves.as_mut()) {
+                            let slots = saves::list(&saves::folder(dir), &data);
+                            browser.renamed(slots, path, &to);
+                        }
+                        Outcome::Continue
+                    }),
                     Command::Overwrite(ref path) => files.save(&mut session, path).map(|()| {
                         notice = Some(saved(path));
                         Outcome::Continue

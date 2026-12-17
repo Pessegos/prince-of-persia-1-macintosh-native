@@ -119,13 +119,19 @@ pub fn file_name(name: &str) -> String {
 
 /// Where a new save of this name goes, numbered after any of the same name.
 pub fn new_path(folder: &Path, name: &str) -> PathBuf {
+    free_path(folder, name, None)
+}
+
+/// A path for `name` that no file in the folder takes, apart from `own`.
+fn free_path(folder: &Path, name: &str, own: Option<&std::ffi::OsStr>) -> PathBuf {
     let base = file_name(name);
     let taken = |candidate: &str| {
         std::fs::read_dir(folder).is_ok_and(|entries| {
             entries.flatten().any(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(candidate)
+                Some(e.file_name().as_os_str()) != own
+                    && e.file_name()
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(candidate)
             })
         })
     };
@@ -136,6 +142,20 @@ pub fn new_path(folder: &Path, name: &str) -> PathBuf {
         number += 1;
     }
     folder.join(candidate)
+}
+
+/// Give a save another name. The name is the file's, so the file moves to
+/// it, holding the same game and keeping its date and its place in the
+/// list. A name another save has gets the next number, as a new save does.
+pub fn rename(path: &Path, name: &str) -> Result<PathBuf, String> {
+    let folder = path.parent().unwrap_or(Path::new("."));
+    let own = path.file_name();
+    let target = free_path(folder, name, own);
+    if target.file_name() == own {
+        return Ok(path.to_path_buf());
+    }
+    std::fs::rename(path, &target).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(target)
 }
 
 const MONTHS: [&str; 12] = [
@@ -173,6 +193,8 @@ pub enum Reply {
 enum Focus {
     Tab(usize),
     List,
+    /// The chosen save's name beside the tabs, with its quill.
+    Rename,
     Button(usize),
 }
 
@@ -186,7 +208,12 @@ enum Button {
 }
 
 enum Dialog {
-    Name { text: String, caret: usize },
+    /// A name for a new save, or a new name for the chosen one.
+    Name {
+        text: String,
+        caret: usize,
+        rename: bool,
+    },
     Delete,
     Overwrite,
 }
@@ -205,6 +232,9 @@ const PREVIEW: Rect = Rect::new(
     292 + PREVIEW_WIDTH as i32 + 1,
     LIST_TOP + PREVIEW_HEIGHT as i32 + 1,
 );
+/// The chosen save's full name and the quill that renames it, beside the
+/// tabs and over the preview.
+const NAME: Rect = Rect::new(318, 44, 603, 72);
 const DIALOG: Rect = Rect::centred(400, 166);
 const FIELD: Rect = Rect::new(
     DIALOG.left + 24,
@@ -220,6 +250,8 @@ pub struct SaveBrowser {
     selected: usize,
     scroll: usize,
     focus: Focus,
+    /// The pointer rests on the name, which shows how to rename it.
+    over_name: bool,
     dialog: Option<Dialog>,
     dialog_focus: usize,
     status: String,
@@ -251,6 +283,7 @@ impl SaveBrowser {
             selected,
             scroll: 0,
             focus: Focus::List,
+            over_name: false,
             dialog: None,
             dialog_focus: 1,
             status: String::new(),
@@ -281,15 +314,46 @@ impl SaveBrowser {
         self.status = status.into();
         self.error = error;
         self.dialog = None;
-        if self.slots.is_empty() && self.focus == Focus::List {
+        if self.slots.is_empty() && matches!(self.focus, Focus::List | Focus::Rename) {
             self.focus = Focus::Button(self.buttons().len() - 1);
         }
         self.keep_visible();
     }
 
+    /// The list read again after the chosen save took another name.
+    pub fn renamed(&mut self, slots: Vec<Slot>, from: &Path, to: &Path) {
+        let current = self
+            .current
+            .take()
+            .map(|c| if c == from { to.to_path_buf() } else { c });
+        self.refresh(slots, Some(to), "Save renamed", false);
+        self.current = current;
+    }
+
     /// Whether the Save tab is open.
     pub fn saving(&self) -> bool {
         self.save_mode
+    }
+
+    /// Whether the chosen save can take another name: it holds a game.
+    fn can_rename(&self) -> bool {
+        self.slot().is_some_and(|s| s.save.is_some())
+    }
+
+    fn rename(&mut self) -> Reply {
+        if let Some(text) = self
+            .slot()
+            .filter(|_| self.can_rename())
+            .map(|s| s.name.clone())
+        {
+            self.dialog_focus = 1;
+            self.dialog = Some(Dialog::Name {
+                caret: text.chars().count(),
+                text,
+                rename: true,
+            });
+        }
+        Reply::None
     }
 
     /// A save's name is being typed.
@@ -393,6 +457,7 @@ impl SaveBrowser {
                 self.dialog = Some(Dialog::Name {
                     caret: text.chars().count(),
                     text,
+                    rename: false,
                 });
                 Reply::None
             }
@@ -421,12 +486,28 @@ impl SaveBrowser {
         }
         let path = self.slot().map(|s| s.path.clone());
         match dialog {
-            Dialog::Name { text, caret } => {
-                if text.trim().is_empty() {
-                    self.dialog = Some(Dialog::Name { text, caret });
+            Dialog::Name {
+                text,
+                caret,
+                rename,
+            } => {
+                let name = text.trim().to_string();
+                if name.is_empty() {
+                    self.dialog = Some(Dialog::Name {
+                        text,
+                        caret,
+                        rename,
+                    });
                     return Reply::None;
                 }
-                Reply::Command(Command::SaveNew(text.trim().to_string()))
+                match (rename, path) {
+                    (false, _) => Reply::Command(Command::SaveNew(name)),
+                    // The same name leaves the file as it is.
+                    (true, Some(path)) if self.slot().is_some_and(|s| s.name != name) => {
+                        Reply::Command(Command::Rename(path, name))
+                    }
+                    (true, _) => Reply::None,
+                }
             }
             Dialog::Delete => path.map_or(Reply::None, |p| Reply::Command(Command::Delete(p))),
             Dialog::Overwrite => {
@@ -437,7 +518,7 @@ impl SaveBrowser {
 
     /// Characters typed into the name of a new save.
     pub fn text(&mut self, typed: &str) {
-        if let Some(Dialog::Name { text, caret }) = &mut self.dialog {
+        if let Some(Dialog::Name { text, caret, .. }) = &mut self.dialog {
             for c in typed.chars().filter(|c| !c.is_control()) {
                 if text.chars().count() >= NAME_LIMIT {
                     break;
@@ -452,8 +533,30 @@ impl SaveBrowser {
         }
     }
 
+    /// A controller button in the name dialog: the D-pad writes the name
+    /// one letter at a time, as in the Hall of Fame's.
+    pub fn pad(&mut self, button: sdl3::gamepad::Button) -> Reply {
+        let Some(Dialog::Name { text, caret, .. }) = &mut self.dialog else {
+            return Reply::None;
+        };
+        match crate::pad::name_button(button, text, NAME_LIMIT) {
+            Some(crate::pad::Naming::Submit) => {
+                self.dialog_focus = 1;
+                self.answer()
+            }
+            Some(crate::pad::Naming::Cancel) => {
+                self.dialog = None;
+                Reply::None
+            }
+            Some(crate::pad::Naming::Edit) | None => {
+                *caret = text.chars().count();
+                Reply::None
+            }
+        }
+    }
+
     pub fn key(&mut self, key: Keycode, shift: bool) -> Reply {
-        if let Some(Dialog::Name { text, caret }) = &mut self.dialog {
+        if let Some(Dialog::Name { text, caret, .. }) = &mut self.dialog {
             let count = text.chars().count();
             let at =
                 |text: &str, n: usize| text.char_indices().nth(n).map_or(text.len(), |(i, _)| i);
@@ -504,21 +607,28 @@ impl SaveBrowser {
                         Reply::None
                     }
                     Focus::List => self.primary(),
+                    Focus::Rename => self.rename(),
                     Focus::Button(i) => self.press(self.buttons()[i]),
                 };
             }
             Keycode::Tab => {
+                // Tabs, the list, the name and the buttons, in turn.
                 let order = |f: Focus| match f {
                     Focus::Tab(_) => 0,
                     Focus::List => 1,
-                    Focus::Button(_) => 2,
+                    Focus::Rename => 2,
+                    Focus::Button(_) => 3,
                 };
-                let next = (order(self.focus) + if shift { 2 } else { 1 }) % 3;
-                self.focus = match next {
-                    0 => Focus::Tab(usize::from(!self.save_mode)),
-                    1 if !self.slots.is_empty() => Focus::List,
-                    1 | 2 => Focus::Button(buttons - 1),
-                    _ => Focus::List,
+                let mut next = order(self.focus);
+                self.focus = loop {
+                    next = (next + if shift { 3 } else { 1 }) % 4;
+                    match next {
+                        0 => break Focus::Tab(usize::from(!self.save_mode)),
+                        1 if !self.slots.is_empty() => break Focus::List,
+                        2 if self.can_rename() => break Focus::Rename,
+                        3 => break Focus::Button(buttons - 1),
+                        _ => (),
+                    }
                 };
             }
             Keycode::Up => match self.focus {
@@ -526,13 +636,16 @@ impl SaveBrowser {
                     self.focus = Focus::Tab(usize::from(!self.save_mode));
                 }
                 Focus::List => self.selected -= 1,
+                Focus::Rename => self.focus = Focus::Tab(1),
                 Focus::Button(_) if !self.slots.is_empty() => self.focus = Focus::List,
                 Focus::Button(_) => self.focus = Focus::Tab(usize::from(!self.save_mode)),
                 Focus::Tab(_) => (),
             },
             Keycode::Down => match self.focus {
-                Focus::Tab(_) if !self.slots.is_empty() => self.focus = Focus::List,
-                Focus::Tab(_) => self.focus = Focus::Button(buttons - 1),
+                Focus::Tab(_) | Focus::Rename if !self.slots.is_empty() => {
+                    self.focus = Focus::List;
+                }
+                Focus::Tab(_) | Focus::Rename => self.focus = Focus::Button(buttons - 1),
                 Focus::List if self.selected + 1 < self.slots.len() => self.selected += 1,
                 Focus::List => self.focus = Focus::Button(buttons - 1),
                 Focus::Button(_) => (),
@@ -544,7 +657,12 @@ impl SaveBrowser {
             Keycode::Left | Keycode::Right => {
                 let right = key == Keycode::Right;
                 match self.focus {
+                    // The name stands to the right of the tabs and the list.
+                    Focus::Tab(1) | Focus::List if right && self.can_rename() => {
+                        self.focus = Focus::Rename;
+                    }
                     Focus::Tab(_) => self.focus = Focus::Tab(usize::from(right)),
+                    Focus::Rename if !right => self.focus = Focus::Tab(1),
                     Focus::Button(i) => {
                         self.focus = Focus::Button(if right {
                             (i + 1).min(buttons - 1)
@@ -552,10 +670,13 @@ impl SaveBrowser {
                             i.saturating_sub(1)
                         });
                     }
-                    Focus::List => (),
+                    Focus::List | Focus::Rename => (),
                 }
             }
             _ => (),
+        }
+        if self.focus == Focus::Rename && !self.can_rename() {
+            self.focus = Focus::List;
         }
         self.keep_visible();
         Reply::None
@@ -587,6 +708,14 @@ impl SaveBrowser {
                     }
                     return self.answer();
                 }
+            }
+            return Reply::None;
+        }
+        self.over_name = self.can_rename() && NAME.contains(x, y);
+        if self.over_name {
+            if click {
+                self.focus = Focus::Rename;
+                return self.rename();
             }
             return Reply::None;
         }
@@ -652,6 +781,7 @@ impl SaveBrowser {
                 None,
             );
         }
+        self.render_name(canvas);
         canvas.line((36, 83), (PANEL.right - 20, 83), ui::RULE);
         if self.slots.is_empty() {
             canvas.text(
@@ -808,19 +938,72 @@ impl SaveBrowser {
         }
     }
 
+    /// The chosen save's full name with the quill that renames it, lit
+    /// while chosen; the pointer over it shows what a click does.
+    fn render_name(&self, canvas: &mut Canvas<'_>) {
+        let Some(slot) = self.slot() else {
+            return;
+        };
+        let usable = self.can_rename();
+        let modal = self.dialog.is_some();
+        let lit = usable && !modal && (self.focus == Focus::Rename || self.over_name);
+        if lit {
+            canvas.rectangle(
+                NAME,
+                ui::ACTIVE_FIELD,
+                if self.focus == Focus::Rename {
+                    ui::ACCENT
+                } else {
+                    ui::ROW_EDGE
+                },
+            );
+        }
+        let left = if usable {
+            quill(canvas, NAME.left + 8, NAME.top + 6);
+            NAME.left + 30
+        } else {
+            NAME.left + 8
+        };
+        let colour = if lit { ui::ACTIVE } else { ui::ACCENT };
+        let room = NAME.right - 8 - left;
+        let end = canvas.text(
+            &slot.name,
+            left,
+            NAME.top + 8,
+            colour,
+            Align::Left,
+            Some(room),
+        );
+        if lit {
+            canvas.line((left, NAME.top + 21), (end - 1, NAME.top + 21), ui::ACTIVE);
+        }
+        if usable && self.over_name && !modal {
+            let tip = Rect::new(
+                NAME.right - 110,
+                NAME.bottom + 4,
+                NAME.right,
+                NAME.bottom + 24,
+            );
+            canvas.rectangle(tip, ui::SELECTED, ui::ROW_EDGE);
+            let (x, y) = tip.middle();
+            canvas.text_middle("Rename save", x, y, ui::TEXT, tip.width() - 8);
+        }
+    }
+
     fn render_dialog(&self, canvas: &mut Canvas<'_>, dialog: &Dialog) {
         canvas.dim(140);
         canvas.panel(DIALOG);
         let middle = (DIALOG.left + DIALOG.right) / 2;
         let name = self.slot().map_or("", |s| s.name.as_str());
         let (title, action) = match dialog {
-            Dialog::Name { .. } => ("New save", "Save"),
+            Dialog::Name { rename: false, .. } => ("New save", "Save"),
+            Dialog::Name { rename: true, .. } => ("Rename save", "Rename"),
             Dialog::Delete => ("Delete save?", "Delete"),
             Dialog::Overwrite => ("Overwrite save?", "Overwrite"),
         };
         canvas.heading(title, middle, DIALOG.top + 20, ui::ACCENT, Align::Centre);
         match dialog {
-            Dialog::Name { text, caret } => {
+            Dialog::Name { text, caret, .. } => {
                 canvas.rectangle(FIELD, ui::ACTIVE_FIELD, ui::ACCENT);
                 let x = FIELD.left + 10;
                 let y = FIELD.top + 8;
@@ -884,6 +1067,41 @@ impl SaveBrowser {
             .enumerate()
         {
             canvas.button(rect, label, i == self.dialog_focus);
+        }
+    }
+}
+
+/// The quill beside a save's name, in light and shade with a gold nib.
+const QUILL: [&str; 16] = [
+    "............DD",
+    "...........DWD",
+    "..........DWWD",
+    ".........DWWGD",
+    "........DWWWD.",
+    ".......DWWWGD.",
+    "......DWWWGD..",
+    "......DWWGD...",
+    ".....DWWWD....",
+    ".....DWGD.....",
+    "....DWWD......",
+    "....DGD.......",
+    "...DD.........",
+    "...N..........",
+    "..N...........",
+    ".N............",
+];
+
+fn quill(canvas: &mut Canvas<'_>, left: i32, top: i32) {
+    for (y, line) in QUILL.iter().enumerate() {
+        for (x, key) in line.bytes().enumerate() {
+            let colour = match key {
+                b'W' => [238, 235, 230],
+                b'G' => [176, 174, 172],
+                b'D' => [64, 64, 62],
+                b'N' => ui::ACCENT,
+                _ => continue,
+            };
+            canvas.point(left + x as i32, top + y as i32, colour);
         }
     }
 }
