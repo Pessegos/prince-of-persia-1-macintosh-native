@@ -11,17 +11,53 @@ use crate::{
 };
 use std::collections::VecDeque;
 
-/// Levels offered on the map. Level 15 is the copy protection.
-pub const LEVELS: std::ops::RangeInclusive<u8> = 1..=14;
+/// The map's pages, one for each level. Level 13 carries straight on from
+/// level 12, so it shares level 12's page. Level 15 is the copy
+/// protection.
+pub const PAGES: [u8; 13] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14];
+/// Level 12 ends in its room 23, which is room 23 of level 13.
+const JOIN: (u8, u8) = (12, 23);
+/// Rooms left off the map: level 13's room 24 is only there to hold a
+/// switch, and entering level 14's room 5 ends the game.
+const HIDDEN: [Spot; 2] = [Spot::new(13, 24), Spot::new(14, 5)];
+/// Three levels end on entering a room rather than at a door.
+const STORY_ENDS: [Spot; 3] = [Spot::new(6, 3), Spot::new(12, 23), Spot::new(14, 5)];
 /// A room picture is 640 by 384. The top six lines repeat the floor of
 /// the room above, so rooms stacked in a column overlap by that much.
 pub const ROOM_WIDTH: usize = WIDTH;
 pub const ROOM_HEIGHT: usize = 384;
 pub const ROOM_PITCH: usize = 378;
 
+/// The page that shows a level's rooms.
+pub fn page_of(level: u8) -> Option<u8> {
+    match level {
+        13 => Some(12),
+        _ => PAGES.contains(&level).then_some(level),
+    }
+}
+
+/// The page before or after another one.
+pub fn page_step(page: u8, step: isize) -> Option<u8> {
+    let at = PAGES.iter().position(|&p| p == page)?;
+    PAGES.get(at.checked_add_signed(step)?).copied()
+}
+
+/// A room of a level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Spot {
+    pub level: u8,
+    pub room: u8,
+}
+
+impl Spot {
+    pub const fn new(level: u8, room: u8) -> Self {
+        Self { level, room }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cell {
-    pub room: u8,
+    pub spot: Spot,
     pub column: u8,
     pub row: u8,
 }
@@ -33,15 +69,15 @@ pub struct Layout {
     /// Rooms reachable from the start, in the order they were found.
     pub cells: Vec<Cell>,
     /// Where the Prince first appears.
-    pub start: u8,
+    pub start: Spot,
     /// Rooms with an exit door.
-    pub exits: Vec<u8>,
+    pub exits: Vec<Spot>,
 }
 
 impl Layout {
     /// Follow the links from the starting room. Each room takes the grid
     /// cell its first neighbour gives it.
-    pub fn of(level: &Level) -> Self {
+    pub fn of(level: &Level, number: u8) -> Self {
         let first = level.start.room;
         let mut found: Vec<(u8, i16, i16)> = vec![(first, 0, 0)];
         let mut queue = VecDeque::from([0]);
@@ -65,28 +101,94 @@ impl Layout {
                 queue.push_back(found.len() - 1);
             }
         }
+        let start = Spot::new(number, first);
+        let exits = found
+            .iter()
+            .map(|&(room, ..)| room)
+            .filter(|&room| room != first)
+            .filter(|&room| {
+                level
+                    .room(room)
+                    .is_some_and(|r| r.tiles.iter().any(|t| t.kind == 16))
+            })
+            .map(|room| Spot::new(number, room))
+            .collect();
+        let found = found
+            .into_iter()
+            .map(|(room, x, y)| (Spot::new(number, room), x, y))
+            .collect();
+        Self::fit(found, start, exits)
+    }
+
+    /// The rooms on a page of the map: level 13 is laid over level 12
+    /// from the room where one becomes the other, and where both have a
+    /// room, level 12's stays.
+    pub fn page(data: &GameData, page: u8) -> Option<Self> {
+        let level = |number: u8| data.levels.get(usize::from(number));
+        let mut layout = Self::of(level(page)?, page);
+        if page == JOIN.0 {
+            let next = Self::of(level(page + 1)?, page + 1);
+            layout = layout.join(&next, JOIN.1);
+        }
+        for end in STORY_ENDS {
+            if layout.cell(end).is_some() && !layout.exits.contains(&end) {
+                layout.exits.push(end);
+            }
+        }
+        let found = layout
+            .cells
+            .iter()
+            .filter(|c| !HIDDEN.contains(&c.spot))
+            .map(|c| (c.spot, i16::from(c.column), i16::from(c.row)))
+            .collect();
+        Some(Self::fit(found, layout.start, layout.exits))
+    }
+
+    /// This level's `room` becomes the same room of the next level, laid
+    /// out from there.
+    fn join(&self, next: &Self, room: u8) -> Self {
+        let level = self.start.level;
+        let (Some(here), Some(there)) = (
+            self.cell(Spot::new(level, room)),
+            next.cell(Spot::new(next.start.level, room)),
+        ) else {
+            return self.clone();
+        };
+        let mut found: Vec<(Spot, i16, i16)> = self
+            .cells
+            .iter()
+            .filter(|c| c.spot != here.spot)
+            .map(|c| (c.spot, i16::from(c.column), i16::from(c.row)))
+            .collect();
+        let dx = i16::from(here.column) - i16::from(there.column);
+        let dy = i16::from(here.row) - i16::from(there.row);
+        for c in &next.cells {
+            let (x, y) = (i16::from(c.column) + dx, i16::from(c.row) + dy);
+            if !found.iter().any(|&(_, fx, fy)| (fx, fy) == (x, y)) {
+                found.push((c.spot, x, y));
+            }
+        }
+        let exits = self.exits.iter().chain(&next.exits).copied().collect();
+        Self::fit(found, self.start, exits)
+    }
+
+    /// Rooms on a grid that starts at the top left one.
+    fn fit(found: Vec<(Spot, i16, i16)>, start: Spot, exits: Vec<Spot>) -> Self {
         let left = found.iter().map(|f| f.1).min().unwrap_or(0);
         let top = found.iter().map(|f| f.2).min().unwrap_or(0);
         let columns = found.iter().map(|f| f.1 - left + 1).max().unwrap_or(1) as u8;
         let rows = found.iter().map(|f| f.2 - top + 1).max().unwrap_or(1) as u8;
         let cells: Vec<Cell> = found
             .iter()
-            .map(|&(room, x, y)| Cell {
-                room,
+            .map(|&(spot, x, y)| Cell {
+                spot,
                 column: (x - left) as u8,
                 row: (y - top) as u8,
             })
             .collect();
-        let start = level.start.room;
-        let exits = cells
-            .iter()
-            .map(|c| c.room)
-            .filter(|&room| room != start)
-            .filter(|&room| {
-                level
-                    .room(room)
-                    .is_some_and(|r| r.tiles.iter().any(|t| t.kind == 16))
-            })
+        let exits = exits
+            .into_iter()
+            .filter(|&e| cells.iter().any(|c| c.spot == e))
             .collect();
         Self {
             columns,
@@ -97,39 +199,39 @@ impl Layout {
         }
     }
 
-    pub fn cell(&self, room: u8) -> Option<Cell> {
-        self.cells.iter().copied().find(|c| c.room == room)
+    pub fn cell(&self, spot: Spot) -> Option<Cell> {
+        self.cells.iter().copied().find(|c| c.spot == spot)
     }
 
-    pub fn at(&self, column: u8, row: u8) -> Option<u8> {
+    pub fn at(&self, column: u8, row: u8) -> Option<Spot> {
         self.cells
             .iter()
             .find(|c| (c.column, c.row) == (column, row))
-            .map(|c| c.room)
+            .map(|c| c.spot)
     }
 
     /// The nearest allowed room in a direction on the grid, preferring
     /// rooms in line with the current one.
     pub fn neighbour(
         &self,
-        room: u8,
+        spot: Spot,
         dx: i16,
         dy: i16,
-        allowed: impl Fn(u8) -> bool,
-    ) -> Option<u8> {
-        let from = self.cell(room)?;
+        allowed: impl Fn(Spot) -> bool,
+    ) -> Option<Spot> {
+        let from = self.cell(spot)?;
         let (fx, fy) = (i16::from(from.column), i16::from(from.row));
         self.cells
             .iter()
-            .filter(|c| allowed(c.room))
+            .filter(|c| allowed(c.spot))
             .filter_map(|c| {
                 let (x, y) = (i16::from(c.column) - fx, i16::from(c.row) - fy);
                 let ahead = x * dx + y * dy;
                 let aside = (x * dy).abs() + (y * dx).abs();
-                (ahead > 0).then_some((ahead + 2 * aside, aside, c.room))
+                (ahead > 0).then_some((ahead + 2 * aside, aside, c.column, c.row, c.spot))
             })
-            .min()
-            .map(|(.., room)| room)
+            .min_by_key(|&(a, b, c, r, _)| (a, b, c, r))
+            .map(|(.., spot)| spot)
     }
 }
 
@@ -175,10 +277,10 @@ pub fn entries(level: &Level, room: u8) -> Vec<u8> {
     ranked.into_iter().map(|(_, t)| t).collect()
 }
 
-/// Pictures of every room in a level as the Prince would find it on
-/// arrival, with its guard at the starting post.
+/// Pictures of every room on a page of the map as the Prince would find
+/// it on arrival, with its guard at the starting post.
 pub struct Pictures {
-    pub number: u8,
+    pub page: u8,
     pub layout: Layout,
     /// RGB, `columns * 640` wide and `rows * 378 + 6` high.
     pub pixels: Vec<u8>,
@@ -187,18 +289,13 @@ pub struct Pictures {
 }
 
 impl Pictures {
-    pub fn render(data: &GameData, number: u8) -> Result<Self, String> {
-        let base = Game::start(data, number, 3, Clock::default())?;
-        let mut layout = Layout::of(&base.level);
-        // Three levels end on entering a room rather than at a door.
-        if let Some(room) = match number {
-            6 => Some(3),
-            12 => Some(23),
-            14 => Some(5),
-            _ => None,
-        } && !layout.exits.contains(&room)
-        {
-            layout.exits.push(room);
+    pub fn render(data: &GameData, page: u8) -> Result<Self, String> {
+        let layout = Layout::page(data, page).ok_or(format!("There is no level {page}"))?;
+        let mut bases: Vec<Game> = Vec::new();
+        for cell in &layout.cells {
+            if !bases.iter().any(|g| g.number == cell.spot.level) {
+                bases.push(Game::start(data, cell.spot.level, 3, Clock::default())?);
+            }
         }
         let width = usize::from(layout.columns) * ROOM_WIDTH;
         let height = usize::from(layout.rows) * ROOM_PITCH + ROOM_HEIGHT - ROOM_PITCH;
@@ -209,8 +306,11 @@ impl Pictures {
         // Lower rooms cover the floor strip they share with the room above.
         cells.sort_by_key(|c| c.row);
         for cell in cells {
+            let Some(base) = bases.iter().find(|g| g.number == cell.spot.level) else {
+                continue;
+            };
             let mut game = base.clone();
-            game.overview(data, cell.room)?;
+            game.overview(data, cell.spot.room)?;
             screen.render_overview(data, &game);
             screen.rgb(&mut rgb);
             let x0 = usize::from(cell.column) * ROOM_WIDTH;
@@ -222,7 +322,7 @@ impl Pictures {
             }
         }
         Ok(Self {
-            number,
+            page,
             layout,
             pixels,
             width,
@@ -284,15 +384,14 @@ pub fn shrink(source: &[u8], width: usize, height: usize, to_w: usize, to_h: usi
     out
 }
 
-/// Whether the map offers a room: one on the level's grid with floor to
-/// stand on, or the start.
+/// Whether the map offers a room: one on its page with floor to stand
+/// on, or the level's start.
 pub fn reachable(data: &GameData, number: u8, room: u8) -> bool {
-    let Some(level) = data.levels.get(usize::from(number)) else {
+    let (Some(level), Some(page)) = (data.levels.get(usize::from(number)), page_of(number)) else {
         return false;
     };
-    LEVELS.contains(&number)
-        && (1..=ROOMS as u8).contains(&room)
-        && Layout::of(level).cell(room).is_some()
+    (1..=ROOMS as u8).contains(&room)
+        && Layout::page(data, page).is_some_and(|l| l.cell(Spot::new(number, room)).is_some())
         && (room == level.start.room || !entries(level, room).is_empty())
 }
 
@@ -323,26 +422,119 @@ mod tests {
 
     #[test]
     fn rooms_take_the_cells_their_links_give() {
-        let layout = Layout::of(&level());
+        let layout = Layout::of(&level(), 1);
+        let spot = |room| Some(Spot::new(1, room));
         assert_eq!((layout.columns, layout.rows), (3, 2));
-        assert_eq!(layout.at(0, 0), Some(1));
-        assert_eq!(layout.at(2, 0), Some(3));
-        assert_eq!(layout.at(1, 1), Some(4));
+        assert_eq!(layout.at(0, 0), spot(1));
+        assert_eq!(layout.at(2, 0), spot(3));
+        assert_eq!(layout.at(1, 1), spot(4));
         assert_eq!(layout.at(0, 1), None);
-        assert_eq!(layout.start, 1);
-        assert!(layout.cell(5).is_none());
+        assert_eq!(layout.start, Spot::new(1, 1));
+        assert!(layout.cell(Spot::new(1, 5)).is_none());
     }
 
     #[test]
     fn arrows_move_to_the_nearest_room_in_line() {
-        let layout = Layout::of(&level());
+        let layout = Layout::of(&level(), 1);
         let any = |_| true;
-        assert_eq!(layout.neighbour(1, 1, 0, any), Some(2));
-        assert_eq!(layout.neighbour(1, 0, 1, any), Some(4));
-        assert_eq!(layout.neighbour(3, 0, 1, any), Some(4));
-        assert_eq!(layout.neighbour(4, 0, -1, any), Some(2));
-        assert_eq!(layout.neighbour(1, -1, 0, any), None);
-        assert_eq!(layout.neighbour(1, 1, 0, |r| r != 2), Some(3));
+        let go = |from, dx, dy, allowed: &dyn Fn(Spot) -> bool| {
+            layout
+                .neighbour(Spot::new(1, from), dx, dy, allowed)
+                .map(|s| s.room)
+        };
+        assert_eq!(go(1, 1, 0, &any), Some(2));
+        assert_eq!(go(1, 0, 1, &any), Some(4));
+        assert_eq!(go(3, 0, 1, &any), Some(4));
+        assert_eq!(go(4, 0, -1, &any), Some(2));
+        assert_eq!(go(1, -1, 0, &any), None);
+        assert_eq!(go(1, 1, 0, &|s: Spot| s.room != 2), Some(3));
+    }
+
+    /// A level of plain floor with the given links (left, right, up,
+    /// down) and an exit door in `door`.
+    fn linked(start: u8, links: &[(u8, [u8; 4])], door: Option<u8>) -> Level {
+        let mut data = [0; 2304];
+        data[..720].fill(1);
+        if let Some(room) = door {
+            data[usize::from(room - 1) * 30 + 15] = 16;
+        }
+        for &(room, link) in links {
+            let at = 1952 + usize::from(room - 1) * 4;
+            data[at..at + 4].copy_from_slice(&link);
+        }
+        data[2112..2115].copy_from_slice(&[start, 15, 0]);
+        data[2136..2160].fill(30);
+        Level::parse(&data).unwrap()
+    }
+
+    fn campaign() -> GameData {
+        let mut data = crate::data::fixture(&[]);
+        let mut levels = vec![data.levels[0].clone(); 15];
+        // Level 12 runs left from room 1 into room 23, where level 13
+        // begins. Level 13's room 13 stands where level 12's room 1 is.
+        levels[12] = linked(
+            1,
+            &[(1, [23, 2, 0, 0]), (2, [1, 0, 0, 0]), (23, [0, 1, 0, 0])],
+            None,
+        );
+        levels[13] = linked(
+            23,
+            &[
+                (23, [4, 13, 17, 0]),
+                (13, [23, 0, 0, 0]),
+                (17, [0, 0, 0, 23]),
+                (4, [24, 23, 0, 0]),
+                (24, [0, 4, 0, 0]),
+            ],
+            Some(4),
+        );
+        levels[14] = linked(1, &[(1, [5, 0, 0, 0]), (5, [0, 1, 0, 0])], None);
+        data.levels = levels;
+        data
+    }
+
+    #[test]
+    fn level_thirteen_carries_on_across_level_twelves_page() {
+        let data = campaign();
+        let layout = Layout::page(&data, 12).unwrap();
+        assert_eq!((layout.columns, layout.rows), (4, 2));
+        let row: Vec<_> = (0..4).map(|c| layout.at(c, 1)).collect();
+        assert_eq!(
+            row,
+            [
+                Some(Spot::new(13, 4)),
+                Some(Spot::new(13, 23)),
+                Some(Spot::new(12, 1)),
+                Some(Spot::new(12, 2))
+            ]
+        );
+        assert_eq!(layout.at(1, 0), Some(Spot::new(13, 17)));
+        assert_eq!(layout.start, Spot::new(12, 1));
+        assert_eq!(layout.exits, [Spot::new(13, 4)]);
+        // Level 12's last room, level 13's copy of level 12 and the room
+        // that only holds a switch are not on the map.
+        for (level, room) in [(12, 23), (13, 13), (13, 24)] {
+            assert!(layout.cell(Spot::new(level, room)).is_none());
+            assert!(!reachable(&data, level, room));
+        }
+        assert!(reachable(&data, 13, 23));
+        assert!(reachable(&data, 13, 4));
+        let last = Layout::page(&data, 14).unwrap();
+        assert_eq!(last.cells.len(), 1);
+        assert!(last.exits.is_empty());
+        assert!(!reachable(&data, 14, 5));
+        assert!(reachable(&data, 14, 1));
+    }
+
+    #[test]
+    fn pages_skip_level_thirteen() {
+        assert_eq!(page_of(13), Some(12));
+        assert_eq!(page_of(14), Some(14));
+        assert_eq!(page_of(15), None);
+        assert_eq!(page_step(12, 1), Some(14));
+        assert_eq!(page_step(14, -1), Some(12));
+        assert_eq!(page_step(14, 1), None);
+        assert_eq!(page_step(1, -1), None);
     }
 
     #[test]

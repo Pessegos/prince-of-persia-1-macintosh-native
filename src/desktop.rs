@@ -557,7 +557,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                         menu = Some(GameMenu::new(Page::Tools));
                     }
                     Some(devmap::Action::Teleport(level, room)) => {
-                        map_level = level;
+                        map_level = view.level;
                         let was_active = session.active();
                         match session.teleport(&data, level, room) {
                             Ok(()) => {

@@ -8,7 +8,7 @@
 use pop1mac::{
     data::GameData,
     font::Font,
-    map::{self, LEVELS, Pictures, ROOM_HEIGHT, ROOM_PITCH, ROOM_WIDTH},
+    map::{self, PAGES, Pictures, ROOM_HEIGHT, ROOM_PITCH, ROOM_WIDTH, Spot},
     screen::{Screen, WIDTH},
     session::{Mode, Session},
 };
@@ -80,11 +80,18 @@ pub enum Action {
     Close,
     /// Back to the Developer Tools page.
     Tools,
+    /// Start the level in the room.
     Teleport(u8, u8),
-    /// Show another level.
+    /// Show another page.
     Level(u8),
     /// The room numbers were switched on or off.
     Numbers,
+}
+
+impl Action {
+    fn teleport(spot: Spot) -> Self {
+        Self::Teleport(spot.level, spot.room)
+    }
 }
 
 /// A rectangle in page units. It is drawn over `left..=right` and
@@ -168,17 +175,18 @@ impl Geometry {
 }
 
 pub struct DevMap {
+    /// The page shown: the level, or level 12 for levels 12 and 13.
     pub level: u8,
     pictures: Pictures,
-    selectable: Vec<u8>,
+    selectable: Vec<Spot>,
     /// The room under the pointer.
-    hover: Option<u8>,
+    hover: Option<Spot>,
     /// The room Go starts in, chosen with the arrows or the pointer.
-    selected: Option<u8>,
+    selected: Option<Spot>,
     /// The arrows chose `selected`: it is outlined in white.
     keyboard: bool,
     /// The level and room of the game in progress.
-    live: Option<(u8, u8)>,
+    live: Option<Spot>,
     /// For each level, the room to return to.
     returns: Vec<Option<u8>>,
     /// Every room shows its number and its edges.
@@ -199,11 +207,11 @@ impl DevMap {
         numbers: bool,
     ) -> Result<Self, String> {
         let live = (session.mode == Mode::Playing && !session.in_trial())
-            .then_some((session.game.number, session.game.player.room))
-            .filter(|(level, _)| LEVELS.contains(level));
-        let level = live.map_or(last, |(level, _)| level);
+            .then_some(Spot::new(session.game.number, session.game.player.room))
+            .filter(|spot| map::page_of(spot.level).is_some());
+        let level = map::page_of(live.map_or(last, |spot| spot.level)).unwrap_or(PAGES[0]);
         let pictures = Pictures::render(data, level)?;
-        let returns = (0..=*LEVELS.end())
+        let returns = (0..=PAGES[PAGES.len() - 1])
             .map(|level| session.game.return_room(level))
             .collect();
         Ok(Self::new(
@@ -218,9 +226,9 @@ impl DevMap {
 
     fn new(
         level: u8,
-        selectable: Vec<u8>,
+        selectable: Vec<Spot>,
         pictures: Pictures,
-        live: Option<(u8, u8)>,
+        live: Option<Spot>,
         returns: Vec<Option<u8>>,
         numbers: bool,
     ) -> Self {
@@ -241,7 +249,7 @@ impl DevMap {
     }
 
     pub fn set_level(&mut self, data: &GameData, level: u8) -> Result<(), String> {
-        if level == self.level || !LEVELS.contains(&level) {
+        if level == self.level || !PAGES.contains(&level) {
             return Ok(());
         }
         self.pictures = Pictures::render(data, level)?;
@@ -253,22 +261,30 @@ impl DevMap {
         Ok(())
     }
 
-    fn live_room(&self) -> Option<u8> {
+    fn live_room(&self) -> Option<Spot> {
         self.live
-            .filter(|&(level, _)| level == self.level)
-            .map(|(_, room)| room)
+            .filter(|spot| map::page_of(spot.level) == Some(self.level))
     }
 
-    fn return_room(&self) -> Option<u8> {
-        self.returns
-            .get(usize::from(self.level))
-            .copied()
-            .flatten()
-            .filter(|room| self.selectable.contains(room))
+    /// The room the Prince last began again from: on level 12's page, in
+    /// the level being played, else in the later level.
+    fn return_room(&self) -> Option<Spot> {
+        let live = self.live_room().map(|spot| spot.level);
+        let mut levels: Vec<u8> = (self.level..=self.level + 1)
+            .filter(|&level| map::page_of(level) == Some(self.level))
+            .collect();
+        levels.sort_by_key(|&level| (Some(level) != live, std::cmp::Reverse(level)));
+        levels
+            .into_iter()
+            .filter_map(|level| {
+                let room = self.returns.get(usize::from(level)).copied().flatten()?;
+                Some(Spot::new(level, room))
+            })
+            .find(|spot| self.selectable.contains(spot))
     }
 
     /// Where Go starts: the room chosen, else the Prince's, else the start.
-    fn destination(&self) -> Option<u8> {
+    fn destination(&self) -> Option<Spot> {
         self.selected
             .or(self.live_room())
             .or(Some(self.pictures.layout.start))
@@ -298,7 +314,7 @@ impl DevMap {
     }
 
     fn levels() -> i32 {
-        i32::from(LEVELS.end() - LEVELS.start()) + 1
+        PAGES.len() as i32
     }
 
     fn geometry(&self, output: (u32, u32)) -> Geometry {
@@ -333,7 +349,7 @@ impl DevMap {
 
     /// The part of the map a room answers for. Rooms in a column share
     /// the six lines of floor between them, so each takes half.
-    fn room_rect(&self, g: &Geometry, room: u8) -> Option<FRect> {
+    fn room_rect(&self, g: &Geometry, room: Spot) -> Option<FRect> {
         let cell = self.pictures.layout.cell(room)?;
         let overlap = (ROOM_HEIGHT - ROOM_PITCH) as f32 / 2.0;
         Some(FRect::new(
@@ -344,29 +360,28 @@ impl DevMap {
         ))
     }
 
-    fn room_at(&self, g: &Geometry, x: f32, y: f32) -> Option<u8> {
+    fn room_at(&self, g: &Geometry, x: f32, y: f32) -> Option<Spot> {
         self.pictures
             .layout
             .cells
             .iter()
-            .map(|c| c.room)
+            .map(|c| c.spot)
             .filter(|room| self.selectable.contains(room))
             .find(|&room| self.room_rect(g, room).is_some_and(|r| inside(r, x, y)))
     }
 
     fn enabled(&self, control: Control) -> bool {
         match control {
-            Control::Previous => self.level > *LEVELS.start(),
-            Control::Next => self.level < *LEVELS.end(),
+            Control::Previous => map::page_step(self.level, -1).is_some(),
+            Control::Next => map::page_step(self.level, 1).is_some(),
             Control::Return => self.return_room().is_some(),
             Control::Go => self.destination().is_some(),
             _ => true,
         }
     }
 
-    fn level_action(&self, delta: i8) -> Option<Action> {
-        let level = self.level.checked_add_signed(delta)?;
-        LEVELS.contains(&level).then_some(Action::Level(level))
+    fn level_action(&self, delta: isize) -> Option<Action> {
+        map::page_step(self.level, delta).map(Action::Level)
     }
 
     fn activate(&mut self, control: Control) -> Option<Action> {
@@ -385,12 +400,8 @@ impl DevMap {
                 self.numbers = !self.numbers;
                 Some(Action::Numbers)
             }
-            Control::Map | Control::Go => self
-                .destination()
-                .map(|room| Action::Teleport(self.level, room)),
-            Control::Return => self
-                .return_room()
-                .map(|room| Action::Teleport(self.level, room)),
+            Control::Map | Control::Go => self.destination().map(Action::teleport),
+            Control::Return => self.return_room().map(Action::teleport),
             Control::Resume => Some(Action::Close),
         }
     }
@@ -399,7 +410,7 @@ impl DevMap {
     fn option_at(&self, page: i32, x: f32, y: f32) -> Option<u8> {
         (0..Self::levels())
             .find(|&i| Self::option_area(page, i).contains(x, y))
-            .map(|i| LEVELS.start() + i as u8)
+            .map(|i| PAGES[i as usize])
     }
 
     /// The pointer moved or clicked, in output pixels.
@@ -432,7 +443,7 @@ impl DevMap {
         }
         if let Some(room) = self.hover {
             self.selected = Some(room);
-            return Some(Action::Teleport(self.level, room));
+            return Some(Action::teleport(room));
         }
         match self.hovered? {
             Control::Map => None,
@@ -459,14 +470,14 @@ impl DevMap {
     pub fn key(&mut self, key: Keycode, shift: bool) -> Option<Action> {
         self.hovered = None;
         if let Some(lit) = self.dropdown {
-            let (first, last) = (*LEVELS.start(), *LEVELS.end());
+            let (first, last) = (PAGES[0], PAGES[PAGES.len() - 1]);
             match key {
                 Keycode::Escape | Keycode::Tab | Keycode::Backspace => self.dropdown = None,
                 Keycode::Up | Keycode::Left => {
-                    self.dropdown = Some(if lit > first { lit - 1 } else { last });
+                    self.dropdown = Some(map::page_step(lit, -1).unwrap_or(last));
                 }
                 Keycode::Down | Keycode::Right => {
-                    self.dropdown = Some(if lit < last { lit + 1 } else { first });
+                    self.dropdown = Some(map::page_step(lit, 1).unwrap_or(first));
                 }
                 Keycode::Return | Keycode::KpEnter | Keycode::Space => {
                     self.dropdown = None;
@@ -529,9 +540,12 @@ impl DevMap {
     }
 
     /// The caption of a room: its number and what it is.
-    fn caption(&self, room: u8) -> String {
+    fn caption(&self, room: Spot) -> String {
         let layout = &self.pictures.layout;
-        let mut text = format!("Room {room}");
+        let mut text = format!("Room {}", room.room);
+        if room.level != self.level {
+            text += &format!(" of Level {}", room.level);
+        }
         if room == layout.start {
             text += " - Start";
         }
@@ -554,13 +568,13 @@ impl DevMap {
     }
 }
 
-fn selectable(data: &GameData, pictures: &Pictures) -> Vec<u8> {
+fn selectable(data: &GameData, pictures: &Pictures) -> Vec<Spot> {
     pictures
         .layout
         .cells
         .iter()
-        .map(|c| c.room)
-        .filter(|&room| map::reachable(data, pictures.number, room))
+        .map(|c| c.spot)
+        .filter(|spot| map::reachable(data, spot.level, spot.room))
         .collect()
 }
 
@@ -928,8 +942,8 @@ impl<'a> Painter<'a> {
         Ok(())
     }
 
-    /// The rooms' marks: dimmed walls, numbers, Start and End, the
-    /// Prince, the keyboard's choice and the pointer.
+    /// The rooms' marks: numbers, Start and End, the Prince, the
+    /// keyboard's choice and the pointer.
     fn marks(
         &mut self,
         canvas: &mut WindowCanvas,
@@ -942,20 +956,13 @@ impl<'a> Painter<'a> {
         let scale = (u * 0.67).round().max(1.0);
         let pad = (1.5 * scale).round().max(1.0);
         let layout = &view.pictures.layout;
-        for cell in &layout.cells {
-            if !view.selectable.contains(&cell.room)
-                && let Some(rect) = view.room_rect(g, cell.room)
-            {
-                fill(canvas, rect, [0, 0, 0], 120)?;
-            }
-        }
-        let mut tags: Vec<(u8, &str, [u8; 3])> = vec![(layout.start, "Start", START)];
+        let mut tags: Vec<(Spot, &str, [u8; 3])> = vec![(layout.start, "Start", START)];
         tags.extend(layout.exits.iter().map(|&room| (room, "End", END)));
         // The numbers belong to the plain map: highlights go over them.
         if view.numbers {
             let edge = (u / 4.0).round().max(1.0);
             let whole = (0.6 * u).round().max(1.0);
-            for room in layout.cells.iter().map(|c| c.room) {
+            for room in layout.cells.iter().map(|c| c.spot) {
                 let Some(rect) = view.room_rect(g, room) else {
                     continue;
                 };
@@ -979,15 +986,15 @@ impl<'a> Painter<'a> {
                 let tag_right = rect.x + 2.0 * pad + f32::from(start) * scale + pad;
                 let number_left = rect.x + rect.w
                     - 2.0 * pad
-                    - (f32::from(font.width(&room.to_string())) + 2.0) * whole;
+                    - (f32::from(font.width(&room.room.to_string())) + 2.0) * whole;
                 let below = tag_right + whole > number_left;
-                self.number(canvas, font, room, rect, 2.0 * pad, whole, below)?;
+                self.number(canvas, font, room.room, rect, 2.0 * pad, whole, below)?;
             }
         }
         let live = view.live_room();
         let chosen = view.selected.filter(|_| view.keyboard);
         let marked =
-            |room: u8| view.hover == Some(room) || live == Some(room) || chosen == Some(room);
+            |room: Spot| view.hover == Some(room) || live == Some(room) || chosen == Some(room);
         // Landmarks are faint and give way to the brighter marks.
         for &(room, _, colour) in &tags {
             if !marked(room)
@@ -1120,8 +1127,8 @@ impl<'a> Painter<'a> {
         )?;
         let back = view
             .return_room()
-            .map_or("Return to last room".to_string(), |room| {
-                format!("Return to Room {room}")
+            .map_or("Return to last room".to_string(), |spot| {
+                format!("Return to Room {}", spot.room)
             });
         for (control, label) in [
             (Control::Return, back.as_str()),
@@ -1270,7 +1277,7 @@ impl<'a> Painter<'a> {
             255,
         )?;
         for i in 0..count {
-            let level = LEVELS.start() + i as u8;
+            let level = PAGES[i as usize];
             let row = DevMap::option_area(g.page, i);
             if level == lit {
                 fill(
@@ -1330,21 +1337,29 @@ fn frame(
 mod tests {
     use super::*;
     use pop1mac::map::{Cell, Layout};
+
+    fn at(level: u8, room: u8) -> Spot {
+        Spot::new(level, room)
+    }
     use sdl3::{event::Event, keyboard::Mod};
 
     // Rooms 1 2 3 in a row, room 4 below room 2 with nowhere to stand.
     fn sample(level: u8) -> DevMap {
-        let cell = |room, column, row| Cell { room, column, row };
+        let cell = |room, column, row| Cell {
+            spot: at(level, room),
+            column,
+            row,
+        };
         let layout = Layout {
             columns: 3,
             rows: 2,
             cells: vec![cell(1, 0, 0), cell(2, 1, 0), cell(3, 2, 0), cell(4, 1, 1)],
-            start: 1,
-            exits: vec![3],
+            start: at(level, 1),
+            exits: vec![at(level, 3)],
         };
         let (width, height) = (3 * ROOM_WIDTH, 2 * ROOM_PITCH + 6);
         let pictures = Pictures {
-            number: level,
+            page: level,
             layout,
             pixels: vec![0; width * height * 3],
             width,
@@ -1354,9 +1369,50 @@ mod tests {
         returns[usize::from(level)] = Some(3);
         DevMap::new(
             level,
-            vec![1, 2, 3],
+            vec![at(level, 1), at(level, 2), at(level, 3)],
             pictures,
-            Some((level, 2)),
+            Some(at(level, 2)),
+            returns,
+            false,
+        )
+    }
+
+    // Level 12's page: its room 1 with level 13's room 23 to the left.
+    fn joined(live: Spot) -> DevMap {
+        let layout = Layout {
+            columns: 2,
+            rows: 1,
+            cells: vec![
+                Cell {
+                    spot: at(12, 1),
+                    column: 1,
+                    row: 0,
+                },
+                Cell {
+                    spot: at(13, 23),
+                    column: 0,
+                    row: 0,
+                },
+            ],
+            start: at(12, 1),
+            exits: vec![],
+        };
+        let (width, height) = (2 * ROOM_WIDTH, ROOM_HEIGHT);
+        let pictures = Pictures {
+            page: 12,
+            layout,
+            pixels: vec![0; width * height * 3],
+            width,
+            height,
+        };
+        let mut returns = vec![None; 15];
+        returns[12] = Some(1);
+        returns[13] = Some(23);
+        DevMap::new(
+            12,
+            vec![at(12, 1), at(13, 23)],
+            pictures,
+            Some(live),
             returns,
             false,
         )
@@ -1428,15 +1484,15 @@ mod tests {
         let mut view = sample(3);
         let output = (1920, 1200);
         let g = view.geometry(output);
-        let (x, y) = centre(view.room_rect(&g, 3).unwrap());
+        let (x, y) = centre(view.room_rect(&g, at(3, 3)).unwrap());
         assert_eq!(view.pointer(output, x, y, false), None);
-        assert_eq!(view.hover, Some(3));
-        assert_eq!(view.caption(3), "Room 3 - End");
+        assert_eq!(view.hover, Some(at(3, 3)));
+        assert_eq!(view.caption(at(3, 3)), "Room 3 - End");
         assert_eq!(
             view.pointer(output, x, y, true),
             Some(Action::Teleport(3, 3))
         );
-        let (x, y) = centre(view.room_rect(&g, 4).unwrap());
+        let (x, y) = centre(view.room_rect(&g, at(3, 4)).unwrap());
         assert_eq!(view.pointer(output, x, y, true), None);
         assert_eq!(view.hover, None);
         assert_eq!(view.pointer(output, 1.0, 1.0, true), None);
@@ -1447,16 +1503,21 @@ mod tests {
     #[test]
     fn the_toolbar_and_the_footer_do_what_they_say() {
         let output = (1280, 800);
-        for (level, previous, next) in [(1, false, true), (7, true, true), (14, true, false)] {
+        for (level, previous, next) in [
+            (1, None, Some(2)),
+            (7, Some(6), Some(8)),
+            (12, Some(11), Some(14)),
+            (14, Some(12), None),
+        ] {
             let mut view = sample(level);
             assert_eq!(click(&mut view, output, Control::Back), Some(Action::Tools));
             assert_eq!(
                 click(&mut view, output, Control::Previous),
-                previous.then_some(Action::Level(level - 1))
+                previous.map(Action::Level)
             );
             assert_eq!(
                 click(&mut view, output, Control::Next),
-                next.then_some(Action::Level(level + 1))
+                next.map(Action::Level)
             );
             assert_eq!(
                 click(&mut view, output, Control::Numbers),
@@ -1516,15 +1577,15 @@ mod tests {
             Some(Action::Teleport(5, 2))
         );
         assert_eq!(view.key(Keycode::Right, false), None);
-        assert_eq!(view.selected, Some(3));
+        assert_eq!(view.selected, Some(at(5, 3)));
         assert_eq!(view.key(Keycode::Right, false), None);
-        assert_eq!(view.selected, Some(3));
+        assert_eq!(view.selected, Some(at(5, 3)));
         // Room 4 below has nowhere to stand.
         assert_eq!(view.key(Keycode::Down, false), None);
-        assert_eq!(view.selected, Some(3));
+        assert_eq!(view.selected, Some(at(5, 3)));
         view.key(Keycode::Left, false);
         view.key(Keycode::Left, false);
-        assert_eq!(view.caption(1), "Room 1 - Start");
+        assert_eq!(view.caption(at(5, 1)), "Room 1 - Start");
         assert_eq!(
             view.key(Keycode::KpEnter, false),
             Some(Action::Teleport(5, 1))
@@ -1545,6 +1606,36 @@ mod tests {
         assert_eq!(view.key(Keycode::Escape, false), Some(Action::Tools));
         assert_eq!(sample(1).key(Keycode::Comma, false), None);
         assert_eq!(sample(14).key(Keycode::PageDown, false), None);
+    }
+
+    #[test]
+    fn level_thirteen_shares_level_twelves_page() {
+        let output = (1280, 800);
+        let mut view = joined(at(13, 23));
+        assert_eq!(view.caption(at(13, 23)), "Room 23 of Level 13");
+        assert_eq!(view.caption(at(12, 1)), "Room 1 - Start");
+        // The Prince is in level 13: Go and Return stay in it.
+        assert_eq!(
+            click(&mut view, output, Control::Go),
+            Some(Action::Teleport(13, 23))
+        );
+        assert_eq!(
+            click(&mut view, output, Control::Return),
+            Some(Action::Teleport(13, 23))
+        );
+        view.focus = Control::Map;
+        assert_eq!(view.key(Keycode::Right, false), None);
+        assert_eq!(
+            view.key(Keycode::Return, false),
+            Some(Action::Teleport(12, 1))
+        );
+        let mut view = joined(at(12, 1));
+        assert_eq!(
+            click(&mut view, output, Control::Return),
+            Some(Action::Teleport(12, 1))
+        );
+        // A game in level 13 opens the map on level 12's page.
+        assert_eq!(map::page_of(13), Some(12));
     }
 
     #[test]
