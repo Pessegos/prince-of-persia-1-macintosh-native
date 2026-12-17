@@ -40,7 +40,7 @@ pub fn choose(window: &Window, pump: &mut EventPump) -> Result<Option<PathBuf>, 
         &[
             DialogFileFilter {
                 name: "Prince of Persia 1.0 for Macintosh",
-                pattern: "hfs;iso;HFS;ISO",
+                pattern: "hfs;hfv;dsk;img;image;iso;dmg;toast;cdr;dc42;bin;HFS;HFV;DSK;IMG;IMAGE;ISO;DMG;TOAST;CDR;DC42;BIN",
             },
             DialogFileFilter {
                 name: "All files",

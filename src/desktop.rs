@@ -101,6 +101,21 @@ fn shorten(samples: &[f32; SAMPLES_PER_TICK]) -> [f32; SHORT_TICK] {
     })
 }
 
+/// The game has no console on Windows, so an error that stops it would
+/// leave no trace. Write it to the log and tell the player where it is.
+pub fn report_panics(dir: &Path) {
+    let dir = dir.to_path_buf();
+    std::panic::set_hook(Box::new(move |info| {
+        let message = format!("The game stopped because of an error: {info}");
+        log(&dir, &message);
+        let shown = format!(
+            "{message}\n\nThis is also written in {}.",
+            dir.join(crate::host::LOG_NAME).display()
+        );
+        let _ = show_simple_message_box(MessageBoxFlag::ERROR, TITLE, &shown, None);
+    }));
+}
+
 pub fn launch(dir: &Path, image: Option<&Path>, smoke: bool) -> std::result::Result<(), String> {
     run(dir, image, smoke).map_err(|error| {
         let message = error.to_string();
@@ -414,10 +429,25 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             "Choose your Macintosh 1.0 disk image (.hfs) or Prince CD Collection (.iso). The game will keep a local copy of the files it needs.",
             canvas.window(),
         )?;
-        let Some(path) = choose(canvas.window(), &mut pump)? else {
-            return Ok(());
-        };
-        assets::import(&path, dir)?;
+        // A file that cannot be used is explained, and the player chooses
+        // again, as in the PoP2 port's game-files window.
+        loop {
+            let Some(path) = choose(canvas.window(), &mut pump)? else {
+                return Ok(());
+            };
+            match assets::import(&path, dir) {
+                Ok(()) => break,
+                Err(error) => {
+                    log(dir, &error);
+                    show_simple_message_box(
+                        MessageBoxFlag::WARNING,
+                        TITLE,
+                        &format!("{error}\n\nChoose another file, or Cancel to quit."),
+                        canvas.window(),
+                    )?;
+                }
+            }
+        }
     }
 
     let bytes = assets::load(dir)?;

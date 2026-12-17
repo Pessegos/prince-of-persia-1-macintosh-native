@@ -69,13 +69,17 @@ fn run() -> Result<(), String> {
         #[cfg(feature = "desktop")]
         (Some("--smoke"), None, None) => desktop::launch(&dir, None, true)?,
         #[cfg(feature = "desktop")]
-        (Some("play") | None, None, None) => desktop::launch(&dir, None, false)?,
+        (Some("play") | None, None, None) => {
+            desktop::report_panics(&dir);
+            desktop::launch(&dir, None, false)?
+        }
         #[cfg(feature = "desktop")]
         (Some(_), None, None)
             if command
                 .as_ref()
                 .is_some_and(|p| std::path::Path::new(p).is_file()) =>
         {
+            desktop::report_panics(&dir);
             desktop::launch(&dir, command.as_deref().map(std::path::Path::new), false)?
         }
         _ => return Err(HELP.into()),
