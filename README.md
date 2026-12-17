@@ -4,9 +4,13 @@ I'm rebuilding the 1992 Macintosh version of *Prince of Persia* in Rust for Linu
 
 ## Playing
 
-Download your platform's package from the **Artifacts** section of a successful [build](https://github.com/Pessegos/prince-of-persia-1-macintosh-native/actions/workflows/native.yml). Extract it and open the game.
+Download the package for your system under **Assets** on the [latest release](https://github.com/Pessegos/prince-of-persia-1-macintosh-native/releases/latest).
 
-On first launch, select your own Macintosh 1.0 disk image (`.hfs`) or Prince CD Collection image (`.iso`). The original game files aren't included.
+- **Windows**: extract the `windows-x64` ZIP and run `pop1mac.exe`.
+- **macOS 11 or later**: unzip `macos-arm64` for Apple silicon or `macos-x86_64` for Intel, then move the app to Applications and open it. The app isn't notarised, so macOS refuses it the first time: go to **System Settings → Privacy & Security** and choose **Open Anyway**.
+- **Linux** and **Steam Deck**: extract the `linux-x86_64` archive and run `pop1mac`. On the Deck, add it to Steam as a non-Steam game to play in Game Mode.
+
+On first launch, select your own Macintosh 1.0 disk image (`.hfs`) or Prince CD Collection image (`.iso`). DiskCopy and MacBinary copies work too. The original game files aren't included.
 
 Use the **arrow keys** to move, jump and climb. Hold **Shift** to step carefully or grab a ledge. Press it to pick up items or strike. **Esc** pauses the game and **Space** shows the time remaining. **F1** opens the game menu, as in my PoP2 port, to save and load, change the options or choose your own keys and controller buttons. **Options → Game speed → DOS** makes the Prince move at the faster pace of the PC version, the same one-byte change I used in my Mini vMac pack. Saved games keep the Mac's format, so the original game can open them too.
 
@@ -19,3 +23,7 @@ A few things are brought over from my PoP2 port and are always on. Holding **Up*
 ## Building
 
 With stable Rust, CMake and a C compiler installed, run `cargo build --release --locked`. The [build workflow](.github/workflows/native.yml) lists the Linux dependencies. Run `cargo test --locked` to test without the original game files.
+
+## License
+
+The port's code is under the [MIT License](LICENSE). It doesn't cover *Prince of Persia* itself: the game's files, art, sound and music aren't included.

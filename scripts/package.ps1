@@ -77,7 +77,17 @@ try {
     $version = ($metadata.packages | Where-Object name -eq 'pop1mac').version
     $binary = if ($IsWindows) { 'pop1mac.exe' } else { 'pop1mac' }
     $extension = if ($IsLinux) { 'tar.gz' } else { 'zip' }
-    $archive = "PoP1Mac-$version-$target.$extension"
+    # Names a player can tell apart, as the PoP2 port's packages have.
+    $platform = switch ($target) {
+        { $_ -in 'x86_64-pc-windows-msvc', 'x86_64-pc-windows-gnu' } { 'windows-x64' }
+        'aarch64-pc-windows-msvc' { 'windows-arm64' }
+        'x86_64-unknown-linux-gnu' { 'linux-x86_64' }
+        'aarch64-unknown-linux-gnu' { 'linux-arm64' }
+        'aarch64-apple-darwin' { 'macos-arm64' }
+        'x86_64-apple-darwin' { 'macos-x86_64' }
+        default { throw "No package name for $target" }
+    }
+    $archive = "PoP1Mac-$version-$platform.$extension"
     $release = Join-Path $metadata.target_directory "release/$binary"
     $work = Join-Path $repo "target/package-$([guid]::NewGuid().ToString('N'))"
     $stage = Join-Path $work 'stage'
@@ -86,11 +96,14 @@ try {
     $root = Join-Path $stage 'PoP1Mac'
     New-Item -ItemType Directory -Path $root, $clean -Force | Out-Null
 
-    $files = @('README.md', 'THIRD-PARTY-NOTICES.txt')
-    Copy-Item -LiteralPath 'README.md' -Destination $root
-    Write-DependencyNotices $metadata $target (Join-Path $root $files[1])
+    $files = @('README.md', 'LICENSE', 'THIRD-PARTY-NOTICES.txt')
+    Copy-Item -LiteralPath 'README.md', 'LICENSE' -Destination $root
+    Write-DependencyNotices $metadata $target (Join-Path $root 'THIRD-PARTY-NOTICES.txt')
     $executable = $binary
     if ($IsMacOS) {
+        # The oldest macOS the build targets, set by the workflow.
+        $minimum = $env:MACOSX_DEPLOYMENT_TARGET
+        if (!$minimum) { throw 'Set MACOSX_DEPLOYMENT_TARGET for the macOS build.' }
         $bundle = 'PoP1 Macintosh Native.app'
         $app = Join-Path $root $bundle
         $executable = "$bundle/Contents/MacOS/$binary"
@@ -115,6 +128,7 @@ try {
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleVersion</key><string>$version</string>
+  <key>LSMinimumSystemVersion</key><string>$minimum</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict>
 </plist>
@@ -124,6 +138,10 @@ try {
     }
     Copy-Item -LiteralPath $release -Destination (Join-Path $root $executable)
     if ($IsMacOS) {
+        # The binary must not ask for a newer macOS than the bundle claims.
+        $loads = otool -l (Join-Path $root $executable)
+        $built = ($loads | Select-String -Pattern '^\s*minos\s+(\S+)' | Select-Object -First 1).Matches.Groups[1].Value
+        if ($built -ne $minimum) { throw "The binary needs macOS $built, not $minimum." }
         codesign --force --sign - --timestamp=none $app
     }
     $files += $executable
