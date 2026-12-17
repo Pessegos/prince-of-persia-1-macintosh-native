@@ -1,5 +1,8 @@
-//! Controllers through SDL's gamepad layout. Buttons reach the game as the
-//! original keys, so nothing behaves differently from the keyboard.
+//! Controllers through SDL's gamepad layout. The buttons the player chose
+//! stand for the game's keys, so nothing behaves differently from the
+//! keyboard. In the menus the bottom face button chooses and the right one
+//! goes back, as on a console.
+use crate::bindings::{Buttons, PAD_ACTS, Pad};
 use pop1mac::control::Input;
 use sdl3::{
     GamepadSubsystem,
@@ -8,23 +11,34 @@ use sdl3::{
     keyboard::{Keycode, Scancode},
 };
 
-/// The key a button stands for. In a menu or a dialog the bottom face
-/// button chooses and the right one goes back, as on a console.
-pub fn key_for(button: Button, choosing: bool) -> Option<(Keycode, Scancode)> {
+/// The key a button stands for in the menus, the map and the game's own
+/// dialogs. Menu (Start) opens and closes the game menu, as F1 does.
+pub fn menu_key(button: Button) -> Option<(Keycode, Scancode)> {
     Some(match button {
-        Button::South if choosing => (Keycode::Return, Scancode::Return),
-        Button::East if choosing => (Keycode::Escape, Scancode::Escape),
-        Button::South | Button::DPadUp => (Keycode::Up, Scancode::Up),
-        Button::East | Button::DPadDown => (Keycode::Down, Scancode::Down),
+        Button::South => (Keycode::Return, Scancode::Return),
+        Button::East => (Keycode::Escape, Scancode::Escape),
+        Button::DPadUp => (Keycode::Up, Scancode::Up),
+        Button::DPadDown => (Keycode::Down, Scancode::Down),
         Button::DPadLeft => (Keycode::Left, Scancode::Left),
         Button::DPadRight => (Keycode::Right, Scancode::Right),
-        Button::West | Button::RightShoulder => (Keycode::LShift, Scancode::LShift),
-        Button::LeftShoulder => (Keycode::LCtrl, Scancode::LCtrl),
-        Button::North => (Keycode::Space, Scancode::Space),
-        Button::Start => (Keycode::Escape, Scancode::Escape),
-        Button::Back => (Keycode::F10, Scancode::F10),
+        Button::Start => (Keycode::F1, Scancode::F1),
         _ => return None,
     })
+}
+
+/// Keep a button pressed between two steps of the game, as a key is.
+pub fn latch(pad: Pad, buttons: &Buttons, input: &mut Input) {
+    match pad {
+        Pad::Button(Button::DPadLeft) => input.left = true,
+        Pad::Button(Button::DPadRight) => input.right = true,
+        Pad::Button(Button::DPadUp) => input.up = true,
+        Pad::Button(Button::DPadDown) => input.down = true,
+        _ => {
+            if let Some(act) = buttons.action(pad) {
+                act.hold(input);
+            }
+        }
+    }
 }
 
 // A stick held still near a threshold must not flicker, and up needs a
@@ -32,7 +46,7 @@ pub fn key_for(button: Button, choosing: bool) -> Option<(Keycode, Scancode)> {
 const SIDE: (i16, i16) = (16_000, 11_000);
 const UP: (i16, i16) = (21_000, 15_000);
 const DOWN: (i16, i16) = (16_000, 11_000);
-const TRIGGER: i16 = 16_000;
+const TRIGGER: (i16, i16) = (16_000, 11_000);
 
 fn lean(held: bool, value: i16, (press, release): (i16, i16)) -> bool {
     value > if held { release } else { press }
@@ -42,6 +56,8 @@ pub struct Pads {
     subsystem: GamepadSubsystem,
     open: Vec<Gamepad>,
     stick: Input,
+    /// The left and right triggers, pulled past their threshold.
+    triggers: [bool; 2],
     /// The controller last used, which pauses the game if unplugged.
     pub used: Option<JoystickId>,
 }
@@ -52,8 +68,27 @@ impl Pads {
             subsystem,
             open: Vec::new(),
             stick: Input::default(),
+            triggers: [false; 2],
             used: None,
         }
+    }
+
+    /// The name of a controller still connected, for the Controls page.
+    pub fn name(&self) -> Option<String> {
+        let pad = self.open.first()?;
+        Some(pad.name().unwrap_or_else(|| "Controller".into()))
+    }
+
+    /// A trigger pulled past its threshold counts as a button pressed.
+    pub fn trigger(&mut self, axis: Axis, value: i16) -> Option<Pad> {
+        let (index, pad) = match axis {
+            Axis::TriggerLeft => (0, Pad::LeftTrigger),
+            Axis::TriggerRight => (1, Pad::RightTrigger),
+            _ => return None,
+        };
+        let was = self.triggers[index];
+        self.triggers[index] = lean(was, value, TRIGGER);
+        (self.triggers[index] && !was).then_some(pad)
     }
 
     /// Return the controller's name for a notice.
@@ -71,6 +106,7 @@ impl Pads {
     pub fn remove(&mut self, id: JoystickId) -> bool {
         self.open.retain(|pad| pad.id().ok() != Some(id));
         self.stick = Input::default();
+        self.triggers = [false; 2];
         let was_used = self.used == Some(id);
         if was_used {
             self.used = None;
@@ -78,9 +114,10 @@ impl Pads {
         was_used
     }
 
-    /// Add what the controllers hold to the keyboard's input.
-    pub fn held(&mut self, mut input: Input) -> Input {
-        let (mut x, mut y, mut trigger) = (0i16, 0i16, 0i16);
+    /// Add what the controllers hold to the keyboard's input: the D-pad and
+    /// the left stick move, the other buttons do what the player chose.
+    pub fn held(&mut self, mut input: Input, buttons: &Buttons) -> Input {
+        let (mut x, mut y) = (0i16, 0i16);
         let strongest = |a: i16, b: i16| {
             if b.unsigned_abs() > a.unsigned_abs() {
                 b
@@ -91,15 +128,20 @@ impl Pads {
         for pad in &self.open {
             x = strongest(x, pad.axis(Axis::LeftX));
             y = strongest(y, pad.axis(Axis::LeftY));
-            trigger = trigger.max(pad.axis(Axis::TriggerRight));
             input.left |= pad.button(Button::DPadLeft);
             input.right |= pad.button(Button::DPadRight);
-            input.up |= pad.button(Button::DPadUp) || pad.button(Button::South);
-            input.down |= pad.button(Button::DPadDown) || pad.button(Button::East);
-            input.shift |= pad.button(Button::West) || pad.button(Button::RightShoulder);
-            let draw = pad.button(Button::LeftShoulder);
-            input.shift |= draw;
-            input.draw |= draw;
+            input.up |= pad.button(Button::DPadUp);
+            input.down |= pad.button(Button::DPadDown);
+            let pressed = |chosen: Pad| match chosen {
+                Pad::Button(button) => pad.button(button),
+                Pad::LeftTrigger => pad.axis(Axis::TriggerLeft) > TRIGGER.0,
+                Pad::RightTrigger => pad.axis(Axis::TriggerRight) > TRIGGER.0,
+            };
+            for act in PAD_ACTS {
+                if (0..2).any(|slot| buttons.get(act, slot).is_some_and(pressed)) {
+                    act.hold(&mut input);
+                }
+            }
         }
         let stick = &mut self.stick;
         stick.left = lean(stick.left, x.saturating_neg(), SIDE);
@@ -110,7 +152,6 @@ impl Pads {
         input.right |= stick.right;
         input.up |= stick.up;
         input.down |= stick.down;
-        input.shift |= trigger > TRIGGER;
         input
     }
 }
@@ -120,24 +161,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn buttons_stand_for_the_original_keys() {
+    fn menu_buttons_choose_go_back_and_close_the_menu() {
         assert_eq!(
-            key_for(Button::South, false),
-            Some((Keycode::Up, Scancode::Up))
-        );
-        assert_eq!(
-            key_for(Button::South, true),
+            menu_key(Button::South),
             Some((Keycode::Return, Scancode::Return))
         );
         assert_eq!(
-            key_for(Button::East, true),
+            menu_key(Button::East),
             Some((Keycode::Escape, Scancode::Escape))
         );
+        assert_eq!(menu_key(Button::Start), Some((Keycode::F1, Scancode::F1)));
+        assert_eq!(menu_key(Button::Guide), None);
+    }
+
+    #[test]
+    fn chosen_buttons_and_the_d_pad_latch_the_original_keys() {
+        let buttons = Buttons::default();
+        let mut input = Input::default();
+        latch(Pad::Button(Button::South), &buttons, &mut input);
+        latch(Pad::Button(Button::DPadLeft), &buttons, &mut input);
+        latch(Pad::RightTrigger, &buttons, &mut input);
         assert_eq!(
-            key_for(Button::West, false),
-            Some((Keycode::LShift, Scancode::LShift))
+            input,
+            Input {
+                up: true,
+                left: true,
+                shift: true,
+                ..Input::default()
+            }
         );
-        assert_eq!(key_for(Button::Guide, false), None);
+        latch(Pad::Button(Button::West), &buttons, &mut input);
+        assert!(input.draw);
     }
 
     #[test]

@@ -28,14 +28,17 @@ use std::{
 };
 
 use crate::{
+    bindings::{Act, Buttons, Keys, Pad},
     devmap::{self, DevMap},
-    dialogs::{Files, Outcome, Pick, TITLE, choose, report},
+    dialogs::{Files, Outcome, TITLE, choose, report},
     host::{
         Notice, Pointer, file_url, initial_scale, keep_aspect, log, save_screenshot,
         screenshot_dir, set_icon,
     },
-    menu::{self, Command, Host, Menu, Slider},
+    menu::{self, Command, GameMenu, Host, Page, Slider, View},
     pad::{self, Pads},
+    saves::{self, SaveBrowser},
+    ui::Canvas,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -155,11 +158,10 @@ fn skips_scene(scancode: Option<Scancode>, modifiers: Mod) -> bool {
     }
 }
 
-/// Whether a click lands on the game's picture. The menu bar and the bars
-/// around the picture belong to the port, as the Mac's menu bar and desktop
-/// lie outside the game's window.
+/// Whether a click lands on the game's picture rather than the bars around
+/// it, which belong to the window as the Mac's desktop lay outside the game.
 fn inside_game(x: i16, y: i16) -> bool {
-    (0..WIDTH as i16).contains(&x) && (menu::ROW..HEIGHT as i16).contains(&y)
+    (0..WIDTH as i16).contains(&x) && (0..HEIGHT as i16).contains(&y)
 }
 
 /// The port's command keys, Alt and a letter as in the PoP2 port. On macOS
@@ -169,31 +171,45 @@ fn shortcut(key: Keycode, modifiers: Mod) -> Option<Command> {
     if !alt(modifiers) && !mac {
         return None;
     }
-    match key {
-        Keycode::N => Some(Command::New),
-        Keycode::O | Keycode::L => Some(Command::Open),
-        Keycode::S => Some(Command::Save),
-        Keycode::Q => Some(Command::Quit),
-        Keycode::R if !mac => Some(Command::Restart),
-        Keycode::M if !mac => Some(Command::Music),
-        Keycode::V if !mac => Some(Command::About),
-        _ => None,
-    }
+    Some(match key {
+        Keycode::N => Command::Show(Page::Confirm),
+        Keycode::O | Keycode::L => Command::Saves(false),
+        Keycode::S => Command::Saves(true),
+        Keycode::Q => Command::Quit,
+        _ if mac => return None,
+        Keycode::R => Command::Restart,
+        Keycode::M => Command::Music,
+        Keycode::P => Command::Show(Page::Options),
+        Keycode::K => Command::Show(Page::Controls),
+        Keycode::H => Command::Show(Page::Hall),
+        Keycode::V => Command::Show(Page::About),
+        _ => return None,
+    })
 }
 
-/// The menus Alt+P and Alt+K open.
-fn menu_shortcut(key: Keycode, modifiers: Mod) -> Option<&'static str> {
-    if !alt(modifiers) {
-        return None;
-    }
-    match key {
-        Keycode::P => Some("Options"),
-        Keycode::K => Some("Controls"),
-        _ => None,
-    }
+/// Keys the menus act on again while they are held.
+fn repeats(key: Keycode) -> bool {
+    matches!(
+        key,
+        Keycode::Up
+            | Keycode::Down
+            | Keycode::Left
+            | Keycode::Right
+            | Keycode::PageUp
+            | Keycode::PageDown
+            | Keycode::Backspace
+            | Keycode::Delete
+    )
 }
 
-fn keys(pump: &sdl3::EventPump, mut input: Input, letters: bool) -> Input {
+/// A key or button the game reads, once the port's own are handled.
+#[derive(Clone, Copy)]
+enum Press {
+    Key(Scancode, Mod),
+    Pad(Pad),
+}
+
+fn keys(pump: &sdl3::EventPump, mut input: Input, bound: &Keys, letters: bool) -> Input {
     let keyboard = pump.keyboard_state();
     let held = |a, b| keyboard.is_scancode_pressed(a) || keyboard.is_scancode_pressed(b);
     if held(Scancode::LGui, Scancode::RGui) {
@@ -202,7 +218,7 @@ fn keys(pump: &sdl3::EventPump, mut input: Input, letters: bool) -> Input {
     // Letters held with Alt are command keys.
     let letters = letters && !held(Scancode::LAlt, Scancode::RAlt);
     for code in keyboard.pressed_scancodes() {
-        latch(&mut input, code, letters);
+        latch(&mut input, code, bound, letters);
     }
     input
 }
@@ -237,6 +253,8 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
         letter_keys: prefs.letter_keys,
         muted: prefs.muted,
         volumes: prefs.volumes,
+        keys: Keys::read(&prefs),
+        buttons: Buttons::read(&prefs),
         ..Host::default()
     };
     if prefs.fullscreen && window.set_fullscreen(true).is_ok() {
@@ -299,7 +317,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             stream.pause()?;
         }
         pump.pump_events();
-        let _ = keys(&pump, Input::default(), false);
+        let _ = keys(&pump, Input::default(), &Keys::default(), false);
         if !dir.join(assets::FILE_NAME).exists() {
             println!("Video, audio and keyboard ready.");
             return Ok(());
@@ -315,7 +333,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             "Choose your Macintosh 1.0 disk image (.hfs) or Prince CD Collection (.iso). The game will keep a local copy of the files it needs.",
             canvas.window(),
         )?;
-        let Some(path) = choose(canvas.window(), &mut pump, Pick::Image)? else {
+        let Some(path) = choose(canvas.window(), &mut pump)? else {
             return Ok(());
         };
         assets::import(&path, dir)?;
@@ -356,7 +374,8 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             Err(error) => report(canvas.window(), &error),
         }
     }
-    let mut menu = Menu::default();
+    // F1 opens the game menu over the frozen game.
+    let mut menu: Option<GameMenu> = None;
     // F3 opens the development map over the frozen game.
     let mut painter = devmap::Painter::new(&creator, &data.font);
     let mut map: Option<DevMap> = None;
@@ -367,6 +386,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     let mut focus = true;
     let mut stopped = false;
     let mut typing = false;
+    let mut text_input = false;
     let mut pending = Input::default();
     if let Some(stream) = &stream {
         prime_audio(stream)?;
@@ -468,6 +488,8 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 continue;
             }
             let mut action = None;
+            let mut press = None;
+            let naming = menu.as_ref().is_some_and(GameMenu::naming);
             match event {
                 Event::Quit { .. }
                 | Event::Window {
@@ -479,7 +501,9 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     ..
                 } if !smoke => {
                     focus = false;
-                    menu.close();
+                    if let Some(open) = &mut menu {
+                        open.release();
+                    }
                     pending = Input::default();
                 }
                 Event::Window {
@@ -488,39 +512,43 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 } => focus = true,
                 Event::Window { .. } => (),
                 Event::GamepadAdded { which, .. } => {
-                    // Controllers already plugged in are announced at launch.
-                    if let Some(name) = pads.as_mut().and_then(|pads| pads.add(which))
-                        && host.controller
-                        && opened.elapsed() > Duration::from_secs(2)
+                    if let Some(pads) = pads.as_mut()
+                        && let Some(name) = pads.add(which)
                     {
-                        notice = Some(Notice::new(format!("{name} connected")));
+                        host.pad_name = Some(name.clone());
+                        // Controllers already plugged in are announced at launch.
+                        if host.controller && opened.elapsed() > Duration::from_secs(2) {
+                            notice = Some(Notice::new(format!("{name} connected")));
+                        }
                     }
                 }
                 Event::GamepadRemoved { which, .. } => {
-                    if pads.as_mut().is_some_and(|pads| pads.remove(which)) && host.controller {
-                        notice = Some(Notice::new("Controller disconnected".into()));
-                        unplugged = true;
+                    if let Some(pads) = pads.as_mut() {
+                        let used = pads.remove(which);
+                        host.pad_name = pads.name();
+                        if used && host.controller {
+                            notice = Some(Notice::new("Controller disconnected".into()));
+                            unplugged = true;
+                        }
                     }
                 }
+                Event::GamepadAxisMotion {
+                    which, axis, value, ..
+                } if host.controller && !typing => {
+                    let Some(pads) = pads.as_mut() else {
+                        continue;
+                    };
+                    let Some(pad) = pads.trigger(axis, value) else {
+                        continue;
+                    };
+                    pads.used = Some(which);
+                    press = Some(Press::Pad(pad));
+                }
                 Event::GamepadButtonDown { which, button, .. } if host.controller && !typing => {
-                    pointer.hide();
                     if let Some(pads) = pads.as_mut() {
                         pads.used = Some(which);
                     }
-                    let choosing = menu.active() || session.prompt() || map.is_some();
-                    if let Some((keycode, scancode)) = pad::key_for(button, choosing) {
-                        events.push_event(Event::KeyDown {
-                            timestamp: 0,
-                            window_id: canvas.window().id(),
-                            keycode: Some(keycode),
-                            scancode: Some(scancode),
-                            keymod: Mod::NOMOD,
-                            repeat: false,
-                            which: 0,
-                            raw: 0,
-                        })?;
-                    }
-                    continue;
+                    press = Some(Press::Pad(Pad::Button(button)));
                 }
                 Event::MouseButtonDown { mouse_btn, .. } if mouse_btn != MouseButton::Left => {
                     continue;
@@ -544,6 +572,17 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                         pending = Input::default();
                     }
                 }
+                Event::MouseButtonUp {
+                    mouse_btn: MouseButton::Left,
+                    ..
+                } => match &mut menu {
+                    Some(open) => open.release(),
+                    None => continue,
+                },
+                Event::MouseWheel { y, .. } => match &mut menu {
+                    Some(open) if y != 0.0 => open.wheel(if y > 0.0 { 1 } else { -1 }),
+                    _ => continue,
+                },
                 Event::KeyDown {
                     keycode: Some(Keycode::Return | Keycode::KpEnter),
                     repeat: false,
@@ -558,21 +597,21 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                         .name
                         .extend(text.chars().filter(|c| !c.is_control()).take(available));
                 }
+                Event::TextInput { text, .. } if naming => {
+                    if let Some(open) = &mut menu {
+                        open.text(&text);
+                    }
+                }
                 Event::MouseMotion { .. } if typing || session.prompt() => pointer.moved(),
-                Event::MouseMotion { x, y, .. } | Event::MouseButtonDown { x, y, .. }
-                    if !typing && !session.prompt() =>
-                {
+                Event::MouseMotion { x, y, .. } | Event::MouseButtonDown { x, y, .. } => {
                     pointer.moved();
                     let (x, y) = logical_point(canvas.window().size(), x, y);
                     let click = matches!(event, Event::MouseButtonDown { .. });
-                    let was_open = menu.active();
-                    action = menu.pointer(&data.font, x, y, click);
-                    if click
-                        && !was_open
-                        && !menu.active()
-                        && inside_game(x, y)
-                        && !session.paused
-                        && session.mode != Mode::Playing
+                    if let Some(open) = &mut menu {
+                        action = open.pointer(&session, &mut host, x.into(), y.into(), click);
+                    } else if !click {
+                        continue;
+                    } else if inside_game(x, y) && !session.paused && session.mode != Mode::Playing
                     {
                         skip_scene(&data, &mut session, &mut files, stream.as_ref())?;
                     }
@@ -581,24 +620,33 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     keycode: Some(key),
                     scancode,
                     keymod,
-                    repeat: false,
+                    repeat,
                     ..
                 } => {
                     let alt = alt(keymod);
-                    if alt && key == Keycode::Return {
+                    let shift = keymod.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD);
+                    if let Some(open) = menu.as_mut().filter(|open| open.listening_keys()) {
+                        // The Controls page takes the next key, whatever it is.
+                        match scancode {
+                            Some(code) if !repeat => {
+                                if open.bind_key(code, &mut host) {
+                                    action = Some(Command::Bindings);
+                                }
+                            }
+                            _ => continue,
+                        }
+                    } else if repeat && !(menu.is_some() && repeats(key)) {
+                        continue;
+                    } else if alt && key == Keycode::Return {
                         action = Some(Command::FullScreen);
-                    } else if alt && key == Keycode::T && !typing {
+                    } else if alt && key == Keycode::T && !typing && !naming {
                         action = Some(Command::Mute);
                     } else if key == Keycode::F8 {
                         // Shift+F8 keeps the menus and notices on screen.
-                        let picture = if keymod.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD) {
-                            &mut pixels
-                        } else {
-                            &mut clean
-                        };
+                        let picture = if shift { &mut pixels } else { &mut clean };
                         notice = Some(screenshot(dir, picture));
-                    } else if key == Keycode::F3 && !typing {
-                        menu.close();
+                    } else if key == Keycode::F3 && !typing && !naming {
+                        menu = None;
                         match DevMap::open(&data, &session, map_level, prefs.room_numbers) {
                             Ok(view) => {
                                 canvas.set_logical_size(
@@ -623,70 +671,163 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                             }
                             _ => (),
                         }
+                    } else if naming {
+                        if let Some(open) = &mut menu {
+                            action = open.key(key, shift, &session, &mut host);
+                        }
                     } else if let Some(command) = shortcut(key, keymod) {
                         action = Some(command);
-                    } else if let Some(title) = menu_shortcut(key, keymod) {
-                        if !session.prompt() {
-                            menu.open(title);
-                        }
                     } else if session.prompt() {
                         continue;
-                    } else if menu.active() {
-                        match key {
-                            Keycode::Escape | Keycode::F10 => menu.close(),
-                            Keycode::Up => menu.vertical(-1),
-                            Keycode::Down => menu.vertical(1),
-                            Keycode::Left | Keycode::Right => {
-                                let step = if key == Keycode::Left { -1 } else { 1 };
-                                action = menu.adjust(step, &host);
-                                if action.is_none() {
-                                    menu.horizontal(step);
-                                }
-                            }
-                            Keycode::Return | Keycode::Space => action = menu.current(),
-                            _ => (),
-                        }
-                    } else if key == Keycode::Backspace {
-                        menu.toggle();
-                    } else if key == Keycode::F10 {
-                        menu.select();
-                    } else if matches!(key, Keycode::Escape | Keycode::Grave) {
-                        action = Some(Command::Pause);
-                    } else if key == Keycode::Tab && !session.in_trial() {
-                        if session.single_step(&data, keys(&pump, pending, host.letter_keys))?
-                            && let Some(stream) = &stream
+                    } else if let Some(open) = &mut menu {
+                        // The game menu's own key closes it again.
+                        action = if scancode.and_then(|code| host.keys.action(code))
+                            == Some(Act::Menu)
                         {
-                            prime_audio(stream)?;
-                        }
-                        flash = None;
-                        pending = Input::default();
-                    } else if session.mode != Mode::Playing {
-                        if !session.paused && skips_scene(scancode, keymod) {
-                            skip_scene(&data, &mut session, &mut files, stream.as_ref())?;
-                        }
-                    } else if key == Keycode::Space
-                        && (session.paused || session.game.status != Status::Dead)
-                    {
-                        action = Some(Command::Time);
-                    } else if !session.paused {
-                        if session.game.status == Status::Dead {
-                            pending.shift = true;
-                        } else if let Some(code) = scancode {
-                            latch(&mut pending, code, host.letter_keys && !alt);
-                        }
+                            Some(Command::Close)
+                        } else {
+                            open.key(key, shift, &session, &mut host)
+                        };
+                    } else if let Some(code) = scancode {
+                        press = Some(Press::Key(code, keymod));
+                    } else {
+                        continue;
                     }
                 }
                 _ => continue,
             }
-            if let Some(action) = action {
-                if !matches!(action, Command::Volume(_) | Command::SetVolume(..)) {
-                    menu.close();
+            if let Some(press) = press {
+                pointer.hide();
+                let act = match press {
+                    Press::Key(code, _) => host.keys.action(code),
+                    Press::Pad(pad) => host.buttons.action(pad),
+                };
+                let listening = menu.as_ref().is_some_and(GameMenu::listening_buttons);
+                if let (true, Some(open), Press::Pad(pad)) = (listening, &mut menu, press) {
+                    if open.bind_pad(pad, &mut host) {
+                        action = Some(Command::Bindings);
+                    }
+                } else if menu.as_ref().is_some_and(GameMenu::listening_keys) {
+                    continue;
+                } else if let Press::Pad(pad) = press
+                    && (menu.is_some() || session.prompt() || map.is_some())
+                {
+                    // Buttons stand for keys in the menus, the map and the
+                    // game's own dialogs.
+                    let key = match pad {
+                        Pad::Button(button) => pad::menu_key(button),
+                        _ => None,
+                    }
+                    .or((act == Some(Act::Menu)).then_some((Keycode::F1, Scancode::F1)));
+                    if let Some((keycode, scancode)) = key {
+                        events.push_event(Event::KeyDown {
+                            timestamp: 0,
+                            window_id: canvas.window().id(),
+                            keycode: Some(keycode),
+                            scancode: Some(scancode),
+                            keymod: Mod::NOMOD,
+                            repeat: false,
+                            which: 0,
+                            raw: 0,
+                        })?;
+                    }
+                    continue;
+                } else if act == Some(Act::Menu) {
+                    action = Some(Command::Show(Page::Menu));
+                } else if act == Some(Act::Pause) {
+                    action = Some(Command::Pause);
+                } else if matches!(press, Press::Key(Scancode::Tab, _)) && !session.in_trial() {
+                    let input = keys(&pump, pending, &host.keys, host.letter_keys);
+                    if session.single_step(&data, input)?
+                        && let Some(stream) = &stream
+                    {
+                        prime_audio(stream)?;
+                    }
+                    flash = None;
+                    pending = Input::default();
+                } else if session.mode != Mode::Playing {
+                    let skips = match press {
+                        Press::Key(code, keymod) => skips_scene(Some(code), keymod),
+                        Press::Pad(_) => true,
+                    };
+                    if !session.paused && skips {
+                        skip_scene(&data, &mut session, &mut files, stream.as_ref())?;
+                    }
+                } else if act == Some(Act::Time)
+                    && (session.paused || session.game.status != Status::Dead)
+                {
+                    action = Some(Command::Time);
+                } else if !session.paused {
+                    if session.game.status == Status::Dead {
+                        pending.shift = true;
+                    } else {
+                        match press {
+                            Press::Key(code, keymod) => latch(
+                                &mut pending,
+                                code,
+                                &host.keys,
+                                host.letter_keys && !alt(keymod),
+                            ),
+                            Press::Pad(pad) => pad::latch(pad, &host.buttons, &mut pending),
+                        }
+                    }
                 }
+            }
+            if let Some(action) = action {
                 if let Some(stream) = &stream {
                     stream.pause()?;
                 }
+                let mut close = action.closes();
                 let outcome = match action {
                     _ if !action.enabled(&session) => Ok(Outcome::Continue),
+                    Command::Close => Ok(Outcome::Continue),
+                    // Without a game in progress there is nothing to lose.
+                    Command::Show(Page::Confirm) if !session.active() => {
+                        close = true;
+                        files.command(&Command::New, &data, &mut session)
+                    }
+                    Command::Show(page) => {
+                        match &mut menu {
+                            Some(open) => open.show(page),
+                            None => menu = Some(GameMenu::new(page)),
+                        }
+                        Ok(Outcome::Continue)
+                    }
+                    Command::Saves(saving) => {
+                        let back = menu.as_ref().is_some_and(|open| open.page == Page::Menu);
+                        let browser = SaveBrowser::new(
+                            saving,
+                            Command::Saves(true).enabled(&session),
+                            saves::list(&saves::folder(dir), &data),
+                            files.current.clone(),
+                            format!("Level {}", session.game.number),
+                            back,
+                        );
+                        menu.get_or_insert_with(|| GameMenu::new(Page::Saves))
+                            .show_saves(browser);
+                        Ok(Outcome::Continue)
+                    }
+                    Command::SaveNew(ref name) => {
+                        let path = saves::new_path(&saves::folder(dir), name);
+                        files.save(&mut session, &path).map(|()| {
+                            notice = Some(saved(&path));
+                            Outcome::Continue
+                        })
+                    }
+                    Command::Overwrite(ref path) => files.save(&mut session, path).map(|()| {
+                        notice = Some(saved(path));
+                        Outcome::Continue
+                    }),
+                    Command::Load(ref path) => files
+                        .load(&data, &mut session, path)
+                        .map(|()| Outcome::ResetAudio),
+                    Command::Delete(ref path) => files.delete(path).map(|()| {
+                        if let Some(browser) = menu.as_mut().and_then(|open| open.saves.as_mut()) {
+                            let slots = saves::list(&saves::folder(dir), &data);
+                            browser.refresh(slots, None, "Save deleted", false);
+                        }
+                        Outcome::Continue
+                    }),
                     Command::FullScreen => {
                         let fullscreen = !host.fullscreen;
                         match canvas.window_mut().set_fullscreen(fullscreen) {
@@ -703,15 +844,20 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                         prefs.controller = host.controller;
                         prefs.write(dir).map(|()| Outcome::Continue)
                     }
-                    Command::LevelColours => {
-                        host.level_colours = !host.level_colours;
-                        data.level_colours = host.level_colours;
-                        prefs.level_colours = host.level_colours;
+                    Command::SetLevelColours(on) => {
+                        host.level_colours = on;
+                        data.level_colours = on;
+                        prefs.level_colours = on;
                         prefs.write(dir).map(|()| Outcome::Continue)
                     }
                     Command::LetterKeys => {
                         host.letter_keys = !host.letter_keys;
                         prefs.letter_keys = host.letter_keys;
+                        prefs.write(dir).map(|()| Outcome::Continue)
+                    }
+                    Command::Bindings => {
+                        host.keys.write(&mut prefs);
+                        host.buttons.write(&mut prefs);
                         prefs.write(dir).map(|()| Outcome::Continue)
                     }
                     Command::Challenge => {
@@ -745,10 +891,6 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                         notice = Some(Notice::new(text.into()));
                         prefs.write(dir).map(|()| Outcome::Continue)
                     }
-                    Command::Screenshot => {
-                        notice = Some(screenshot(dir, &mut clean));
-                        Ok(Outcome::Continue)
-                    }
                     Command::Screenshots => {
                         let folder = screenshot_dir(dir);
                         std::fs::create_dir_all(&folder)
@@ -758,7 +900,6 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                             })
                             .map(|()| Outcome::Continue)
                     }
-                    Command::Volume(_) => Ok(Outcome::Continue),
                     Command::SetVolume(slider, level) => {
                         host.volumes[slider.index()] = level;
                         prefs.volumes = host.volumes;
@@ -768,7 +909,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                         }
                         prefs.write(dir).map(|()| Outcome::Continue)
                     }
-                    _ => files.command(action, &data, &mut session, canvas.window(), &mut pump),
+                    _ => files.command(&action, &data, &mut session),
                 };
                 match outcome {
                     Ok(Outcome::Quit) => return Ok(()),
@@ -777,8 +918,14 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                             prime_audio(stream)?;
                         }
                     }
-                    Err(message) => report(canvas.window(), &message),
+                    Err(message) => {
+                        close = false;
+                        report(canvas.window(), &message);
+                    }
                     Ok(Outcome::Continue) => (),
+                }
+                if close {
+                    menu = None;
                 }
                 if let Some(stream) = &stream
                     && !stopped
@@ -807,7 +954,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             }
             dirty = true;
         }
-        let freeze = !focus || menu.active() || session.paused || map.is_some();
+        let freeze = !focus || menu.is_some() || session.paused || map.is_some();
         if freeze != stopped {
             stopped = freeze;
             pending = Input::default();
@@ -830,11 +977,11 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
         if !stopped {
             for _ in 0..count {
                 dirty |= flash.take().is_some();
-                let mut input = keys(&pump, pending, host.letter_keys);
+                let mut input = keys(&pump, pending, &host.keys, host.letter_keys);
                 if host.controller
                     && let Some(pads) = pads.as_mut()
                 {
-                    input = pads.held(input);
+                    input = pads.held(input, &host.buttons);
                 }
                 if session.tick(&data, input)? {
                     pending = Input::default();
@@ -874,14 +1021,16 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 }
             }
         }
-        let needed = !focus || typing || menu.active() || session.prompt() || map.is_some();
+        let needed = !focus || typing || menu.is_some() || session.prompt() || map.is_some();
         if let Some(shown) = pointer.update(needed, Instant::now()) {
             mouse.show_cursor(shown);
         }
-        let entering = session.mode == Mode::EnterName;
-        if typing != entering {
-            typing = entering;
-            if typing {
+        // Names are typed for the Hall of Fame and for a new save.
+        typing = session.mode == Mode::EnterName;
+        let naming = menu.as_ref().is_some_and(GameMenu::naming);
+        if text_input != (typing || naming) {
+            text_input = typing || naming;
+            if text_input {
                 video.text_input().start(canvas.window());
             } else {
                 video.text_input().stop(canvas.window());
@@ -907,11 +1056,18 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 session.render(&data, &mut screen);
             }
             screen.rgb(&mut clean);
-            menu.render(&mut screen, &data.font, &session, &host);
-            if let Some(notice) = &notice {
-                menu::notice(&mut screen, &data.font, &notice.text);
+            pixels.copy_from_slice(&clean);
+            let mut page = Canvas::new(&mut pixels, &data.font);
+            if let Some(open) = &menu {
+                let view = View {
+                    session: &session,
+                    host: &host,
+                };
+                open.render(&mut page, &view);
             }
-            screen.rgb(&mut pixels);
+            if let Some(notice) = &notice {
+                menu::notice(&mut page, &notice.text);
+            }
             present(&mut canvas, &pixels)?;
             dirty = false;
         }
@@ -956,6 +1112,12 @@ fn screenshot(dir: &Path, picture: &mut [u8]) -> Notice {
     })
 }
 
+/// Say which save the game went to.
+fn saved(path: &Path) -> Notice {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    Notice::new(format!("Saved {name}"))
+}
+
 fn submit_score(session: &mut Session, dir: &Path) -> std::result::Result<(), String> {
     let mut updated = session.scores.clone();
     if !session.name.trim().is_empty() && updated.insert(session.score()?)? {
@@ -966,16 +1128,21 @@ fn submit_score(session: &mut Session, dir: &Path) -> std::result::Result<(), St
     Ok(())
 }
 
-/// The arrows and keypad always move. The Mac's letter keys only when the
-/// player asks for them in the Controls menu.
-fn latch(input: &mut Input, key: Scancode, letters: bool) {
+/// The keys the player chose, then the keypad, and the Mac's letter keys
+/// when the player asks for them in Controls. A chosen key does only what it
+/// was chosen for, and a key moved to another action no longer acts.
+fn latch(input: &mut Input, key: Scancode, bound: &Keys, letters: bool) {
     use Scancode::*;
+    if let Some(act) = bound.action(key) {
+        act.hold(input);
+        return;
+    }
     match key {
         S | J | F | L | E | I | D | K | W | U | R | O if !letters => (),
-        Left | S | J | Kp1 | Kp4 => input.left = true,
-        Right | F | L | Kp3 | Kp6 => input.right = true,
-        Up | E | I | Kp8 => input.up = true,
-        Down | D | K | Kp2 | Kp5 => input.down = true,
+        S | J | Kp1 | Kp4 => input.left = true,
+        F | L | Kp3 | Kp6 => input.right = true,
+        E | I | Kp8 => input.up = true,
+        D | K | Kp2 | Kp5 => input.down = true,
         W | U | Kp7 => {
             input.up = true;
             input.left = true;
@@ -984,13 +1151,7 @@ fn latch(input: &mut Input, key: Scancode, letters: bool) {
             input.up = true;
             input.right = true;
         }
-        // Alt is left for the command keys, as in the PoP2 port.
-        LShift | RShift | Kp0 => input.shift = true,
-        // The Mac treats Control as Shift. The free sword also reads it.
-        LCtrl | RCtrl => {
-            input.shift = true;
-            input.draw = true;
-        }
+        Kp0 => input.shift = true,
         _ => (),
     }
 }
@@ -1080,24 +1241,31 @@ mod tests {
     #[test]
     fn command_keys_use_alt_as_in_the_pop2_port() {
         let alt = Mod::LALTMOD;
-        assert_eq!(shortcut(Keycode::N, alt), Some(Command::New));
-        assert_eq!(shortcut(Keycode::O, alt), Some(Command::Open));
-        assert_eq!(shortcut(Keycode::L, alt), Some(Command::Open));
-        assert_eq!(shortcut(Keycode::S, alt), Some(Command::Save));
+        assert_eq!(
+            shortcut(Keycode::N, alt),
+            Some(Command::Show(Page::Confirm))
+        );
+        assert_eq!(shortcut(Keycode::O, alt), Some(Command::Saves(false)));
+        assert_eq!(shortcut(Keycode::L, alt), Some(Command::Saves(false)));
+        assert_eq!(shortcut(Keycode::S, alt), Some(Command::Saves(true)));
         assert_eq!(shortcut(Keycode::Q, Mod::RALTMOD), Some(Command::Quit));
         assert_eq!(shortcut(Keycode::R, alt), Some(Command::Restart));
         assert_eq!(shortcut(Keycode::M, alt), Some(Command::Music));
-        assert_eq!(shortcut(Keycode::V, alt), Some(Command::About));
-        assert_eq!(menu_shortcut(Keycode::P, alt), Some("Options"));
-        assert_eq!(menu_shortcut(Keycode::K, alt), Some("Controls"));
+        assert_eq!(
+            shortcut(Keycode::P, alt),
+            Some(Command::Show(Page::Options))
+        );
+        assert_eq!(
+            shortcut(Keycode::K, alt),
+            Some(Command::Show(Page::Controls))
+        );
+        assert_eq!(shortcut(Keycode::H, alt), Some(Command::Show(Page::Hall)));
+        assert_eq!(shortcut(Keycode::V, alt), Some(Command::Show(Page::About)));
         assert_eq!(shortcut(Keycode::S, Mod::NOMOD), None);
         // Ctrl is the sword now, and AltGr types characters.
         assert_eq!(shortcut(Keycode::S, Mod::LCTRLMOD), None);
         assert_eq!(shortcut(Keycode::Q, Mod::LCTRLMOD | Mod::RALTMOD), None);
-        assert_eq!(
-            menu_shortcut(Keycode::P, Mod::LCTRLMOD | Mod::RALTMOD),
-            None
-        );
+        assert_eq!(shortcut(Keycode::P, Mod::LCTRLMOD | Mod::RALTMOD), None);
         if cfg!(target_os = "macos") {
             assert_eq!(shortcut(Keycode::Q, Mod::LGUIMOD), Some(Command::Quit));
             assert_eq!(shortcut(Keycode::R, Mod::LGUIMOD), None);
@@ -1109,7 +1277,7 @@ mod tests {
         use Scancode::*;
         let alt = Mod::LALTMOD;
         // The game's keyboard, Shift and Ctrl included, as in the Mac's KeyMap.
-        for code in [Left, Up, Space, Return, A, LShift, RShift, LCtrl, F1, Kp5] {
+        for code in [Left, Up, Space, Return, A, LShift, RShift, LCtrl, F2, Kp5] {
             assert!(skips_scene(Some(code), Mod::NOMOD), "{code:?}");
         }
         // AltGr types a character rather than giving a command.
@@ -1145,26 +1313,21 @@ mod tests {
     }
 
     #[test]
-    fn clicks_on_the_menu_bar_or_around_the_picture_leave_scenes_alone() {
-        for (x, y) in [(0, menu::ROW), (320, 200), (639, 399)] {
+    fn clicks_around_the_picture_leave_scenes_alone() {
+        for (x, y) in [(0, 0), (320, 200), (639, 399)] {
             assert!(inside_game(x, y), "{x},{y}");
         }
-        for (x, y) in [
-            (600, 0),
-            (320, menu::ROW - 1),
-            (-1, 200),
-            (640, 200),
-            (320, 400),
-        ] {
+        for (x, y) in [(-1, 200), (640, 200), (320, -1), (320, 400)] {
             assert!(!inside_game(x, y), "{x},{y}");
         }
     }
 
     #[test]
     fn diagonals_latch_both_axes_and_keypad_zero_grabs() {
+        let bound = Keys::default();
         let mut keys = Input::default();
-        latch(&mut keys, Scancode::Kp7, false);
-        latch(&mut keys, Scancode::Kp0, false);
+        latch(&mut keys, Scancode::Kp7, &bound, false);
+        latch(&mut keys, Scancode::Kp0, &bound, false);
         assert_eq!(
             keys,
             Input {
@@ -1174,12 +1337,13 @@ mod tests {
                 ..Input::default()
             }
         );
-        latch(&mut keys, Scancode::O, true);
+        latch(&mut keys, Scancode::O, &bound, true);
         assert!(keys.left && keys.right && keys.up);
     }
 
     #[test]
     fn letters_and_alt_leave_the_prince_alone_by_default() {
+        let bound = Keys::default();
         let mut keys = Input::default();
         for key in [
             Scancode::S,
@@ -1188,13 +1352,30 @@ mod tests {
             Scancode::K,
             Scancode::LAlt,
         ] {
-            latch(&mut keys, key, false);
+            latch(&mut keys, key, &bound, false);
         }
         assert_eq!(keys, Input::default());
-        latch(&mut keys, Scancode::Left, false);
-        latch(&mut keys, Scancode::LShift, false);
+        latch(&mut keys, Scancode::Left, &bound, false);
+        latch(&mut keys, Scancode::LShift, &bound, false);
         assert!(keys.left && keys.shift && !keys.up);
     }
+
+    #[test]
+    fn chosen_keys_move_and_the_keys_they_replace_stop() {
+        let mut bound = Keys::default();
+        assert!(bound.set(Act::Left, 0, Scancode::A));
+        assert!(bound.set(Act::Up, 1, Scancode::Kp4));
+        let mut keys = Input::default();
+        latch(&mut keys, Scancode::Left, &bound, false);
+        assert_eq!(keys, Input::default());
+        latch(&mut keys, Scancode::A, &bound, false);
+        latch(&mut keys, Scancode::Kp4, &bound, false);
+        assert!(keys.left && keys.up && !keys.right);
+        let mut keys = Input::default();
+        latch(&mut keys, Scancode::RCtrl, &bound, false);
+        assert!(keys.shift && keys.draw);
+    }
+
     #[test]
     fn menu_coordinates_account_for_both_letterbox_directions() {
         assert_eq!(logical_point((1280, 800), 16., 40.), (8, 20));

@@ -177,6 +177,38 @@ impl Font {
         }
     }
 
+    /// Rows from the top of the strike to the baseline.
+    pub fn ascent(&self) -> i16 {
+        self.ascent
+    }
+
+    /// Rows in the strike.
+    pub fn height(&self) -> i16 {
+        self.bitmap.len().checked_div(self.stride).unwrap_or(0) as i16
+    }
+
+    /// Every inked pixel of `text`, with its left edge at 0 and the top of
+    /// the strike at row 0, for pictures that are not the game's screen.
+    pub fn ink(&self, text: &str, mut plot: impl FnMut(i32, i32)) {
+        if self.stride == 0 {
+            return;
+        }
+        let mut pen = 0i32;
+        for c in text.chars() {
+            let glyph = self.glyph(c);
+            let left = pen.saturating_add(i32::from(glyph.offset));
+            pen = pen.saturating_add(i32::from(glyph.advance));
+            for (row, bits) in self.bitmap.chunks_exact(self.stride).enumerate() {
+                for col in 0..glyph.width {
+                    let bit = glyph.start + col;
+                    if bits[bit / 8] & (0x80 >> (bit % 8)) != 0 {
+                        plot(left + col as i32, row as i32);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn center(&self, screen: &mut Screen, baseline: i16, text: &str, colour: u8) {
         self.draw(
             screen,

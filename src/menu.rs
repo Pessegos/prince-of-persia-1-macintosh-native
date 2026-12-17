@@ -1,13 +1,19 @@
-//! Mac menu commands, drawn above the game when the pointer reaches the top.
-//! The Options and Controls menus hold the port's own choices.
-use pop1mac::{
-    font::Font,
-    scenery::Fill,
-    screen::{FULL, Screen},
-    session::{Mode, Session},
+//! The game menu F1 opens over the frozen game, with its pages, as in the
+//! PoP2 port: the same rows, keys and neutral grey and gold, drawn at the
+//! game's own size in its own lettering.
+use crate::{
+    bindings::{self, ACTS, Act, Buttons, Keys, PAD_ACTS, Pad},
+    saves::{self, SaveBrowser},
+    ui::{self, Align, Canvas, Rect},
 };
+use pop1mac::{
+    session::{Mode, Session},
+    timing::Speed,
+};
+use sdl3::keyboard::{Keycode, Scancode};
+use std::path::PathBuf;
 
-/// The port's state that the menu shows beside the game's.
+/// The port's state that the pages show beside the game's.
 #[derive(Default)]
 pub struct Host {
     pub fullscreen: bool,
@@ -18,6 +24,10 @@ pub struct Host {
     pub muted: bool,
     /// Master, music and sound volumes in percent.
     pub volumes: [u8; 3],
+    pub keys: Keys,
+    pub buttons: Buttons,
+    /// The controller last connected, for the Controller buttons page.
+    pub pad_name: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -33,502 +43,1537 @@ impl Slider {
     }
 }
 
-// Ten steps of ten percent, drawn where a shortcut would be.
-const CELL: i16 = 8;
-const BAR: i16 = 10 * CELL;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Command {
-    About,
+    /// Close the menu and go on as before it opened.
+    Close,
+    /// Open the menu at a page, as its Alt shortcut does.
+    Show(Page),
     New,
-    End,
-    Open,
-    Save,
-    SaveAs,
+    Restart,
     Quit,
     Pause,
+    Time,
     Sounds,
     Music,
-    Speed,
-    Level,
-    Time,
-    Restart,
+    SetSpeed(Speed),
     FullScreen,
     Challenge,
     Mute,
-    /// A volume row in the menu.
-    Volume(Slider),
-    /// A new level for a volume row, chosen in the open menu.
     SetVolume(Slider, u8),
-    Screenshot,
     Screenshots,
     Controller,
-    LevelColours,
+    SetLevelColours(bool),
     HeldJumps,
     EarlyJump,
     QuietSheathe,
     FreeSword,
     LetterKeys,
+    /// The chosen keys or buttons changed.
+    Bindings,
+    /// Open the saved games, to save (true) or to load.
+    Saves(bool),
+    SaveNew(String),
+    Overwrite(PathBuf),
+    Load(PathBuf),
+    Delete(PathBuf),
 }
 
 use Command::*;
 
 impl Command {
-    pub fn enabled(self, session: &Session) -> bool {
-        if session.in_trial() {
-            return matches!(
-                self,
-                Quit | About
-                    | FullScreen
-                    | Mute
-                    | Volume(_)
-                    | SetVolume(..)
-                    | Screenshot
-                    | Screenshots
-                    | Controller
-                    | LevelColours
-                    | HeldJumps
-                    | EarlyJump
-                    | QuietSheathe
-                    | FreeSword
-                    | LetterKeys
-            );
-        }
+    pub fn enabled(&self, session: &Session) -> bool {
+        let trial = session.in_trial();
+        let playing = session.mode == Mode::Playing && !trial;
         match self {
-            End => session.active(),
-            Save | SaveAs | Restart | Level | Time => session.mode == Mode::Playing,
-            Pause => session.mode != Mode::EnterName,
+            // The trial's own dialog keeps the keyboard until it is answered.
+            Show(_) | Saves(_) if session.prompt() => false,
+            Show(Page::Confirm) | New | Load(_) | Saves(false) => !trial,
+            Restart | Time | SaveNew(_) | Overwrite(_) | Saves(true) => playing,
+            Pause => !trial && session.mode != Mode::EnterName,
+            Sounds | Music | SetSpeed(_) => !trial,
             _ => true,
         }
     }
 
-    fn label(self) -> &'static str {
-        match self {
-            About => "About Prince of Persia...",
-            New => "New Game",
-            End => "End Game",
-            Open => "Open Game...",
-            Save => "Save Game",
-            SaveAs => "Save Game As...",
-            Quit => "Quit",
-            Pause => "Pause",
-            Sounds => "Sounds",
-            Music => "Music",
-            Speed => "DOS Speed",
-            Level => "Current Level",
-            Time => "Time Remaining",
-            Restart => "Restart Level",
-            FullScreen => "Full Screen",
-            Challenge => "Manual Challenge",
-            Mute => "Mute",
-            Volume(Slider::Master) | SetVolume(Slider::Master, _) => "Master Volume",
-            Volume(Slider::Music) | SetVolume(Slider::Music, _) => "Music Volume",
-            Volume(Slider::Sound) | SetVolume(Slider::Sound, _) => "Sound Volume",
-            Screenshot => "Take Screenshot",
-            Screenshots => "Show Screenshots",
-            Controller => "Use Controller",
-            LevelColours => "DOS Level Colours",
-            HeldJumps => "Hold Up to Keep Jumping",
-            EarlyJump => "Early Running Jump",
-            QuietSheathe => "No Crouch After Sheathing",
-            FreeSword => "Draw Sword with Ctrl",
-            LetterKeys => "Move with Letter Keys",
-        }
-    }
-
-    /// The port's command keys, the same as in the PoP2 port.
-    fn shortcut(self) -> Option<&'static str> {
-        Some(match self {
-            About => "Alt+V",
-            New => "Alt+N",
-            Open => "Alt+O",
-            Save => "Alt+S",
-            Quit => "Alt+Q",
-            Music => "Alt+M",
-            Restart => "Alt+R",
-            FullScreen => "Alt+Enter",
-            Mute => "Alt+T",
-            Screenshot => "F8",
-            _ => return None,
-        })
-    }
-
-    fn checked(self, session: &Session, host: &Host) -> bool {
-        match self {
-            FullScreen => host.fullscreen,
-            Challenge => session.challenge,
-            Mute => host.muted,
-            Controller => host.controller,
-            LevelColours => host.level_colours,
-            HeldJumps => session.game.extras.held_jumps,
-            EarlyJump => session.game.extras.early_run_jump,
-            QuietSheathe => session.game.extras.quiet_sheathe,
-            FreeSword => session.game.extras.free_sword,
-            LetterKeys => host.letter_keys,
-            Pause => session.paused,
-            Sounds => session.sounds,
-            Music => session.music,
-            Speed => session.speed() == pop1mac::timing::Speed::Dos,
-            _ => false,
-        }
+    /// Whether the menu closes once it is done: the game goes on.
+    pub fn closes(&self) -> bool {
+        matches!(
+            self,
+            Close | New | Restart | Quit | Pause | Time | SaveNew(_) | Overwrite(_) | Load(_)
+        )
     }
 }
 
-type MenuItems = &'static [Option<Command>];
-const GROUPS: [(&str, MenuItems); 5] = [
-    ("Prince", &[Some(About)]),
-    (
-        "File",
-        &[
-            Some(New),
-            Some(End),
-            None,
-            Some(Open),
-            Some(Save),
-            Some(SaveAs),
-            None,
-            Some(Quit),
-        ],
-    ),
-    (
-        "Game",
-        &[
-            Some(Pause),
-            Some(Sounds),
-            Some(Music),
-            Some(Speed),
-            None,
-            Some(Level),
-            Some(Time),
-            Some(Restart),
-        ],
-    ),
-    (
-        "Options",
-        &[
-            Some(FullScreen),
-            Some(LevelColours),
-            None,
-            Some(Mute),
-            Some(Volume(Slider::Master)),
-            Some(Volume(Slider::Music)),
-            Some(Volume(Slider::Sound)),
-            None,
-            Some(Screenshot),
-            Some(Screenshots),
-            None,
-            Some(Controller),
-            Some(Challenge),
-        ],
-    ),
-    (
-        "Controls",
-        &[
-            Some(HeldJumps),
-            Some(EarlyJump),
-            Some(QuietSheathe),
-            Some(FreeSword),
-            None,
-            Some(LetterKeys),
-        ],
-    ),
-];
-/// The height of the menu bar and of each menu item.
-pub const ROW: i16 = 23;
-
-#[derive(Default)]
-pub struct Menu {
-    pinned: bool,
-    visible: bool,
-    group: Option<usize>,
-    item: Option<usize>,
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Page {
+    Menu,
+    Options,
+    Sound,
+    Controls,
+    Keys,
+    Buttons,
+    About,
+    Confirm,
+    Hall,
+    Saves,
 }
 
-impl Menu {
-    pub fn active(&self) -> bool {
-        self.group.is_some()
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Item {
+    Resume,
+    New,
+    Restart,
+    Save,
+    Load,
+    Options,
+    Controls,
+    Hall,
+    About,
+    Quit,
+    Volume(Slider),
+    SoundPage,
+    FullScreen,
+    LevelColours,
+    Screenshots,
+    Speed,
+    Challenge,
+    Mute,
+    Music,
+    Sounds,
+    KeysPage,
+    ButtonsPage,
+    Controller,
+    HeldJumps,
+    EarlyJump,
+    QuietSheathe,
+    FreeSword,
+    LetterKeys,
+    Back,
+}
+
+struct Row {
+    item: Item,
+    label: &'static str,
+    shortcut: &'static str,
+    enabled: bool,
+    checked: Option<bool>,
+    /// A volume in percent, shown as a slider.
+    volume: Option<u8>,
+    /// A choice's current value, shown with the list's arrow.
+    value: Option<&'static str>,
+}
+
+impl Row {
+    fn new(item: Item, label: &'static str, shortcut: &'static str) -> Self {
+        Self {
+            item,
+            label,
+            shortcut,
+            enabled: true,
+            checked: None,
+            volume: None,
+            value: None,
+        }
     }
 
-    pub fn close(&mut self) {
-        self.group = None;
-        self.item = None;
-        self.visible = false;
+    fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
     }
 
-    pub fn toggle(&mut self) {
-        self.close();
-        self.pinned = !self.pinned;
+    fn checked(mut self, checked: bool) -> Self {
+        self.checked = Some(checked);
+        self
+    }
+}
+
+const LEVEL_COLOURS: [&str; 2] = ["Macintosh", "DOS 1.3"];
+const SPEEDS: [&str; 2] = ["Macintosh", "DOS"];
+
+const ROW: i32 = 22;
+const HEADING: i32 = 24;
+const BACK_GAP: i32 = 10;
+const WIDTH: i32 = 432;
+/// Sliders and choices stand in one column after the longest label.
+const VALUE_LEFT: i32 = 164;
+const TRACK: i32 = 136;
+const KNOB: i32 = 6;
+const STEP: u8 = 5;
+/// Hits on an open list of choices count from here.
+const CHOICE: usize = 1000;
+
+const DIALOG: Rect = Rect::centred(400, 166);
+const ABOUT: Rect = Rect::centred(400, 184);
+const HALL: Rect = Rect::centred(432, 300);
+const HALL_TOP: i32 = HALL.top + 82;
+const HALL_ROW: i32 = 28;
+const BINDINGS: Rect = Rect::centred(560, 360);
+const SLOT_TOP: i32 = BINDINGS.top + 66;
+const SLOT_ROW: i32 = 24;
+
+fn dialog_buttons(rect: Rect) -> [Rect; 2] {
+    let (top, bottom) = (rect.top + 120, rect.top + 150);
+    let middle = (rect.left + rect.right) / 2;
+    [
+        Rect::new(rect.left + 24, top, middle - 6, bottom),
+        Rect::new(middle + 6, top, rect.right - 24, bottom),
+    ]
+}
+
+fn single_button(rect: Rect, top: i32) -> Rect {
+    let middle = (rect.left + rect.right) / 2;
+    Rect::new(middle - 66, top, middle + 66, top + 30)
+}
+
+fn slot_rect(index: usize, slot: usize) -> Rect {
+    let left = BINDINGS.left + 250 + slot as i32 * 150;
+    let top = SLOT_TOP + index as i32 * SLOT_ROW;
+    Rect::new(left, top, left + 140, top + SLOT_ROW - 4)
+}
+
+fn binding_buttons() -> [Rect; 2] {
+    let (top, bottom) = (BINDINGS.bottom - 44, BINDINGS.bottom - 14);
+    let middle = (BINDINGS.left + BINDINGS.right) / 2;
+    [
+        Rect::new(BINDINGS.left + 40, top, middle - 10, bottom),
+        Rect::new(middle + 10, top, BINDINGS.right - 40, bottom),
+    ]
+}
+
+pub struct GameMenu {
+    pub page: Page,
+    focus: usize,
+    /// Pages opened from the menu go back to it; opened by a shortcut,
+    /// they close.
+    back_to_menu: bool,
+    /// The same for Options, kept while Sound is open.
+    options_back_to_menu: bool,
+    /// The chosen entry of an open list of choices.
+    dropdown: Option<usize>,
+    /// The volume the pointer holds.
+    drag: Option<Slider>,
+    /// A key or button slot waiting for its new key.
+    pub listening: bool,
+    /// A line for the page, such as a key that cannot be chosen.
+    note: String,
+    pub saves: Option<SaveBrowser>,
+}
+
+/// What the pages show beside their own state.
+pub struct View<'a> {
+    pub session: &'a Session,
+    pub host: &'a Host,
+}
+
+impl GameMenu {
+    /// The menu, or one of its pages opened straight from a shortcut.
+    pub fn new(page: Page) -> Self {
+        Self {
+            page,
+            // New game sits on the right and is chosen first, as in PoP2.
+            focus: usize::from(page == Page::Confirm),
+            back_to_menu: false,
+            options_back_to_menu: false,
+            dropdown: None,
+            drag: None,
+            listening: false,
+            note: String::new(),
+            saves: None,
+        }
     }
 
-    pub fn select(&mut self) {
-        self.group = Some(1);
-        self.item = Some(0);
+    /// Open a page, from the menu or straight from a shortcut.
+    pub fn show(&mut self, page: Page) {
+        self.back_to_menu = self.page == Page::Menu;
+        if page == Page::Options {
+            self.options_back_to_menu = self.back_to_menu;
+        }
+        self.page = page;
+        self.focus = 0;
+        self.dropdown = None;
+        self.drag = None;
+        self.listening = false;
+        self.note.clear();
+        if page == Page::Confirm {
+            // New game sits on the right and is chosen first, as in PoP2.
+            self.focus = 1;
+        }
     }
 
-    /// Opens the menu with this title, for Alt+P and Alt+K.
-    pub fn open(&mut self, title: &str) {
-        self.group = GROUPS.iter().position(|(t, _)| *t == title);
-        self.item = self.group.map(|_| 0);
+    pub fn show_saves(&mut self, browser: SaveBrowser) {
+        self.show(Page::Saves);
+        self.saves = Some(browser);
     }
 
-    pub fn current(&self) -> Option<Command> {
-        GROUPS[self.group?].1[self.item?]
-    }
-
-    pub fn horizontal(&mut self, step: i16) {
-        let group = (self.group.unwrap_or(0) as i16 + step).rem_euclid(GROUPS.len() as i16);
-        self.group = Some(group as usize);
-        self.item = Some(0);
-    }
-
-    pub fn vertical(&mut self, step: i16) {
-        if let Some(group) = self.group {
-            let items = GROUPS[group].1;
-            let mut i = self
-                .item
-                .map_or(if step > 0 { -1 } else { 0 }, |i| i as i16);
-            loop {
-                i = (i + step).rem_euclid(items.len() as i16);
-                if items[i as usize].is_some() {
-                    self.item = Some(i as usize);
-                    break;
-                }
+    /// Back from a page: to the one it came from, or closed.
+    fn back(&mut self) -> Option<Command> {
+        self.dropdown = None;
+        self.drag = None;
+        self.listening = false;
+        self.note.clear();
+        match self.page {
+            Page::Sound => {
+                self.page = Page::Options;
+                self.focus = 1;
+                self.back_to_menu = self.options_back_to_menu;
+                None
+            }
+            Page::Keys | Page::Buttons => {
+                let focus = if self.page == Page::Keys { 0 } else { 1 };
+                self.page = Page::Controls;
+                self.focus = focus;
+                None
+            }
+            Page::Menu => Some(Close),
+            _ if !self.back_to_menu => Some(Close),
+            page => {
+                let saving = self.saves.take().is_some_and(|b| b.saving());
+                self.page = Page::Menu;
+                self.focus = match page {
+                    Page::Saves if saving => 3,
+                    Page::Saves => 4,
+                    Page::Options => 5,
+                    Page::Controls => 6,
+                    Page::Hall => 7,
+                    Page::About => 8,
+                    Page::Confirm => 1,
+                    _ => 0,
+                };
+                None
             }
         }
     }
 
-    fn columns(font: &Font) -> [(i16, i16); GROUPS.len()] {
-        let mut x = 6;
-        GROUPS.map(|(title, _)| {
-            let left = x;
-            x += font.width(title) + 22;
-            (left, x)
-        })
+    fn rows(&self, view: &View<'_>) -> Vec<Row> {
+        let (session, host) = (view.session, view.host);
+        let extras = &session.game.extras;
+        let volume = |slider: Slider, label| Row {
+            volume: Some(host.volumes[slider.index()]),
+            ..Row::new(Item::Volume(slider), label, "")
+        };
+        let back = |label| Row::new(Item::Back, label, "");
+        match self.page {
+            Page::Menu => vec![
+                Row::new(Item::Resume, "Resume", "F1"),
+                Row::new(Item::New, "New game", "Alt-N").enabled(New.enabled(session)),
+                Row::new(Item::Restart, "Restart level", "Alt-R").enabled(Restart.enabled(session)),
+                Row::new(Item::Save, "Save game", "Alt-S").enabled(Saves(true).enabled(session)),
+                Row::new(Item::Load, "Load game", "Alt-O").enabled(Saves(false).enabled(session)),
+                Row::new(Item::Options, "Options", "Alt-P"),
+                Row::new(Item::Controls, "Controls", "Alt-K"),
+                Row::new(Item::Hall, "Hall of Fame", "Alt-H"),
+                Row::new(Item::About, "About", "Alt-V"),
+                Row::new(Item::Quit, "Quit to Desktop", "Alt-Q"),
+            ],
+            Page::Options => vec![
+                volume(Slider::Master, "Volume"),
+                Row::new(Item::SoundPage, "Sound settings", ""),
+                Row::new(Item::FullScreen, "Fullscreen", "Alt-Enter").checked(host.fullscreen),
+                Row {
+                    value: Some(LEVEL_COLOURS[usize::from(host.level_colours)]),
+                    ..Row::new(Item::LevelColours, "Level colours", "")
+                },
+                Row::new(Item::Screenshots, "Screenshots", "F8"),
+                Row {
+                    value: Some(SPEEDS[usize::from(session.speed() == Speed::Dos)]),
+                    ..Row::new(Item::Speed, "Game speed", "")
+                }
+                .enabled(SetSpeed(Speed::Dos).enabled(session)),
+                Row::new(Item::Challenge, "Manual challenge", "").checked(session.challenge),
+                back(if self.back_to_menu { "Back" } else { "Close" }),
+            ],
+            Page::Sound => vec![
+                volume(Slider::Master, "Master"),
+                volume(Slider::Music, "Music"),
+                volume(Slider::Sound, "Game sounds"),
+                Row::new(Item::Mute, "Mute all", "Alt-T").checked(host.muted),
+                Row::new(Item::Music, "Music", "Alt-M")
+                    .checked(session.music)
+                    .enabled(Music.enabled(session)),
+                Row::new(Item::Sounds, "Sound effects", "")
+                    .checked(session.sounds)
+                    .enabled(Sounds.enabled(session)),
+                back("Back"),
+            ],
+            Page::Controls => vec![
+                Row::new(Item::KeysPage, "Keyboard keys", ""),
+                Row::new(Item::ButtonsPage, "Controller buttons", ""),
+                Row::new(Item::Controller, "Use controller", "").checked(host.controller),
+                Row::new(Item::HeldJumps, "Hold Up to keep jumping", "").checked(extras.held_jumps),
+                Row::new(Item::EarlyJump, "Early running jump", "").checked(extras.early_run_jump),
+                Row::new(Item::FreeSword, "Draw sword with Ctrl", "").checked(extras.free_sword),
+                Row::new(Item::QuietSheathe, "No crouch after sheathing", "")
+                    .checked(extras.quiet_sheathe),
+                Row::new(Item::LetterKeys, "Mac letter keys", "").checked(host.letter_keys),
+                back(if self.back_to_menu { "Back" } else { "Close" }),
+            ],
+            _ => Vec::new(),
+        }
     }
 
-    fn width(font: &Font, items: MenuItems) -> i16 {
-        items
-            .iter()
-            .flatten()
-            .map(|cmd| {
-                let extra = match cmd {
-                    Volume(_) => BAR + 24,
-                    _ => cmd.shortcut().map_or(0, |keys| font.width(keys) + 24),
-                };
-                font.width(cmd.label()) + extra
-            })
-            .max()
-            .unwrap_or(0)
-            + 48
+    fn headings(&self) -> &'static [(usize, &'static str)] {
+        match self.page {
+            Page::Options => &[(0, "Sound"), (2, "Display"), (5, "Game")],
+            Page::Sound => &[(0, "Volume"), (4, "Playback")],
+            Page::Controls => &[(0, "Keys"), (3, "Moves")],
+            _ => &[],
+        }
     }
 
-    /// Convert a click or a drag into a command. An open menu holds the
-    /// simulation until a choice is made or the pointer clicks outside.
-    pub fn pointer(&mut self, font: &Font, x: i16, y: i16, click: bool) -> Option<Command> {
-        self.visible = (0..640).contains(&x) && (0..ROW).contains(&y);
-        self.item = None;
-        let columns = Self::columns(font);
-        if self.visible
-            && (click || self.active())
-            && let Some(group) = columns.iter().position(|&(l, r)| (l..r).contains(&x))
-        {
-            self.group = Some(group);
+    fn title(&self) -> &'static str {
+        match self.page {
+            Page::Menu => "Game Menu",
+            Page::Options => "Options",
+            Page::Sound => "Sound",
+            Page::Controls => "Controls",
+            Page::Keys => "Keyboard keys",
+            Page::Buttons => "Controller buttons",
+            Page::Hall => "Hall of Fame",
+            _ => "",
+        }
+    }
+
+    fn list_page(&self) -> bool {
+        matches!(
+            self.page,
+            Page::Menu | Page::Options | Page::Sound | Page::Controls
+        )
+    }
+
+    fn panel(&self, rows: usize) -> Rect {
+        let rows = rows as i32;
+        match self.page {
+            Page::Menu => Rect::centred(WIDTH, 36 + rows * ROW + 14),
+            _ => Rect::centred(
+                WIDTH,
+                36 + self.headings().len() as i32 * HEADING + rows * ROW + BACK_GAP + 14,
+            ),
+        }
+    }
+
+    fn row_rect(&self, index: usize, rows: usize) -> Rect {
+        let panel = self.panel(rows);
+        let (left, right) = (panel.left + 16, panel.right - 16);
+        let mut top = panel.top + 36 + index as i32 * ROW;
+        if self.page != Page::Menu {
+            top += HEADING
+                * self
+                    .headings()
+                    .iter()
+                    .filter(|(first, _)| *first <= index)
+                    .count() as i32;
+            if index + 1 == rows {
+                let middle = (left + right) / 2;
+                top += BACK_GAP;
+                return Rect::new(middle - 66, top, middle + 66, top + ROW + 2);
+            }
+        }
+        Rect::new(left, top, right, top + ROW - 2)
+    }
+
+    fn value_left(&self, rows: usize) -> i32 {
+        self.panel(rows).left + VALUE_LEFT
+    }
+
+    fn volume_x(&self, rows: usize, level: u8) -> i32 {
+        self.value_left(rows) + KNOB + i32::from(level) * TRACK / 100
+    }
+
+    fn volume_at(&self, rows: usize, x: i32, anywhere: bool) -> Option<u8> {
+        let (low, high) = (self.volume_x(rows, 0), self.volume_x(rows, 100));
+        let reach = KNOB + 3;
+        if !anywhere && !(low - reach..=high + reach).contains(&x) {
             return None;
         }
-        let group = self.group?;
-        let left = columns[group].0;
-        let items = GROUPS[group].1;
-        if y >= ROW && (left..left + Self::width(font, items)).contains(&x) {
-            let i = ((y - ROW) / ROW) as usize;
-            if i < items.len() {
-                self.item = Some(i);
-            }
+        let level = ((x - low) as f32 * 100.0 / TRACK as f32).round() as i32;
+        Some(level.clamp(0, 100) as u8)
+    }
+
+    fn choices(item: Item) -> &'static [&'static str] {
+        match item {
+            Item::LevelColours => &LEVEL_COLOURS,
+            Item::Speed => &SPEEDS,
+            _ => &[],
         }
-        if click {
-            // A volume row takes the level under the pointer and stays open.
-            if let Some(Volume(slider)) = self.current() {
-                let bar = left + Self::width(font, items) - 12 - BAR;
-                return (bar - CELL..bar + BAR).contains(&x).then(|| {
-                    let level = ((x - bar).div_euclid(CELL) + 1).clamp(0, 10);
-                    SetVolume(slider, level as u8 * 10)
-                });
+    }
+
+    fn dropdown_rect(&self, rows: usize, index: usize) -> Rect {
+        let row = self.row_rect(self.focus, rows);
+        let top = row.bottom + 1 + index as i32 * ROW;
+        Rect::new(row.left, top, row.right, top + ROW - 1)
+    }
+
+    fn choose(&mut self, item: Item, index: usize) -> Option<Command> {
+        self.dropdown = None;
+        match item {
+            Item::LevelColours => Some(SetLevelColours(index == 1)),
+            Item::Speed => Some(SetSpeed(if index == 1 {
+                Speed::Dos
+            } else {
+                Speed::Macintosh
+            })),
+            _ => None,
+        }
+    }
+
+    /// What a row does when chosen.
+    fn activate(&mut self, view: &View<'_>) -> Option<Command> {
+        let rows = self.rows(view);
+        let row = rows.get(self.focus)?;
+        if !row.enabled {
+            return None;
+        }
+        let item = row.item;
+        let choices = Self::choices(item);
+        if !choices.is_empty() {
+            let current = choices.iter().position(|c| Some(*c) == row.value);
+            self.dropdown = Some(current.unwrap_or(0));
+            return None;
+        }
+        match item {
+            Item::Resume => Some(Close),
+            Item::New => {
+                if view.session.active() {
+                    self.show(Page::Confirm);
+                    None
+                } else {
+                    Some(New)
+                }
             }
-            let command = self.current();
-            self.close();
-            return command;
+            Item::Restart => Some(Restart),
+            Item::Save => Some(Saves(true)),
+            Item::Load => Some(Saves(false)),
+            Item::Options => {
+                self.show(Page::Options);
+                None
+            }
+            Item::Controls => {
+                self.show(Page::Controls);
+                None
+            }
+            Item::Hall => {
+                self.show(Page::Hall);
+                None
+            }
+            Item::About => {
+                self.show(Page::About);
+                None
+            }
+            Item::Quit => Some(Quit),
+            Item::Volume(_) => None,
+            Item::SoundPage => {
+                self.page = Page::Sound;
+                self.focus = 0;
+                None
+            }
+            Item::FullScreen => Some(FullScreen),
+            Item::Screenshots => Some(Screenshots),
+            Item::Challenge => Some(Challenge),
+            Item::Mute => Some(Mute),
+            Item::Music => Some(Music),
+            Item::Sounds => Some(Sounds),
+            Item::KeysPage | Item::ButtonsPage => {
+                self.page = if item == Item::KeysPage {
+                    Page::Keys
+                } else {
+                    Page::Buttons
+                };
+                self.focus = 0;
+                self.note.clear();
+                None
+            }
+            Item::Controller => Some(Controller),
+            Item::HeldJumps => Some(HeldJumps),
+            Item::EarlyJump => Some(EarlyJump),
+            Item::QuietSheathe => Some(QuietSheathe),
+            Item::FreeSword => Some(FreeSword),
+            Item::LetterKeys => Some(LetterKeys),
+            Item::Back => self.back(),
+            Item::LevelColours | Item::Speed => None,
+        }
+    }
+
+    fn set_volume(view: &View<'_>, slider: Slider, level: i32) -> Option<Command> {
+        let level = level.clamp(0, 100) as u8;
+        (level != view.host.volumes[slider.index()]).then_some(SetVolume(slider, level))
+    }
+
+    /// The level Left (`step` -1) or Right (1) moves to: the next multiple
+    /// of five that way, or with Shift the next percent.
+    fn volume_step(level: u8, step: i32, fine: bool) -> i32 {
+        let level = i32::from(level);
+        let unit = i32::from(STEP);
+        if fine {
+            level + step
+        } else if step > 0 {
+            (level / unit + 1) * unit
+        } else {
+            ((level + unit - 1) / unit - 1) * unit
+        }
+    }
+
+    /// The slots of the page being remapped: an action and its two slots.
+    fn acts(&self) -> &'static [Act] {
+        if self.page == Page::Buttons {
+            &PAD_ACTS
+        } else {
+            &ACTS
+        }
+    }
+
+    /// A key pressed while the menu is open.
+    pub fn key(
+        &mut self,
+        key: Keycode,
+        shift: bool,
+        session: &Session,
+        host: &mut Host,
+    ) -> Option<Command> {
+        if self.page == Page::Saves {
+            let browser = self.saves.as_mut()?;
+            return match browser.key(key, shift) {
+                saves::Reply::Back => self.back(),
+                saves::Reply::Command(command) => Some(command),
+                saves::Reply::None => None,
+            };
+        }
+        if matches!(self.page, Page::Keys | Page::Buttons) {
+            return self.binding_key(key, host);
+        }
+        let view = &View {
+            session,
+            host: &*host,
+        };
+        let rows = self.rows(view);
+        if let Some(chosen) = self.dropdown {
+            let item = rows.get(self.focus)?.item;
+            let count = Self::choices(item).len();
+            match key {
+                Keycode::Return | Keycode::KpEnter | Keycode::Space => {
+                    return self.choose(item, chosen);
+                }
+                Keycode::Up | Keycode::Left => {
+                    self.dropdown = Some((chosen + count - 1) % count);
+                }
+                Keycode::Down | Keycode::Right => self.dropdown = Some((chosen + 1) % count),
+                Keycode::Escape | Keycode::Tab => self.dropdown = None,
+                _ => (),
+            }
+            return None;
+        }
+        match key {
+            Keycode::Escape => return self.back(),
+            Keycode::Return | Keycode::KpEnter | Keycode::Space => return self.activate(view),
+            _ => (),
+        }
+        match self.page {
+            Page::Confirm => match key {
+                Keycode::Left => self.focus = 0,
+                Keycode::Right => self.focus = 1,
+                Keycode::Up | Keycode::Down | Keycode::Tab => self.focus = 1 - self.focus,
+                _ => (),
+            },
+            _ if self.list_page() => {
+                let count = rows.len();
+                match key {
+                    Keycode::Up => self.focus = (self.focus + count - 1) % count,
+                    Keycode::Down => self.focus = (self.focus + 1) % count,
+                    Keycode::Tab => {
+                        self.focus = if shift {
+                            (self.focus + count - 1) % count
+                        } else {
+                            (self.focus + 1) % count
+                        }
+                    }
+                    Keycode::Home | Keycode::End => {
+                        if let Some(Item::Volume(slider)) = rows.get(self.focus).map(|r| r.item) {
+                            return Self::set_volume(
+                                view,
+                                slider,
+                                if key == Keycode::Home { 0 } else { 100 },
+                            );
+                        }
+                    }
+                    Keycode::Left | Keycode::Right => {
+                        let row = rows.get(self.focus)?;
+                        if let (Item::Volume(slider), Some(level)) = (row.item, row.volume) {
+                            let step = if key == Keycode::Left { -1 } else { 1 };
+                            return Self::set_volume(
+                                view,
+                                slider,
+                                Self::volume_step(level, step, shift),
+                            );
+                        }
+                    }
+                    _ => (),
+                }
+            }
+            _ => (),
         }
         None
     }
 
-    /// Left and Right change the volume of a selected volume row.
-    pub fn adjust(&self, step: i16, host: &Host) -> Option<Command> {
-        let Some(Volume(slider)) = self.current() else {
+    /// The remap pages: the slots in rows of two, then Defaults and Back.
+    fn binding_key(&mut self, key: Keycode, host: &mut Host) -> Option<Command> {
+        let slots = self.acts().len() * 2;
+        if self.listening {
+            if key == Keycode::Escape {
+                self.listening = false;
+                self.note.clear();
+            }
             return None;
-        };
-        let level = (i16::from(host.volumes[slider.index()]) / 10 + step).clamp(0, 10);
-        Some(SetVolume(slider, level as u8 * 10))
+        }
+        match key {
+            Keycode::Escape => return self.back(),
+            Keycode::Return | Keycode::KpEnter | Keycode::Space => {
+                return self.choose_binding(host);
+            }
+            Keycode::Delete | Keycode::Backspace if self.focus < slots => {
+                let act = self.acts()[self.focus / 2];
+                if self.page == Page::Keys {
+                    host.keys.clear(act, self.focus % 2);
+                } else {
+                    host.buttons.clear(act, self.focus % 2);
+                }
+                return Some(Bindings);
+            }
+            Keycode::Left | Keycode::Right => {
+                let right = key == Keycode::Right;
+                self.focus = if self.focus < slots {
+                    self.focus / 2 * 2 + usize::from(right)
+                } else {
+                    slots + usize::from(right)
+                };
+            }
+            Keycode::Up => {
+                self.focus = match self.focus {
+                    f if f < 2 => slots + f,
+                    f if f >= slots => slots - 2 + (f - slots),
+                    f => f - 2,
+                };
+            }
+            Keycode::Down | Keycode::Tab => {
+                self.focus = match self.focus {
+                    f if f >= slots => f - slots,
+                    f if f + 2 >= slots => slots + f % 2,
+                    f => f + 2,
+                };
+            }
+            _ => (),
+        }
+        None
     }
 
-    pub fn render(&self, screen: &mut Screen, font: &Font, session: &Session, host: &Host) {
-        if !self.pinned && !self.visible && !self.active() {
+    fn choose_binding(&mut self, host: &mut Host) -> Option<Command> {
+        let slots = self.acts().len() * 2;
+        if self.focus == slots {
+            self.note.clear();
+            if self.page == Page::Keys {
+                host.keys = Keys::default();
+            } else {
+                host.buttons = Buttons::default();
+            }
+            return Some(Bindings);
+        }
+        if self.focus > slots {
+            return self.back();
+        }
+        let act = self.acts()[self.focus / 2];
+        let locked = if self.page == Page::Keys {
+            Keys::locked(act, self.focus % 2)
+        } else {
+            Buttons::locked(act, self.focus % 2)
+        };
+        if locked {
+            self.note = "This one always stays".into();
+        } else {
+            self.listening = true;
+            self.note.clear();
+        }
+        None
+    }
+
+    /// The key pressed while a keyboard slot listens.
+    pub fn bind_key(&mut self, code: Scancode, host: &mut Host) -> bool {
+        if !self.listening || self.page != Page::Keys {
+            return false;
+        }
+        if code == Scancode::Escape {
+            self.listening = false;
+            return false;
+        }
+        let act = self.acts()[self.focus / 2];
+        self.listening = false;
+        if host.keys.set(act, self.focus % 2, code) {
+            self.note.clear();
+            true
+        } else {
+            self.note = format!("{} cannot be chosen", bindings::key_name(code));
+            false
+        }
+    }
+
+    /// The button pressed while a controller slot listens.
+    pub fn bind_pad(&mut self, pad: Pad, host: &mut Host) -> bool {
+        if !self.listening || self.page != Page::Buttons {
+            return false;
+        }
+        let act = self.acts()[self.focus / 2];
+        self.listening = false;
+        if host.buttons.set(act, self.focus % 2, pad) {
+            self.note.clear();
+            true
+        } else {
+            self.note = format!("{} cannot be chosen", pad.label());
+            false
+        }
+    }
+
+    /// A new save's name is being typed.
+    pub fn naming(&self) -> bool {
+        self.page == Page::Saves && self.saves.as_ref().is_some_and(SaveBrowser::typing)
+    }
+
+    /// Characters typed into a new save's name.
+    pub fn text(&mut self, typed: &str) {
+        if let Some(browser) = self.saves.as_mut().filter(|_| self.page == Page::Saves) {
+            browser.text(typed);
+        }
+    }
+
+    pub fn wheel(&mut self, steps: i32) {
+        if let Some(browser) = self.saves.as_mut().filter(|_| self.page == Page::Saves) {
+            browser.wheel(steps);
+        }
+    }
+
+    pub fn listening_keys(&self) -> bool {
+        self.listening && self.page == Page::Keys
+    }
+
+    pub fn listening_buttons(&self) -> bool {
+        self.listening && self.page == Page::Buttons
+    }
+
+    /// Where the pointer is: the row, slot or button under it.
+    fn hit(&self, view: &View<'_>, x: i32, y: i32) -> Option<usize> {
+        match self.page {
+            Page::Confirm => dialog_buttons(DIALOG).iter().position(|r| r.contains(x, y)),
+            Page::About => single_button(ABOUT, ABOUT.top + 120)
+                .contains(x, y)
+                .then_some(0),
+            Page::Hall => single_button(HALL, HALL.bottom - 44)
+                .contains(x, y)
+                .then_some(0),
+            Page::Keys | Page::Buttons => {
+                let count = self.acts().len();
+                (0..count * 2)
+                    .find(|&i| slot_rect(i / 2, i % 2).contains(x, y))
+                    .or_else(|| {
+                        binding_buttons()
+                            .iter()
+                            .position(|r| r.contains(x, y))
+                            .map(|i| count * 2 + i)
+                    })
+            }
+            _ => {
+                let rows = self.rows(view).len();
+                if self.dropdown.is_some() {
+                    let item = self.rows(view)[self.focus].item;
+                    return (0..Self::choices(item).len())
+                        .find(|&i| self.dropdown_rect(rows, i).contains(x, y))
+                        .map(|i| CHOICE + i);
+                }
+                (0..rows).find(|&i| self.row_rect(i, rows).contains(x, y))
+            }
+        }
+    }
+
+    /// The pointer moved, or pressed the left button.
+    pub fn pointer(
+        &mut self,
+        session: &Session,
+        host: &mut Host,
+        x: i32,
+        y: i32,
+        click: bool,
+    ) -> Option<Command> {
+        if self.page == Page::Saves {
+            let browser = self.saves.as_mut()?;
+            return match browser.pointer(x, y, click) {
+                saves::Reply::Back => self.back(),
+                saves::Reply::Command(command) => Some(command),
+                saves::Reply::None => None,
+            };
+        }
+        if self.listening {
+            return None;
+        }
+        if click && matches!(self.page, Page::Keys | Page::Buttons) {
+            let hit = {
+                let view = &View {
+                    session,
+                    host: &*host,
+                };
+                self.hit(view, x, y)
+            };
+            if let Some(index) = hit {
+                self.focus = index;
+                return self.choose_binding(host);
+            }
+            return None;
+        }
+        let view = &View {
+            session,
+            host: &*host,
+        };
+        if let Some(slider) = self.drag {
+            let rows = self.rows(view).len();
+            let level = self.volume_at(rows, x, true)?;
+            return Self::set_volume(view, slider, i32::from(level));
+        }
+        let hit = self.hit(view, x, y);
+        if self.dropdown.is_some() {
+            let item = self.rows(view)[self.focus].item;
+            let index = hit.filter(|&i| i >= CHOICE).map(|i| i - CHOICE);
+            if let Some(index) = index {
+                if click {
+                    return self.choose(item, index);
+                }
+                self.dropdown = Some(index);
+            } else if click {
+                self.dropdown = None;
+            }
+            return None;
+        }
+        let index = hit?;
+        if self.page == Page::About || self.page == Page::Hall {
+            return click.then(|| self.back()).flatten();
+        }
+        self.focus = index;
+        if !click {
+            return None;
+        }
+        if self.page == Page::Confirm {
+            return self.confirm();
+        }
+        let rows = self.rows(view);
+        if let Some(Item::Volume(slider)) = rows.get(index).map(|r| r.item) {
+            let level = self.volume_at(rows.len(), x, false)?;
+            self.drag = Some(slider);
+            return Self::set_volume(view, slider, i32::from(level));
+        }
+        self.activate(view)
+    }
+
+    /// The left button came up: a volume held by the pointer is let go.
+    pub fn release(&mut self) {
+        self.drag = None;
+    }
+
+    fn confirm(&mut self) -> Option<Command> {
+        if self.focus == 1 {
+            Some(New)
+        } else {
+            self.back()
+        }
+    }
+
+    pub fn render(&self, canvas: &mut Canvas<'_>, view: &View<'_>) {
+        canvas.dim(ui::DIM);
+        match self.page {
+            Page::Saves => {
+                if let Some(browser) = &self.saves {
+                    browser.render(canvas);
+                }
+            }
+            Page::Confirm => self.render_confirm(canvas, view),
+            Page::About => self.render_about(canvas),
+            Page::Hall => self.render_hall(canvas, view),
+            Page::Keys | Page::Buttons => self.render_bindings(canvas, view),
+            _ => self.render_list(canvas, view),
+        }
+    }
+
+    fn render_list(&self, canvas: &mut Canvas<'_>, view: &View<'_>) {
+        let rows = self.rows(view);
+        let count = rows.len();
+        let panel = self.panel(count);
+        canvas.panel(panel);
+        let middle = (panel.left + panel.right) / 2;
+        canvas.text(
+            self.title(),
+            middle,
+            panel.top + 14,
+            ui::ACCENT,
+            Align::Centre,
+            None,
+        );
+        let last = if self.page == Page::Menu {
+            count
+        } else {
+            count - 1
+        };
+        for (i, row) in rows.iter().enumerate().take(last) {
+            self.render_row(canvas, i, row, count, view);
+        }
+        let selected = rows.get(self.focus);
+        for &(first, heading) in self.headings() {
+            let y = self.row_rect(first, count).top - 18;
+            canvas.text(heading, panel.left + 18, y, ui::ACCENT, Align::Left, None);
+            let right = panel.right - 26;
+            if first == 0 && selected.is_some_and(|r| r.volume.is_some()) {
+                let hint = if view.host.muted {
+                    "Muted   Alt-T for sound"
+                } else {
+                    "Left/Right 5%   Shift 1%"
+                };
+                canvas.text(hint, right, y, ui::MUTED, Align::Right, None);
+            }
+        }
+        if self.page != Page::Menu {
+            let back = self.row_rect(count - 1, count);
+            canvas.button(back, rows[count - 1].label, self.focus == count - 1);
+        }
+        if let Some(chosen) = self.dropdown
+            && let Some(row) = selected
+        {
+            for (i, label) in Self::choices(row.item).iter().enumerate() {
+                let rect = self.dropdown_rect(count, i);
+                let active = i == chosen;
+                canvas.rectangle(
+                    rect,
+                    if active { ui::SELECTED } else { ui::ROW },
+                    if active {
+                        ui::ACCENT
+                    } else {
+                        ui::ROW_EDGE_SOFT
+                    },
+                );
+                let colour = if Some(*label) == row.value {
+                    ui::ACCENT
+                } else {
+                    ui::TEXT
+                };
+                canvas.text(
+                    label,
+                    rect.left + 10,
+                    rect.top + 5,
+                    colour,
+                    Align::Left,
+                    None,
+                );
+            }
+        }
+        if self.page == Page::Menu
+            && let Some(row) = selected.filter(|r| !r.enabled)
+        {
+            let text = if row.item == Item::Save {
+                "Save unavailable right now"
+            } else {
+                "Not available right now"
+            };
+            canvas.text(
+                text,
+                middle,
+                panel.bottom + 5,
+                ui::MUTED,
+                Align::Centre,
+                None,
+            );
+        }
+    }
+
+    fn render_row(
+        &self,
+        canvas: &mut Canvas<'_>,
+        index: usize,
+        row: &Row,
+        count: usize,
+        view: &View<'_>,
+    ) {
+        let rect = self.row_rect(index, count);
+        let selected = index == self.focus && self.dropdown.is_none();
+        canvas.rectangle(
+            rect,
+            if selected { ui::SELECTED } else { ui::ROW },
+            if selected {
+                ui::ACCENT
+            } else {
+                ui::ROW_EDGE_SOFT
+            },
+        );
+        let colour = if row.enabled { ui::TEXT } else { ui::MUTED };
+        let (mut x, y) = (rect.left + 10, rect.top + 5);
+        let right = rect.right - 10;
+        if let Some(checked) = row.checked {
+            canvas.check(x, y + 1, checked);
+            x += 20;
+        }
+        let in_column = row.volume.is_some() || row.value.is_some();
+        let label_room = if in_column {
+            self.value_left(count) - 8 - x
+        } else {
+            right - x
+        };
+        let end = canvas.text(row.label, x, y, colour, Align::Left, Some(label_room));
+        if let (Item::Volume(_), Some(level)) = (row.item, row.volume) {
+            let heard = !view.host.muted
+                && (row.item == Item::Volume(Slider::Master) || view.host.volumes[0] > 0);
+            self.render_slider(canvas, index, count, level, selected, heard);
+            let text = format!("{level}%");
+            canvas.text(
+                &text,
+                right,
+                y,
+                if heard { ui::TEXT } else { ui::MUTED },
+                Align::Right,
+                None,
+            );
             return;
         }
-        let rect = |s: &mut Screen, x, y, width, height, colour| {
-            s.fill(
-                Fill {
-                    x,
-                    y,
-                    width,
-                    height,
-                    colour,
-                },
-                FULL,
-            );
-        };
-        screen.palette[0] = [255; 3];
-        screen.palette[1] = [0; 3];
-        rect(screen, 0, 0, 640, ROW, 0);
-        rect(screen, 0, ROW - 1, 640, 1, 1);
-        let columns = Self::columns(font);
-        for (i, (title, _)) in GROUPS.iter().enumerate() {
-            let (left, right) = columns[i];
-            let selected = self.group == Some(i);
-            if selected {
-                rect(screen, left, 0, right - left, ROW, 1);
-            }
-            font.draw(screen, left + 11, 18, title, u8::from(!selected));
+        if let Some(value) = row.value {
+            canvas.text(value, right - 18, y, colour, Align::Right, None);
+            canvas.chevron(right, y, if selected { ui::ACCENT } else { ui::TEXT });
+            return;
         }
-        if let Some(group) = self.group {
-            let items = GROUPS[group].1;
-            let x = columns[group].0;
-            let w = Self::width(font, items);
-            let h = ROW * items.len() as i16;
-            rect(screen, x - 1, ROW, w + 4, h + 3, 1);
-            rect(screen, x, ROW, w, h, 0);
-            for (i, item) in items.iter().enumerate() {
-                let y = ROW * (i as i16 + 1);
-                let Some(cmd) = item else {
-                    rect(screen, x, y + ROW / 2, w, 1, 1);
-                    continue;
+        if matches!(
+            row.item,
+            Item::SoundPage | Item::KeysPage | Item::ButtonsPage
+        ) {
+            canvas.arrow(
+                right,
+                y + 1,
+                1,
+                if selected { ui::ACCENT } else { ui::TEXT },
+            );
+            return;
+        }
+        if !row.shortcut.is_empty() {
+            canvas.text(
+                row.shortcut,
+                right,
+                y,
+                colour,
+                Align::Right,
+                Some(right - end - 12),
+            );
+        }
+    }
+
+    fn render_slider(
+        &self,
+        canvas: &mut Canvas<'_>,
+        index: usize,
+        count: usize,
+        level: u8,
+        selected: bool,
+        heard: bool,
+    ) {
+        let middle = self.row_rect(index, count).top + 10;
+        let (left, end) = (self.volume_x(count, 0), self.volume_x(count, 100));
+        let (top, bottom) = (middle - 3, middle + 2);
+        let knob = self.volume_x(count, level);
+        canvas.fill(Rect::new(left, top, end, bottom), ui::WELL_DARK);
+        canvas.line((left, bottom), (end, bottom), ui::ROW_EDGE_LIT);
+        canvas.line((end, top), (end, bottom), ui::ROW_EDGE_LIT);
+        let inlay = if heard { ui::ACCENT } else { ui::MUTED };
+        if knob > left + 1 {
+            canvas.fill(Rect::new(left + 1, top + 1, knob, bottom - 1), inlay);
+            canvas.line(
+                (left + 1, top + 1),
+                (knob, top + 1),
+                ui::mix(inlay, ui::TEXT, 0.55),
+            );
+            canvas.line(
+                (left + 1, bottom - 1),
+                (knob, bottom - 1),
+                ui::mix(inlay, ui::BLACK, 0.35),
+            );
+        }
+        let face = if !heard {
+            ui::MUTED
+        } else if selected {
+            ui::ACCENT
+        } else {
+            ui::MUTED_LIGHT
+        };
+        let (y, size) = (top + 3, KNOB);
+        canvas.polygon(
+            &[
+                (knob, y - size),
+                (knob + size, y),
+                (knob, y + size),
+                (knob - size, y),
+            ],
+            face,
+            Some(ui::WELL_DARK),
+        );
+        canvas.polygon(
+            &[(knob, y - size + 1), (knob - size + 1, y), (knob, y)],
+            ui::mix(face, ui::TEXT, 0.45),
+            None,
+        );
+        canvas.polygon(
+            &[(knob, y + size - 1), (knob + size - 1, y), (knob, y)],
+            ui::mix(face, ui::BLACK, 0.35),
+            None,
+        );
+        canvas.point(knob - 2, y - 2, ui::mix(ui::TEXT, ui::WHITE, 0.6));
+    }
+
+    fn render_confirm(&self, canvas: &mut Canvas<'_>, view: &View<'_>) {
+        canvas.panel(DIALOG);
+        let middle = (DIALOG.left + DIALOG.right) / 2;
+        canvas.text(
+            "New game?",
+            middle,
+            DIALOG.top + 20,
+            ui::ACCENT,
+            Align::Centre,
+            None,
+        );
+        canvas.text(
+            "Start a new game?",
+            middle,
+            DIALOG.top + 57,
+            ui::TEXT,
+            Align::Centre,
+            None,
+        );
+        let warning = if view.session.needs_save() {
+            "Unsaved progress will be lost."
+        } else {
+            "The game in progress will end."
+        };
+        canvas.text(
+            warning,
+            middle,
+            DIALOG.top + 79,
+            ui::MUTED,
+            Align::Centre,
+            Some(360),
+        );
+        for (i, (rect, label)) in dialog_buttons(DIALOG)
+            .into_iter()
+            .zip(["Cancel", "New game"])
+            .enumerate()
+        {
+            canvas.button(rect, label, i == self.focus);
+        }
+    }
+
+    fn render_about(&self, canvas: &mut Canvas<'_>) {
+        canvas.panel(ABOUT);
+        let middle = (ABOUT.left + ABOUT.right) / 2;
+        canvas.text(
+            "Prince of Persia",
+            middle,
+            ABOUT.top + 20,
+            ui::ACCENT,
+            Align::Centre,
+            Some(360),
+        );
+        canvas.text(
+            "Macintosh Native",
+            middle,
+            ABOUT.top + 46,
+            ui::TEXT,
+            Align::Centre,
+            None,
+        );
+        let version = concat!("Version ", env!("CARGO_PKG_VERSION"));
+        canvas.text(
+            version,
+            middle,
+            ABOUT.top + 78,
+            ui::MUTED,
+            Align::Centre,
+            None,
+        );
+        let label = if self.back_to_menu { "Back" } else { "Close" };
+        canvas.button(single_button(ABOUT, ABOUT.top + 120), label, true);
+        canvas.text(
+            "by Pessegos",
+            ABOUT.right - 42,
+            ABOUT.top + 159,
+            ui::MUTED,
+            Align::Right,
+            None,
+        );
+        ui::peach(canvas, ABOUT.right - 36, ABOUT.top + 155);
+    }
+
+    fn render_hall(&self, canvas: &mut Canvas<'_>, view: &View<'_>) {
+        canvas.panel(HALL);
+        let (name_x, time_x) = (HALL.left + 40, HALL.right - 40);
+        let middle = (HALL.left + HALL.right) / 2;
+        canvas.text(
+            "Hall of Fame",
+            middle,
+            HALL.top + 16,
+            ui::ACCENT,
+            Align::Centre,
+            None,
+        );
+        canvas.text("Name", name_x, HALL.top + 50, ui::ACCENT, Align::Left, None);
+        canvas.text(
+            "Time left",
+            time_x,
+            HALL.top + 50,
+            ui::ACCENT,
+            Align::Right,
+            None,
+        );
+        canvas.line(
+            (name_x - 6, HALL.top + 68),
+            (time_x + 6, HALL.top + 68),
+            ui::ROW_EDGE,
+        );
+        let scores = view.session.scores.visible();
+        if scores.is_empty() {
+            canvas.text(
+                "No names yet",
+                middle,
+                HALL_TOP + 2 * HALL_ROW,
+                ui::MUTED,
+                Align::Centre,
+                None,
+            );
+        }
+        for (i, score) in scores.iter().enumerate() {
+            let y = HALL_TOP + i as i32 * HALL_ROW;
+            canvas.text(
+                &score.name,
+                name_x,
+                y,
+                ui::TEXT,
+                Align::Left,
+                Some(time_x - name_x - 90),
+            );
+            let time = format!("{}:{:02}", score.minutes, score.seconds);
+            canvas.text(&time, time_x, y, ui::TEXT, Align::Right, None);
+        }
+        let label = if self.back_to_menu { "Back" } else { "Close" };
+        canvas.button(single_button(HALL, HALL.bottom - 44), label, true);
+    }
+
+    fn render_bindings(&self, canvas: &mut Canvas<'_>, view: &View<'_>) {
+        canvas.panel(BINDINGS);
+        let middle = (BINDINGS.left + BINDINGS.right) / 2;
+        canvas.text(
+            self.title(),
+            middle,
+            BINDINGS.top + 14,
+            ui::ACCENT,
+            Align::Centre,
+            None,
+        );
+        let header = BINDINGS.top + 44;
+        canvas.text(
+            "Action",
+            BINDINGS.left + 40,
+            header,
+            ui::MUTED,
+            Align::Left,
+            None,
+        );
+        let keys = self.page == Page::Keys;
+        for slot in 0..2 {
+            let (x, _) = slot_rect(0, slot).middle();
+            let text = if keys {
+                ["Key 1", "Key 2"]
+            } else {
+                ["Button 1", "Button 2"]
+            }[slot];
+            canvas.text(text, x, header, ui::MUTED, Align::Centre, None);
+        }
+        let host = view.host;
+        for (i, &act) in self.acts().iter().enumerate() {
+            let y = SLOT_TOP + i as i32 * SLOT_ROW + 4;
+            canvas.rectangle(
+                Rect::new(BINDINGS.left + 22, y + 2, BINDINGS.left + 30, y + 10),
+                act.colour(),
+                ui::mix(act.colour(), ui::BLACK, 0.4),
+            );
+            canvas.text(
+                act.label(),
+                BINDINGS.left + 40,
+                y,
+                ui::TEXT,
+                Align::Left,
+                Some(200),
+            );
+            for slot in 0..2 {
+                let index = i * 2 + slot;
+                let rect = slot_rect(i, slot);
+                let (name, locked) = if keys {
+                    (
+                        host.keys.get(act, slot).map(bindings::key_name),
+                        Keys::locked(act, slot),
+                    )
+                } else {
+                    (
+                        host.buttons.get(act, slot).map(|p| p.label().to_string()),
+                        Buttons::locked(act, slot),
+                    )
                 };
-                let selected = self.item == Some(i) && cmd.enabled(session);
-                if selected {
-                    rect(screen, x, y, w, ROW, 1);
-                }
-                let foreground = u8::from(!selected);
-                if cmd.checked(session, host) {
-                    rect(screen, x + 9, y + 9, 6, 6, foreground);
-                }
-                font.draw(screen, x + 26, y + 18, cmd.label(), foreground);
-                if let Some(keys) = cmd.shortcut() {
-                    let right = x + w - 12 - font.width(keys);
-                    font.draw(screen, right, y + 18, keys, foreground);
-                }
-                if let Volume(slider) = cmd {
-                    let bar = x + w - 12 - BAR;
-                    let filled = host.volumes[slider.index()].div_ceil(10) as i16;
-                    for cell in 0..10 {
-                        let left = bar + cell * CELL;
-                        if cell < filled {
-                            rect(screen, left, y + 7, CELL - 2, 10, foreground);
+                let selected = self.focus == index;
+                let listening = selected && self.listening;
+                canvas.rectangle(
+                    rect,
+                    if listening {
+                        ui::LISTENING
+                    } else if selected {
+                        ui::SELECTED
+                    } else {
+                        ui::ROW
+                    },
+                    if selected {
+                        ui::ACCENT
+                    } else {
+                        ui::ROW_EDGE_SOFT
+                    },
+                );
+                let (cx, cy) = rect.middle();
+                let (text, colour) = if listening {
+                    (
+                        if keys {
+                            "Press a key"
                         } else {
-                            rect(screen, left, y + 16, CELL - 2, 1, foreground);
+                            "Press a button"
                         }
+                        .to_string(),
+                        ui::ACCENT,
+                    )
+                } else {
+                    match name {
+                        Some(name) => (name, if locked { ui::MUTED } else { ui::TEXT }),
+                        None => ("-".into(), ui::MUTED),
                     }
-                }
-                if !cmd.enabled(session) {
-                    for yy in y..y + ROW {
-                        for xx in (x + (yy & 1)..x + w).step_by(2) {
-                            screen.pixels[yy as usize * 640 + xx as usize] = 0;
-                        }
-                    }
-                }
+                };
+                canvas.text_middle(&text, cx, cy, colour, rect.width() - 10);
             }
+        }
+        let count = self.acts().len();
+        let hint_y = BINDINGS.bottom - 72;
+        let hint = if self.listening {
+            "Esc: cancel".to_string()
+        } else if !self.note.is_empty() {
+            self.note.clone()
+        } else {
+            "Enter: change   Delete: clear   Esc: back".to_string()
+        };
+        canvas.text(
+            &hint,
+            middle,
+            hint_y,
+            ui::MUTED,
+            Align::Centre,
+            Some(BINDINGS.width() - 40),
+        );
+        if !keys {
+            let name = match &host.pad_name {
+                Some(name) if host.controller => name.clone(),
+                Some(_) => "Controller switched off in Controls".into(),
+                None => "No controller connected".into(),
+            };
+            canvas.text(
+                &name,
+                middle,
+                hint_y - 22,
+                ui::MUTED,
+                Align::Centre,
+                Some(BINDINGS.width() - 40),
+            );
+        }
+        for (i, (rect, label)) in binding_buttons()
+            .into_iter()
+            .zip(["Defaults", "Back"])
+            .enumerate()
+        {
+            canvas.button(rect, label, self.focus == count * 2 + i);
         }
     }
 }
 
-/// A short message in a box below the menu bar.
-pub fn notice(screen: &mut Screen, font: &Font, text: &str) {
-    let width = font.width(text) + 24;
-    let x = (640 - width) / 2;
-    screen.palette[0] = [255; 3];
-    screen.palette[1] = [0; 3];
-    for (inset, colour) in [(0, 1), (1, 0)] {
-        screen.fill(
-            Fill {
-                x: x + inset,
-                y: ROW + 6 + inset,
-                width: width - 2 * inset,
-                height: ROW - 2 * inset,
-                colour,
-            },
-            FULL,
-        );
-    }
-    font.draw(screen, x + 12, ROW * 2 + 1, text, 1);
+/// A short message near the top of the picture, such as a saved screenshot.
+pub fn notice(canvas: &mut Canvas<'_>, text: &str) {
+    let width = canvas.text_width(text) + 24;
+    let left = (pop1mac::screen::WIDTH as i32 - width) / 2;
+    let rect = Rect::new(left, 8, left + width, 8 + 26);
+    canvas.rectangle(rect, ui::PANEL, ui::PANEL_EDGE);
+    let (x, y) = rect.middle();
+    canvas.text_middle(text, x, y, ui::ACCENT, width);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn cursor_keys_wrap_and_skip_separators() {
-        let mut menu = Menu::default();
-        menu.select();
-        assert_eq!(menu.current(), Some(New));
-        menu.vertical(-1);
-        assert_eq!(menu.current(), Some(Quit));
-        menu.vertical(-1);
-        assert_eq!(menu.current(), Some(SaveAs));
-        menu.horizontal(1);
-        assert_eq!(menu.current(), Some(Pause));
-        menu.horizontal(1);
-        assert_eq!(menu.current(), Some(FullScreen));
-        menu.horizontal(1);
-        assert_eq!(menu.current(), Some(HeldJumps));
-        menu.horizontal(1);
-        assert_eq!(menu.current(), Some(About));
+    fn volume_keys_move_to_the_next_five_or_a_single_percent() {
+        assert_eq!(GameMenu::volume_step(37, 1, false), 40);
+        assert_eq!(GameMenu::volume_step(37, -1, false), 35);
+        assert_eq!(GameMenu::volume_step(40, -1, false), 35);
+        assert_eq!(GameMenu::volume_step(40, 1, true), 41);
     }
 
     #[test]
-    fn volume_rows_follow_the_pointer_and_the_arrow_keys() {
-        let mut menu = Menu::default();
-        let font = Font::default();
-        let options = Menu::columns(&font)[3].0;
-        let bar = options + Menu::width(&font, GROUPS[3].1) - 12 - BAR;
-        let host = Host {
-            volumes: [100, 30, 0],
-            ..Host::default()
-        };
-        menu.pointer(&font, options + 2, 5, true);
-        let music = ROW * 6 + 3;
+    fn the_command_list_fits_the_room_with_back_below_the_options() {
+        let mut menu = GameMenu::new(Page::Menu);
+        let panel = menu.panel(10);
+        assert_eq!(panel.bottom - panel.top, 36 + 220 + 14);
+        assert_eq!(menu.row_rect(0, 10).top, panel.top + 36);
+        menu.show(Page::Options);
+        let rows = 8;
+        let panel = menu.panel(rows);
+        assert!(panel.top >= 0 && panel.bottom <= 384);
+        let back = menu.row_rect(rows - 1, rows);
+        assert_eq!(back.width(), 132);
+        assert!(back.bottom < panel.bottom);
+        // Display's first row sits below two headings.
         assert_eq!(
-            menu.pointer(&font, bar + 3 * CELL + 1, music, true),
-            Some(SetVolume(Slider::Music, 40))
+            menu.row_rect(2, rows).top,
+            panel.top + 36 + 2 * ROW + 2 * HEADING
         );
-        assert!(menu.active());
-        assert_eq!(
-            menu.pointer(&font, bar - 2, music, true),
-            Some(SetVolume(Slider::Music, 0))
-        );
-        assert_eq!(menu.pointer(&font, options + 4, music, true), None);
-        assert!(menu.active());
-        assert_eq!(menu.adjust(1, &host), Some(SetVolume(Slider::Music, 40)));
-        assert_eq!(menu.adjust(-1, &host), Some(SetVolume(Slider::Music, 20)));
-        menu.vertical(1);
-        assert_eq!(menu.adjust(-1, &host), Some(SetVolume(Slider::Sound, 0)));
-        menu.vertical(1);
-        assert_eq!(menu.adjust(1, &host), None);
     }
 
     #[test]
-    fn clicks_outside_the_open_menu_cancel_the_selection() {
-        let mut menu = Menu::default();
-        let font = Font::default();
-        assert_eq!(menu.pointer(&font, 33, 5, true), None);
-        assert!(menu.active());
-        assert_eq!(menu.pointer(&font, 600, 220, true), None);
-        assert!(!menu.active());
+    fn pages_opened_by_a_shortcut_close_and_from_the_menu_go_back() {
+        let mut menu = GameMenu::new(Page::Options);
+        assert_eq!(menu.back(), Some(Close));
+        let mut menu = GameMenu::new(Page::Menu);
+        menu.show(Page::Options);
+        assert_eq!(menu.back(), None);
+        assert_eq!((menu.page, menu.focus), (Page::Menu, 5));
+        assert_eq!(menu.back(), Some(Close));
+    }
+
+    #[test]
+    fn remap_slots_move_in_rows_of_two_then_to_the_buttons() {
+        let mut menu = GameMenu::new(Page::Menu);
+        menu.page = Page::Keys;
+        menu.focus = 0;
+        let mut host = Host::default();
+        menu.binding_key(Keycode::Right, &mut host);
+        assert_eq!(menu.focus, 1);
+        menu.binding_key(Keycode::Up, &mut host);
+        assert_eq!(menu.focus, 19);
+        menu.binding_key(Keycode::Left, &mut host);
+        assert_eq!(menu.focus, 18);
+        menu.binding_key(Keycode::Down, &mut host);
+        assert_eq!(menu.focus, 0);
+        menu.binding_key(Keycode::Return, &mut host);
+        assert!(menu.listening_keys());
+        assert!(menu.bind_key(Scancode::A, &mut host));
+        assert_eq!(host.keys.action(Scancode::A), Some(Act::Left));
+        assert!(!menu.listening);
+        assert_eq!(menu.binding_key(Keycode::Delete, &mut host), Some(Bindings));
+        assert_eq!(host.keys.action(Scancode::A), None);
+        menu.focus = 18;
+        assert_eq!(menu.binding_key(Keycode::Return, &mut host), Some(Bindings));
+        assert_eq!(host.keys, Keys::default());
     }
 }

@@ -5,6 +5,8 @@
     windows_subsystem = "windows"
 )]
 #[cfg(feature = "desktop")]
+mod bindings;
+#[cfg(feature = "desktop")]
 mod desktop;
 #[cfg(feature = "desktop")]
 mod devmap;
@@ -16,6 +18,10 @@ mod host;
 mod menu;
 #[cfg(feature = "desktop")]
 mod pad;
+#[cfg(feature = "desktop")]
+mod saves;
+#[cfg(feature = "desktop")]
+mod ui;
 
 use pop1mac::{
     assets::{self, Assets},

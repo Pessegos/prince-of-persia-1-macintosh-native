@@ -119,6 +119,21 @@ impl Preferences {
         text
     }
 
+    /// A line kept for the window, such as a chosen key.
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.other
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, value)| value.as_str())
+    }
+
+    pub fn set(&mut self, key: &str, value: &str) {
+        match self.other.iter_mut().find(|(k, _)| k == key) {
+            Some((_, old)) => *old = value.into(),
+            None => self.other.push((key.into(), value.into())),
+        }
+    }
+
     /// The Mac has one channel: whichever of music and effects is playing
     /// takes its own volume.
     pub fn gain(&self, music: bool) -> f32 {

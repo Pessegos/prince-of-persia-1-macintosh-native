@@ -151,6 +151,11 @@ impl SaveGame {
         Ok(bytes)
     }
 
+    /// Whole minutes left, rounded up as the game shows them.
+    pub fn minutes_left(&self) -> u16 {
+        self.remaining.div_ceil(MINUTE)
+    }
+
     pub fn read(path: &Path) -> Result<Self, String> {
         let bytes = read_file::<SAVE_SIZE>(path)?
             .ok_or_else(|| format!("{} was not found", path.display()))?;

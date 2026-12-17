@@ -1,0 +1,405 @@
+//! Drawing for the port's own pages, in true colour over the game's picture
+//! at its own 640 by 400 size, in the neutral grey and gold of the PoP2 port.
+use pop1mac::{
+    font::Font,
+    screen::{HEIGHT, VIEW, WIDTH},
+};
+
+pub type Rgb = [u8; 3];
+
+const fn hex(value: u32) -> Rgb {
+    [(value >> 16) as u8, (value >> 8) as u8, value as u8]
+}
+
+pub const ACCENT: Rgb = hex(0xf4d873);
+pub const TEXT: Rgb = hex(0xeeeeee);
+pub const MUTED: Rgb = hex(0x999999);
+pub const MUTED_LIGHT: Rgb = hex(0xb9b9b9);
+pub const PANEL: Rgb = hex(0x181818);
+pub const PANEL_EDGE: Rgb = hex(0x858585);
+pub const RULE: Rgb = hex(0x383838);
+pub const ROW: Rgb = hex(0x222222);
+pub const ROW_EDGE: Rgb = hex(0x626262);
+pub const ROW_EDGE_SOFT: Rgb = hex(0x404040);
+pub const ROW_EDGE_LIT: Rgb = hex(0x8a8a8a);
+pub const SELECTED: Rgb = hex(0x303030);
+pub const LISTENING: Rgb = hex(0x3a3320);
+pub const WELL: Rgb = hex(0x121212);
+pub const WELL_DARK: Rgb = hex(0x0c0c0c);
+pub const ERROR: Rgb = hex(0xff9b9b);
+pub const ACTIVE: Rgb = hex(0x77c9dc);
+pub const ACTIVE_FILL: Rgb = hex(0x253033);
+pub const ACTIVE_FIELD: Rgb = hex(0x202a2d);
+pub const BLACK: Rgb = [0; 3];
+pub const WHITE: Rgb = [255; 3];
+
+/// The veil over the game behind a page, black at this opacity.
+pub const DIM: u8 = 100;
+
+/// A rectangle with both corners inside, as the PoP2 port gives them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl Rect {
+    pub const fn new(left: i32, top: i32, right: i32, bottom: i32) -> Self {
+        Self {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    /// A panel of this size in the middle of the room, above the strip.
+    pub const fn centred(width: i32, height: i32) -> Self {
+        let left = (WIDTH as i32 - width) / 2;
+        let top = (VIEW.bottom as i32 - height) / 2;
+        Self::new(left, top, left + width, top + height)
+    }
+
+    pub fn contains(self, x: i32, y: i32) -> bool {
+        (self.left..=self.right).contains(&x) && (self.top..=self.bottom).contains(&y)
+    }
+
+    pub fn width(self) -> i32 {
+        self.right - self.left
+    }
+
+    pub fn middle(self) -> (i32, i32) {
+        ((self.left + self.right) / 2, (self.top + self.bottom) / 2)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Align {
+    Left,
+    Centre,
+    Right,
+}
+
+/// Black over `colour` at `alpha`, rounded as the PoP2 port's compositing.
+pub fn darken(colour: Rgb, alpha: u8) -> Rgb {
+    colour.map(|v| ((u32::from(v) * (255 - u32::from(alpha)) + 127) / 255) as u8)
+}
+
+/// `colour` moved `amount` of the way to `other`.
+pub fn mix(colour: Rgb, other: Rgb, amount: f32) -> Rgb {
+    std::array::from_fn(|i| {
+        let (a, b) = (f32::from(colour[i]), f32::from(other[i]));
+        (a + (b - a) * amount).round() as u8
+    })
+}
+
+pub struct Canvas<'a> {
+    pixels: &'a mut [u8],
+    pub font: &'a Font,
+    /// Rows from the top of the strike to the top of the capitals.
+    cap: i32,
+}
+
+impl<'a> Canvas<'a> {
+    pub fn new(pixels: &'a mut [u8], font: &'a Font) -> Self {
+        let mut cap = i32::MAX;
+        font.ink("H", |_, y| cap = cap.min(y));
+        Self {
+            pixels,
+            font,
+            cap: if cap == i32::MAX { 0 } else { cap },
+        }
+    }
+
+    pub fn dim(&mut self, alpha: u8) {
+        for pixel in self.pixels.as_chunks_mut::<3>().0 {
+            *pixel = darken(*pixel, alpha);
+        }
+    }
+
+    pub fn point(&mut self, x: i32, y: i32, colour: Rgb) {
+        if (0..WIDTH as i32).contains(&x) && (0..HEIGHT as i32).contains(&y) {
+            let at = (y as usize * WIDTH + x as usize) * 3;
+            self.pixels[at..at + 3].copy_from_slice(&colour);
+        }
+    }
+
+    /// Blend `colour` into a pixel at `alpha` out of 255.
+    pub fn blend(&mut self, x: i32, y: i32, colour: Rgb, alpha: u8) {
+        if (0..WIDTH as i32).contains(&x) && (0..HEIGHT as i32).contains(&y) {
+            let at = (y as usize * WIDTH + x as usize) * 3;
+            let was = [self.pixels[at], self.pixels[at + 1], self.pixels[at + 2]];
+            let mixed = mix(was, colour, f32::from(alpha) / 255.0);
+            self.pixels[at..at + 3].copy_from_slice(&mixed);
+        }
+    }
+
+    /// Copy an RGB picture `width` pixels wide with its top left at x, y.
+    pub fn picture(&mut self, x: i32, y: i32, width: usize, rgb: &[u8]) {
+        for (row, line) in rgb.chunks_exact(width * 3).enumerate() {
+            for (column, pixel) in line.as_chunks::<3>().0.iter().enumerate() {
+                self.point(x + column as i32, y + row as i32, *pixel);
+            }
+        }
+    }
+
+    pub fn fill(&mut self, rect: Rect, colour: Rgb) {
+        let left = rect.left.max(0);
+        let right = rect.right.min(WIDTH as i32 - 1);
+        for y in rect.top.max(0)..=rect.bottom.min(HEIGHT as i32 - 1) {
+            for x in left..=right {
+                let at = (y as usize * WIDTH + x as usize) * 3;
+                self.pixels[at..at + 3].copy_from_slice(&colour);
+            }
+        }
+    }
+
+    pub fn line(&mut self, (x0, y0): (i32, i32), (x1, y1): (i32, i32), colour: Rgb) {
+        let (dx, dy) = ((x1 - x0).abs(), -(y1 - y0).abs());
+        let (sx, sy) = ((x1 - x0).signum(), (y1 - y0).signum());
+        let (mut x, mut y, mut error) = (x0, y0, dx + dy);
+        loop {
+            self.point(x, y, colour);
+            if x == x1 && y == y1 {
+                break;
+            }
+            let twice = 2 * error;
+            if twice >= dy {
+                error += dy;
+                x += sx;
+            }
+            if twice <= dx {
+                error += dx;
+                y += sy;
+            }
+        }
+    }
+
+    /// A filled rectangle with a one-pixel outline on its edge.
+    pub fn rectangle(&mut self, rect: Rect, fill: Rgb, outline: Rgb) {
+        self.fill(rect, outline);
+        if rect.right - rect.left > 1 && rect.bottom - rect.top > 1 {
+            let inner = Rect::new(rect.left + 1, rect.top + 1, rect.right - 1, rect.bottom - 1);
+            self.fill(inner, fill);
+        }
+    }
+
+    /// A filled polygon, pixel centres inside by the even-odd rule, with an
+    /// optional outline along its sides.
+    pub fn polygon(&mut self, points: &[(i32, i32)], fill: Rgb, outline: Option<Rgb>) {
+        let (Some(top), Some(bottom)) = (
+            points.iter().map(|p| p.1).min(),
+            points.iter().map(|p| p.1).max(),
+        ) else {
+            return;
+        };
+        let left = points.iter().map(|p| p.0).min().unwrap_or(0);
+        let right = points.iter().map(|p| p.0).max().unwrap_or(0);
+        for y in top..=bottom {
+            for x in left..=right {
+                let (px, py) = (x as f32, y as f32);
+                let mut inside = false;
+                let mut j = points.len() - 1;
+                for i in 0..points.len() {
+                    let (xi, yi) = (points[i].0 as f32, points[i].1 as f32);
+                    let (xj, yj) = (points[j].0 as f32, points[j].1 as f32);
+                    if (yi > py) != (yj > py) && px < (xj - xi) * (py - yi) / (yj - yi) + xi {
+                        inside = !inside;
+                    }
+                    j = i;
+                }
+                if inside {
+                    self.point(x, y, fill);
+                }
+            }
+        }
+        if let Some(outline) = outline {
+            for i in 0..points.len() {
+                self.line(points[i], points[(i + 1) % points.len()], outline);
+            }
+        } else {
+            for i in 0..points.len() {
+                self.line(points[i], points[(i + 1) % points.len()], fill);
+            }
+        }
+    }
+
+    pub fn text_width(&self, text: &str) -> i32 {
+        i32::from(self.font.width(text))
+    }
+
+    /// Lettering with the top of its capitals at `y`, squeezed to
+    /// `max_width` when it is wider. Returns where it ends on the right.
+    pub fn text(
+        &mut self,
+        text: &str,
+        x: i32,
+        y: i32,
+        colour: Rgb,
+        align: Align,
+        max_width: Option<i32>,
+    ) -> i32 {
+        let natural = self.text_width(text).max(1);
+        let width = max_width.map_or(natural, |most| natural.min(most.max(1)));
+        let left = match align {
+            Align::Left => x,
+            Align::Centre => x - width / 2,
+            Align::Right => x - width,
+        };
+        let top = y - self.cap;
+        let mut ink = Vec::new();
+        self.font.ink(text, |gx, gy| ink.push((gx, gy)));
+        if width == natural {
+            for (gx, gy) in ink {
+                self.point(left + gx, top + gy, colour);
+            }
+        } else {
+            // Nearest columns, as the PoP2 port squeezes a long label.
+            let mut columns = vec![false; (natural * 32) as usize];
+            let rows = 32;
+            for (gx, gy) in ink {
+                if (0..natural).contains(&gx) && (0..rows).contains(&gy) {
+                    columns[(gy * natural + gx) as usize] = true;
+                }
+            }
+            for gy in 0..rows {
+                for out in 0..width {
+                    let gx = out * natural / width;
+                    if columns[(gy * natural + gx) as usize] {
+                        self.point(left + out, top + gy, colour);
+                    }
+                }
+            }
+        }
+        left + width
+    }
+
+    /// Lettering whose ink is centred on `y`.
+    pub fn text_middle(&mut self, text: &str, x: i32, y: i32, colour: Rgb, max_width: i32) {
+        let (mut top, mut bottom) = (i32::MAX, i32::MIN);
+        self.font.ink(text, |_, gy| {
+            top = top.min(gy);
+            bottom = bottom.max(gy);
+        });
+        if top > bottom {
+            return;
+        }
+        let ink_middle = (top + bottom) / 2;
+        let caps = y - (ink_middle - self.cap);
+        self.text(text, x, caps, colour, Align::Centre, Some(max_width));
+    }
+
+    /// The plain neutral panel: its fill and outline.
+    pub fn panel(&mut self, rect: Rect) {
+        self.rectangle(rect, PANEL, PANEL_EDGE);
+    }
+
+    /// A button, gold-edged while chosen.
+    pub fn button(&mut self, rect: Rect, label: &str, selected: bool) {
+        self.rectangle(
+            rect,
+            if selected { SELECTED } else { ROW },
+            if selected { ACCENT } else { ROW_EDGE },
+        );
+        let (x, y) = rect.middle();
+        self.text_middle(label, x, y, TEXT, rect.width() - 12);
+    }
+
+    /// A 6 by 11 arrow pointing left (-1) or right (1) from its tip at `x`.
+    pub fn arrow(&mut self, x: i32, y: i32, direction: i32, colour: Rgb) {
+        let back = x - 5 * direction;
+        self.polygon(
+            &[(back, y), (back, y + 10), (x, y + 5)],
+            colour,
+            Some(WELL_DARK),
+        );
+        self.polygon(
+            &[
+                (back + direction, y + 2),
+                (back + direction, y + 5),
+                (x - direction, y + 5),
+            ],
+            mix(colour, TEXT, 0.45),
+            None,
+        );
+    }
+
+    /// A small triangle pointing down, beside a choice that opens a list.
+    pub fn chevron(&mut self, right: i32, y: i32, colour: Rgb) {
+        self.polygon(
+            &[(right - 9, y + 3), (right + 1, y + 3), (right - 4, y + 9)],
+            colour,
+            Some(WELL_DARK),
+        );
+    }
+
+    /// A check box, ticked in gold.
+    pub fn check(&mut self, x: i32, y: i32, checked: bool) {
+        self.rectangle(Rect::new(x, y, x + 10, y + 10), WELL, MUTED);
+        if checked {
+            for offset in 0..2 {
+                self.line((x + 2, y + 5 + offset), (x + 4, y + 8 + offset), ACCENT);
+                self.line((x + 4, y + 8 + offset), (x + 8, y + 2 + offset), ACCENT);
+            }
+        }
+    }
+}
+
+/// The author's peach beside the About credit: the owner's own pixel art,
+/// as in the PoP2 port, at half opacity.
+const PEACH: [&str; 17] = [
+    ".LLLLLLS.........",
+    "..LLLdLSS........",
+    "..LLLLLLS........",
+    "...LLLLLPPPPP....",
+    "..rrrrrPPPPPPP...",
+    ".RRRrrPPPPPPPPP..",
+    ".RRRrPPPPPPPPPP..",
+    "RRRRrPPPPPPPPPPP.",
+    "RRRRrPPPPPPPPPPP.",
+    "RRRRrPPPPPPPPPPP.",
+    "RRRRrPPPPPPPPPPP.",
+    "RRRRrPPPPPPPPPPP.",
+    ".RRRrPPPPPPPPPPP.",
+    ".RRRRPPPPPPPPPP..",
+    "..RRRrPPPPPPPP...",
+    "...RRRPPPPPPP....",
+    ".....RRPPPPP.....",
+];
+
+pub fn peach(canvas: &mut Canvas<'_>, left: i32, top: i32) {
+    for (y, line) in PEACH.iter().enumerate() {
+        for (x, key) in line.bytes().enumerate() {
+            let colour = match key {
+                b'L' => [76, 176, 80],
+                b'd' => [72, 166, 75],
+                b'S' => [121, 85, 71],
+                b'R' => [255, 83, 83],
+                b'r' => [229, 57, 53],
+                b'P' => [255, 158, 129],
+                _ => continue,
+            };
+            canvas.blend(left + x as i32, top + y as i32, colour, 128);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panels_sit_in_the_middle_of_the_room() {
+        let panel = Rect::centred(432, 270);
+        assert_eq!(panel, Rect::new(104, 57, 536, 327));
+        assert!(panel.contains(104, 327) && !panel.contains(103, 200));
+    }
+
+    #[test]
+    fn the_veil_darkens_as_the_pop2_port_composites() {
+        assert_eq!(darken([255, 128, 0], 100), [155, 78, 0]);
+        assert_eq!(mix([0, 0, 0], [255, 255, 255], 0.5), [128, 128, 128]);
+    }
+}

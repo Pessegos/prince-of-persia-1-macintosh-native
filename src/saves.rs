@@ -1,0 +1,961 @@
+//! Saved games in a folder beside the import, and the page that lists them
+//! as the PoP2 port's does. The files are the Mac's own 16-byte saves,
+//! named after the save, so they still open in the original game.
+use crate::{
+    menu::Command,
+    ui::{self, Align, Canvas, Rect},
+};
+use pop1mac::{
+    data::GameData,
+    save::{HighScores, SaveGame},
+    screen::{Screen, VIEW, WIDTH},
+    session::Session,
+};
+use sdl3::keyboard::Keycode;
+use std::{
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+pub const FOLDER: &str = "Saves";
+const PREVIEW_WIDTH: usize = WIDTH / 2;
+const PREVIEW_HEIGHT: usize = VIEW.bottom as usize / 2;
+const NAME_LIMIT: usize = 28;
+
+pub struct Slot {
+    pub path: PathBuf,
+    pub name: String,
+    pub save: Option<SaveGame>,
+    pub date: String,
+    modified: SystemTime,
+    /// The room the save starts in, at half size.
+    preview: Option<Vec<u8>>,
+}
+
+pub fn folder(dir: &Path) -> PathBuf {
+    dir.join(FOLDER)
+}
+
+/// Every save in the folder, the newest first. A file that is not a saved
+/// game is left out; one that cannot be read is listed as unavailable.
+pub fn list(folder: &Path, data: &GameData) -> Vec<Slot> {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    let mut slots: Vec<Slot> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let meta = entry.metadata().ok()?;
+            if !meta.is_file() || meta.len() != 16 {
+                return None;
+            }
+            let path = entry.path();
+            let name = path.file_name()?.to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                return None;
+            }
+            let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+            let save = SaveGame::read(&path).ok();
+            Some(Slot {
+                preview: save.and_then(|save| preview(data, save)),
+                path,
+                name,
+                save,
+                date: date(modified),
+                modified,
+            })
+        })
+        .collect();
+    slots.sort_by(|a, b| {
+        b.modified
+            .cmp(&a.modified)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    slots
+}
+
+/// The room a save starts in, drawn as the game draws it, at half size.
+pub fn preview(data: &GameData, save: SaveGame) -> Option<Vec<u8>> {
+    let mut session = Session::new(data, HighScores::default()).ok()?;
+    session.challenge = false;
+    session.open(data, save).ok()?;
+    let mut screen = Screen::new(data.palette);
+    session.render(data, &mut screen);
+    let mut rgb = vec![0; WIDTH * pop1mac::screen::HEIGHT * 3];
+    screen.rgb(&mut rgb);
+    let mut small = vec![0; PREVIEW_WIDTH * PREVIEW_HEIGHT * 3];
+    for y in 0..PREVIEW_HEIGHT {
+        for x in 0..PREVIEW_WIDTH {
+            for c in 0..3 {
+                let at = |dx: usize, dy: usize| {
+                    u32::from(rgb[((2 * y + dy) * WIDTH + 2 * x + dx) * 3 + c])
+                };
+                let sum = at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1);
+                small[(y * PREVIEW_WIDTH + x) * 3 + c] = ((sum + 2) / 4) as u8;
+            }
+        }
+    }
+    Some(small)
+}
+
+/// A file name for a save's name: characters no system takes in a file
+/// name become spaces, and none ends in a dot or a space.
+pub fn file_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']).trim();
+    let reserved = {
+        let upper = trimmed.to_uppercase();
+        let stem = upper.split('.').next().unwrap_or("");
+        matches!(stem, "CON" | "PRN" | "AUX" | "NUL")
+            || (stem.len() == 4
+                && (stem.starts_with("COM") || stem.starts_with("LPT"))
+                && stem.as_bytes()[3].is_ascii_digit())
+    };
+    if trimmed.is_empty() || reserved {
+        format!("Prince {trimmed}").trim().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Where a new save of this name goes, numbered after any of the same name.
+pub fn new_path(folder: &Path, name: &str) -> PathBuf {
+    let base = file_name(name);
+    let taken = |candidate: &str| {
+        std::fs::read_dir(folder).is_ok_and(|entries| {
+            entries.flatten().any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(candidate)
+            })
+        })
+    };
+    let mut candidate = base.clone();
+    let mut number = 2;
+    while taken(&candidate) {
+        candidate = format!("{base} {number}");
+        number += 1;
+    }
+    folder.join(candidate)
+}
+
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// The day and time a save was written, in the computer's own time zone.
+fn date(time: SystemTime) -> String {
+    let nanos = time
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as i64);
+    let mut dt = sdl3::sys::time::SDL_DateTime::default();
+    // SAFETY: SDL_TimeToDateTime only writes the structure it is given.
+    let ok = unsafe { sdl3::sys::time::SDL_TimeToDateTime(nanos, &mut dt, true) };
+    if !ok {
+        return String::new();
+    }
+    let month = MONTHS
+        .get(dt.month.saturating_sub(1) as usize)
+        .copied()
+        .unwrap_or("");
+    format!(
+        "{} {month} {}  {:02}:{:02}",
+        dt.day, dt.year, dt.hour, dt.minute
+    )
+}
+
+pub enum Reply {
+    None,
+    Back,
+    Command(Command),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Focus {
+    Tab(usize),
+    List,
+    Button(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Button {
+    Back,
+    Delete,
+    Overwrite,
+    NewSave,
+    Load,
+}
+
+enum Dialog {
+    Name { text: String, caret: usize },
+    Delete,
+    Overwrite,
+}
+
+/// The page fills the room above the strip where the game shows its time.
+const PANEL: Rect = Rect::new(16, 8, 623, 375);
+const TABS: [Rect; 2] = [Rect::new(36, 44, 166, 72), Rect::new(176, 44, 306, 72)];
+const LIST_LEFT: i32 = 36;
+const LIST_RIGHT: i32 = 276;
+const LIST_TOP: i32 = 94;
+const ROW: i32 = 42;
+const VISIBLE: usize = 5;
+const PREVIEW: Rect = Rect::new(
+    292,
+    LIST_TOP,
+    292 + PREVIEW_WIDTH as i32 + 1,
+    LIST_TOP + PREVIEW_HEIGHT as i32 + 1,
+);
+const DIALOG: Rect = Rect::centred(400, 166);
+const FIELD: Rect = Rect::new(
+    DIALOG.left + 24,
+    DIALOG.top + 54,
+    DIALOG.right - 24,
+    DIALOG.top + 84,
+);
+
+pub struct SaveBrowser {
+    save_mode: bool,
+    can_save: bool,
+    slots: Vec<Slot>,
+    selected: usize,
+    scroll: usize,
+    focus: Focus,
+    dialog: Option<Dialog>,
+    dialog_focus: usize,
+    status: String,
+    error: bool,
+    current: Option<PathBuf>,
+    default_name: String,
+    back: &'static str,
+}
+
+impl SaveBrowser {
+    /// `can_save`: a game is being played. `default_name` names a new save.
+    pub fn new(
+        save_mode: bool,
+        can_save: bool,
+        slots: Vec<Slot>,
+        current: Option<PathBuf>,
+        default_name: String,
+        back_to_menu: bool,
+    ) -> Self {
+        let save_mode = save_mode && can_save;
+        let selected = current
+            .as_ref()
+            .and_then(|path| slots.iter().position(|s| &s.path == path))
+            .unwrap_or(0);
+        let mut browser = Self {
+            save_mode,
+            can_save,
+            slots,
+            selected,
+            scroll: 0,
+            focus: Focus::List,
+            dialog: None,
+            dialog_focus: 1,
+            status: String::new(),
+            error: false,
+            current,
+            default_name,
+            back: if back_to_menu { "Back" } else { "Close" },
+        };
+        browser.focus = if browser.slots.is_empty() {
+            Focus::Button(browser.buttons().len() - 1)
+        } else {
+            Focus::List
+        };
+        browser.keep_visible();
+        browser
+    }
+
+    /// The list read again after a change, keeping `select` chosen.
+    pub fn refresh(&mut self, slots: Vec<Slot>, select: Option<&Path>, status: &str, error: bool) {
+        let previous = self.selected;
+        self.slots = slots;
+        self.selected = select
+            .and_then(|path| self.slots.iter().position(|s| s.path == path))
+            .unwrap_or(previous.min(self.slots.len().saturating_sub(1)));
+        if let Some(path) = select.filter(|_| !error && self.save_mode) {
+            self.current = Some(path.to_path_buf());
+        }
+        self.status = status.into();
+        self.error = error;
+        self.dialog = None;
+        if self.slots.is_empty() && self.focus == Focus::List {
+            self.focus = Focus::Button(self.buttons().len() - 1);
+        }
+        self.keep_visible();
+    }
+
+    /// Whether the Save tab is open.
+    pub fn saving(&self) -> bool {
+        self.save_mode
+    }
+
+    /// A save's name is being typed.
+    pub fn typing(&self) -> bool {
+        matches!(self.dialog, Some(Dialog::Name { .. }))
+    }
+
+    fn buttons(&self) -> &'static [Button] {
+        if self.save_mode {
+            &[
+                Button::Back,
+                Button::Delete,
+                Button::Overwrite,
+                Button::NewSave,
+            ]
+        } else {
+            &[Button::Back, Button::Delete, Button::Load]
+        }
+    }
+
+    fn button_rects(&self) -> Vec<Rect> {
+        let (top, bottom) = (PANEL.bottom - 42, PANEL.bottom - 12);
+        let mut rects = vec![
+            Rect::new(36, top, 148, bottom),
+            Rect::new(158, top, 270, bottom),
+        ];
+        if self.save_mode {
+            rects.push(Rect::new(330, top, 466, bottom));
+        }
+        rects.push(Rect::new(476, top, 603, bottom));
+        rects
+    }
+
+    fn label(button: Button) -> &'static str {
+        match button {
+            Button::Back => "Back",
+            Button::Delete => "Delete",
+            Button::Overwrite => "Overwrite",
+            Button::NewSave => "New save",
+            Button::Load => "Load",
+        }
+    }
+
+    fn slot(&self) -> Option<&Slot> {
+        self.slots.get(self.selected)
+    }
+
+    fn enabled(&self, button: Button) -> bool {
+        match button {
+            Button::Back | Button::NewSave => true,
+            Button::Delete => self.slot().is_some(),
+            Button::Overwrite => self.slot().is_some(),
+            Button::Load => self.slot().is_some_and(|s| s.save.is_some()),
+        }
+    }
+
+    fn keep_visible(&mut self) {
+        if self.selected < self.scroll {
+            self.scroll = self.selected;
+        } else if self.selected >= self.scroll + VISIBLE {
+            self.scroll = self.selected + 1 - VISIBLE;
+        }
+        let most = self.slots.len().saturating_sub(VISIBLE);
+        self.scroll = self.scroll.min(most);
+    }
+
+    pub fn wheel(&mut self, steps: i32) {
+        let most = self.slots.len().saturating_sub(VISIBLE) as i32;
+        self.scroll = (self.scroll as i32 - steps).clamp(0, most) as usize;
+    }
+
+    fn switch(&mut self, save: bool) {
+        if save && !self.can_save {
+            self.status = "Save unavailable right now".into();
+            self.error = false;
+            return;
+        }
+        if self.save_mode != save {
+            self.save_mode = save;
+            self.status.clear();
+        }
+    }
+
+    fn press(&mut self, button: Button) -> Reply {
+        if !self.enabled(button) {
+            return Reply::None;
+        }
+        self.dialog_focus = 1;
+        match button {
+            Button::Back => Reply::Back,
+            Button::Delete => {
+                self.dialog = Some(Dialog::Delete);
+                Reply::None
+            }
+            Button::Overwrite => {
+                self.dialog = Some(Dialog::Overwrite);
+                Reply::None
+            }
+            Button::NewSave => {
+                let text = self.default_name.clone();
+                self.dialog = Some(Dialog::Name {
+                    caret: text.chars().count(),
+                    text,
+                });
+                Reply::None
+            }
+            Button::Load => match self.slot() {
+                Some(slot) => Reply::Command(Command::Load(slot.path.clone())),
+                None => Reply::None,
+            },
+        }
+    }
+
+    /// Enter on the list: overwrite when saving, load when loading.
+    fn primary(&mut self) -> Reply {
+        if self.save_mode {
+            self.press(Button::Overwrite)
+        } else {
+            self.press(Button::Load)
+        }
+    }
+
+    fn answer(&mut self) -> Reply {
+        let Some(dialog) = self.dialog.take() else {
+            return Reply::None;
+        };
+        if self.dialog_focus == 0 {
+            return Reply::None;
+        }
+        let path = self.slot().map(|s| s.path.clone());
+        match dialog {
+            Dialog::Name { text, caret } => {
+                if text.trim().is_empty() {
+                    self.dialog = Some(Dialog::Name { text, caret });
+                    return Reply::None;
+                }
+                Reply::Command(Command::SaveNew(text.trim().to_string()))
+            }
+            Dialog::Delete => path.map_or(Reply::None, |p| Reply::Command(Command::Delete(p))),
+            Dialog::Overwrite => {
+                path.map_or(Reply::None, |p| Reply::Command(Command::Overwrite(p)))
+            }
+        }
+    }
+
+    /// Characters typed into the name of a new save.
+    pub fn text(&mut self, typed: &str) {
+        if let Some(Dialog::Name { text, caret }) = &mut self.dialog {
+            for c in typed.chars().filter(|c| !c.is_control()) {
+                if text.chars().count() >= NAME_LIMIT {
+                    break;
+                }
+                let at = text
+                    .char_indices()
+                    .nth(*caret)
+                    .map_or(text.len(), |(i, _)| i);
+                text.insert(at, c);
+                *caret += 1;
+            }
+        }
+    }
+
+    pub fn key(&mut self, key: Keycode, shift: bool) -> Reply {
+        if let Some(Dialog::Name { text, caret }) = &mut self.dialog {
+            let count = text.chars().count();
+            let at =
+                |text: &str, n: usize| text.char_indices().nth(n).map_or(text.len(), |(i, _)| i);
+            match key {
+                Keycode::Escape => self.dialog = None,
+                Keycode::Return | Keycode::KpEnter => {
+                    self.dialog_focus = 1;
+                    return self.answer();
+                }
+                Keycode::Backspace if *caret > 0 => {
+                    let start = at(text, *caret - 1);
+                    text.remove(start);
+                    *caret -= 1;
+                }
+                Keycode::Delete if *caret < count => {
+                    let start = at(text, *caret);
+                    text.remove(start);
+                }
+                Keycode::Left => *caret = caret.saturating_sub(1),
+                Keycode::Right => *caret = (*caret + 1).min(count),
+                Keycode::Home => *caret = 0,
+                Keycode::End => *caret = count,
+                _ => (),
+            }
+            return Reply::None;
+        }
+        if self.dialog.is_some() {
+            match key {
+                Keycode::Escape => self.dialog = None,
+                Keycode::Left => self.dialog_focus = 0,
+                Keycode::Right => self.dialog_focus = 1,
+                Keycode::Tab | Keycode::Up | Keycode::Down => {
+                    self.dialog_focus = 1 - self.dialog_focus;
+                }
+                Keycode::Return | Keycode::KpEnter | Keycode::Space => return self.answer(),
+                _ => (),
+            }
+            return Reply::None;
+        }
+        let buttons = self.buttons().len();
+        match key {
+            Keycode::Escape => return Reply::Back,
+            Keycode::Delete if self.slot().is_some() => return self.press(Button::Delete),
+            Keycode::Return | Keycode::KpEnter | Keycode::Space => {
+                return match self.focus {
+                    Focus::Tab(i) => {
+                        self.switch(i == 0);
+                        Reply::None
+                    }
+                    Focus::List => self.primary(),
+                    Focus::Button(i) => self.press(self.buttons()[i]),
+                };
+            }
+            Keycode::Tab => {
+                let order = |f: Focus| match f {
+                    Focus::Tab(_) => 0,
+                    Focus::List => 1,
+                    Focus::Button(_) => 2,
+                };
+                let next = (order(self.focus) + if shift { 2 } else { 1 }) % 3;
+                self.focus = match next {
+                    0 => Focus::Tab(usize::from(!self.save_mode)),
+                    1 if !self.slots.is_empty() => Focus::List,
+                    1 | 2 => Focus::Button(buttons - 1),
+                    _ => Focus::List,
+                };
+            }
+            Keycode::Up => match self.focus {
+                Focus::List if self.selected == 0 => {
+                    self.focus = Focus::Tab(usize::from(!self.save_mode));
+                }
+                Focus::List => self.selected -= 1,
+                Focus::Button(_) if !self.slots.is_empty() => self.focus = Focus::List,
+                Focus::Button(_) => self.focus = Focus::Tab(usize::from(!self.save_mode)),
+                Focus::Tab(_) => (),
+            },
+            Keycode::Down => match self.focus {
+                Focus::Tab(_) if !self.slots.is_empty() => self.focus = Focus::List,
+                Focus::Tab(_) => self.focus = Focus::Button(buttons - 1),
+                Focus::List if self.selected + 1 < self.slots.len() => self.selected += 1,
+                Focus::List => self.focus = Focus::Button(buttons - 1),
+                Focus::Button(_) => (),
+            },
+            Keycode::PageUp => self.selected = self.selected.saturating_sub(VISIBLE),
+            Keycode::PageDown => {
+                self.selected = (self.selected + VISIBLE).min(self.slots.len().saturating_sub(1));
+            }
+            Keycode::Left | Keycode::Right => {
+                let right = key == Keycode::Right;
+                match self.focus {
+                    Focus::Tab(_) => self.focus = Focus::Tab(usize::from(right)),
+                    Focus::Button(i) => {
+                        self.focus = Focus::Button(if right {
+                            (i + 1).min(buttons - 1)
+                        } else {
+                            i.saturating_sub(1)
+                        });
+                    }
+                    Focus::List => (),
+                }
+            }
+            _ => (),
+        }
+        self.keep_visible();
+        Reply::None
+    }
+
+    fn row_rect(&self, index: usize) -> Option<Rect> {
+        let shown = index.checked_sub(self.scroll).filter(|&i| i < VISIBLE)?;
+        let top = LIST_TOP + shown as i32 * ROW;
+        Some(Rect::new(LIST_LEFT, top, LIST_RIGHT, top + ROW - 4))
+    }
+
+    fn dialog_buttons() -> [Rect; 2] {
+        let (top, bottom) = (DIALOG.top + 120, DIALOG.top + 150);
+        let middle = (DIALOG.left + DIALOG.right) / 2;
+        [
+            Rect::new(DIALOG.left + 24, top, middle - 6, bottom),
+            Rect::new(middle + 6, top, DIALOG.right - 24, bottom),
+        ]
+    }
+
+    pub fn pointer(&mut self, x: i32, y: i32, click: bool) -> Reply {
+        if self.dialog.is_some() {
+            if let Some(i) = Self::dialog_buttons().iter().position(|r| r.contains(x, y)) {
+                self.dialog_focus = i;
+                if click {
+                    if i == 0 {
+                        self.dialog = None;
+                        return Reply::None;
+                    }
+                    return self.answer();
+                }
+            }
+            return Reply::None;
+        }
+        if let Some(i) = TABS.iter().position(|r| r.contains(x, y)) {
+            if click {
+                self.focus = Focus::Tab(i);
+                self.switch(i == 0);
+            }
+            return Reply::None;
+        }
+        if let Some(index) = (self.scroll..self.slots.len())
+            .find(|&i| self.row_rect(i).is_some_and(|r| r.contains(x, y)))
+        {
+            if click {
+                let again = self.selected == index && self.focus == Focus::List;
+                self.selected = index;
+                self.focus = Focus::List;
+                if again && !self.save_mode {
+                    return self.press(Button::Load);
+                }
+            }
+            return Reply::None;
+        }
+        if let Some(i) = self.button_rects().iter().position(|r| r.contains(x, y)) {
+            self.focus = Focus::Button(i);
+            if click {
+                return self.press(self.buttons()[i]);
+            }
+        }
+        Reply::None
+    }
+
+    pub fn render(&self, canvas: &mut Canvas<'_>) {
+        canvas.panel(PANEL);
+        canvas.text("Saved Games", 36, 20, ui::ACCENT, Align::Left, None);
+        let count = match self.slots.len() {
+            1 => "1 save".to_string(),
+            n => format!("{n} saves"),
+        };
+        canvas.text(&count, PANEL.right - 20, 20, ui::MUTED, Align::Right, None);
+        for (i, (rect, label)) in TABS.into_iter().zip(["Save", "Load"]).enumerate() {
+            let shown = usize::from(!self.save_mode) == i;
+            let focused = self.focus == Focus::Tab(i) && self.dialog.is_none();
+            let usable = i == 1 || self.can_save;
+            canvas.rectangle(
+                rect,
+                if shown { ui::ACTIVE_FILL } else { ui::ROW },
+                if focused {
+                    ui::ACCENT
+                } else if shown {
+                    ui::ACTIVE
+                } else {
+                    ui::ROW_EDGE
+                },
+            );
+            let colour = if usable { ui::TEXT } else { ui::MUTED };
+            canvas.text(
+                label,
+                rect.left + 12,
+                rect.top + 8,
+                colour,
+                Align::Left,
+                None,
+            );
+        }
+        canvas.line((36, 83), (PANEL.right - 20, 83), ui::RULE);
+        if self.slots.is_empty() {
+            canvas.text(
+                "No saved games yet",
+                (LIST_LEFT + LIST_RIGHT) / 2,
+                LIST_TOP + 60,
+                ui::MUTED,
+                Align::Centre,
+                None,
+            );
+        }
+        for (index, slot) in self.slots.iter().enumerate() {
+            let Some(rect) = self.row_rect(index) else {
+                continue;
+            };
+            let chosen = index == self.selected;
+            let focused = chosen && self.focus == Focus::List && self.dialog.is_none();
+            canvas.rectangle(
+                rect,
+                if chosen { ui::ACTIVE_FILL } else { ui::ROW },
+                if focused {
+                    ui::ACCENT
+                } else if chosen {
+                    ui::ACTIVE
+                } else {
+                    ui::ROW_EDGE_SOFT
+                },
+            );
+            let name_colour = if chosen { ui::ACTIVE } else { ui::TEXT };
+            canvas.text(
+                &slot.name,
+                rect.left + 10,
+                rect.top + 4,
+                name_colour,
+                Align::Left,
+                Some(rect.width() - 20),
+            );
+            let level = match slot.save {
+                Some(save) => format!("Level {}", save.level),
+                None => "Unavailable".into(),
+            };
+            canvas.text(
+                &level,
+                rect.left + 10,
+                rect.top + 21,
+                ui::ACCENT,
+                Align::Left,
+                None,
+            );
+            if self.current.as_ref() == Some(&slot.path) {
+                canvas.text(
+                    "Current",
+                    rect.right - 10,
+                    rect.top + 21,
+                    ui::ACTIVE,
+                    Align::Right,
+                    None,
+                );
+            } else if let Some(save) = slot.save {
+                let left = format!("{} min", save.minutes_left());
+                canvas.text(
+                    &left,
+                    rect.right - 10,
+                    rect.top + 21,
+                    ui::MUTED,
+                    Align::Right,
+                    None,
+                );
+            }
+        }
+        if self.scroll > 0 {
+            canvas.polygon(
+                &[
+                    (LIST_RIGHT + 4, LIST_TOP + 8),
+                    (LIST_RIGHT + 10, LIST_TOP + 8),
+                    (LIST_RIGHT + 7, LIST_TOP + 4),
+                ],
+                ui::ACCENT,
+                None,
+            );
+        }
+        if self.scroll + VISIBLE < self.slots.len() {
+            let bottom = LIST_TOP + VISIBLE as i32 * ROW - 10;
+            canvas.polygon(
+                &[
+                    (LIST_RIGHT + 4, bottom),
+                    (LIST_RIGHT + 10, bottom),
+                    (LIST_RIGHT + 7, bottom + 4),
+                ],
+                ui::ACCENT,
+                None,
+            );
+        }
+        canvas.rectangle(PREVIEW, ui::WELL, ui::ROW_EDGE);
+        if let Some(slot) = self.slot() {
+            if let Some(picture) = &slot.preview {
+                canvas.picture(PREVIEW.left + 1, PREVIEW.top + 1, PREVIEW_WIDTH, picture);
+            }
+            let y = PREVIEW.bottom + 8;
+            canvas.text(&slot.date, PREVIEW.right, y, ui::MUTED, Align::Right, None);
+            if let Some(save) = slot.save {
+                let start = if save.checkpoint {
+                    "Checkpoint"
+                } else {
+                    "Level start"
+                };
+                canvas.text(start, PREVIEW.left, y, ui::MUTED, Align::Left, None);
+                let details = format!("{} minutes left   Life {}", save.minutes_left(), save.hp);
+                canvas.text(&details, PREVIEW.left, y + 20, ui::MUTED, Align::Left, None);
+            } else {
+                canvas.text(
+                    "Save unavailable",
+                    PREVIEW.left,
+                    y,
+                    ui::ERROR,
+                    Align::Left,
+                    None,
+                );
+            }
+        }
+        if !self.status.is_empty() {
+            let colour = if self.error { ui::ERROR } else { ui::ACCENT };
+            canvas.text(
+                &self.status,
+                LIST_LEFT,
+                LIST_TOP + VISIBLE as i32 * ROW + 4,
+                colour,
+                Align::Left,
+                Some(LIST_RIGHT - LIST_LEFT),
+            );
+        }
+        for (i, (rect, &button)) in self.button_rects().iter().zip(self.buttons()).enumerate() {
+            let focused = self.focus == Focus::Button(i) && self.dialog.is_none();
+            let label = if button == Button::Back {
+                self.back
+            } else {
+                Self::label(button)
+            };
+            canvas.button(*rect, label, focused);
+            if !self.enabled(button) {
+                let (x, y) = rect.middle();
+                canvas.rectangle(*rect, ui::ROW, ui::ROW_EDGE_SOFT);
+                canvas.text_middle(label, x, y, ui::MUTED, rect.width() - 12);
+            }
+        }
+        if let Some(dialog) = &self.dialog {
+            self.render_dialog(canvas, dialog);
+        }
+    }
+
+    fn render_dialog(&self, canvas: &mut Canvas<'_>, dialog: &Dialog) {
+        canvas.dim(140);
+        canvas.panel(DIALOG);
+        let middle = (DIALOG.left + DIALOG.right) / 2;
+        let name = self.slot().map_or("", |s| s.name.as_str());
+        let (title, action) = match dialog {
+            Dialog::Name { .. } => ("New save", "Save"),
+            Dialog::Delete => ("Delete save?", "Delete"),
+            Dialog::Overwrite => ("Overwrite save?", "Overwrite"),
+        };
+        canvas.text(
+            title,
+            middle,
+            DIALOG.top + 20,
+            ui::ACCENT,
+            Align::Centre,
+            None,
+        );
+        match dialog {
+            Dialog::Name { text, caret } => {
+                canvas.rectangle(FIELD, ui::ACTIVE_FIELD, ui::ACCENT);
+                let x = FIELD.left + 10;
+                let y = FIELD.top + 8;
+                canvas.text(text, x, y, ui::TEXT, Align::Left, Some(FIELD.width() - 20));
+                let before: String = text.chars().take(*caret).collect();
+                let cursor = x + canvas.text_width(&before).min(FIELD.width() - 20);
+                canvas.line(
+                    (cursor, FIELD.top + 5),
+                    (cursor, FIELD.bottom - 5),
+                    ui::ACCENT,
+                );
+                canvas.text(
+                    "Type a name, then press Enter",
+                    middle,
+                    DIALOG.top + 96,
+                    ui::MUTED,
+                    Align::Centre,
+                    Some(352),
+                );
+            }
+            Dialog::Delete | Dialog::Overwrite => {
+                canvas.text(
+                    name,
+                    middle,
+                    DIALOG.top + 57,
+                    ui::TEXT,
+                    Align::Centre,
+                    Some(352),
+                );
+                let warning = if matches!(dialog, Dialog::Delete) {
+                    "This cannot be undone."
+                } else {
+                    "It will hold this game instead."
+                };
+                canvas.text(
+                    warning,
+                    middle,
+                    DIALOG.top + 79,
+                    ui::MUTED,
+                    Align::Centre,
+                    Some(352),
+                );
+            }
+        }
+        for (i, (rect, label)) in Self::dialog_buttons()
+            .into_iter()
+            .zip(["Cancel", action])
+            .enumerate()
+        {
+            canvas.button(rect, label, i == self.dialog_focus);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_names_become_file_names_every_system_takes() {
+        assert_eq!(file_name("Level 3"), "Level 3");
+        assert_eq!(file_name("a/b:c?"), "a b c");
+        assert_eq!(file_name("  Tower...  "), "Tower");
+        assert_eq!(file_name("CON"), "Prince CON");
+        assert_eq!(file_name("com1.txt"), "Prince com1.txt");
+        assert_eq!(file_name("???"), "Prince");
+    }
+
+    #[test]
+    fn a_new_save_takes_the_next_free_number() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(new_path(dir.path(), "Level 3"), dir.path().join("Level 3"));
+        std::fs::write(dir.path().join("Level 3"), [0; 16]).unwrap();
+        std::fs::write(dir.path().join("Level 3 2"), [0; 16]).unwrap();
+        assert_eq!(
+            new_path(dir.path(), "level 3"),
+            dir.path().join("level 3 3")
+        );
+    }
+
+    fn browser(slots: usize, save_mode: bool) -> SaveBrowser {
+        let slots = (0..slots)
+            .map(|i| Slot {
+                path: PathBuf::from(format!("s{i}")),
+                name: format!("Save {i}"),
+                save: None,
+                date: String::new(),
+                modified: UNIX_EPOCH,
+                preview: None,
+            })
+            .collect();
+        SaveBrowser::new(save_mode, true, slots, None, "Level 2".into(), true)
+    }
+
+    #[test]
+    fn enter_on_a_save_asks_before_overwriting_and_names_a_new_one() {
+        let mut page = browser(3, true);
+        page.key(Keycode::Down, false);
+        assert!(matches!(page.key(Keycode::Return, false), Reply::None));
+        assert!(matches!(page.dialog, Some(Dialog::Overwrite)));
+        match page.key(Keycode::Return, false) {
+            Reply::Command(Command::Overwrite(path)) => assert_eq!(path, PathBuf::from("s1")),
+            _ => panic!("expected an overwrite"),
+        }
+        page.focus = Focus::Button(3);
+        page.key(Keycode::Return, false);
+        assert!(page.typing());
+        page.key(Keycode::Backspace, false);
+        page.text("3!");
+        match page.key(Keycode::Return, false) {
+            Reply::Command(Command::SaveNew(name)) => assert_eq!(name, "Level 3!"),
+            _ => panic!("expected a new save"),
+        }
+    }
+
+    #[test]
+    fn the_list_scrolls_to_keep_the_chosen_save_in_sight() {
+        let mut page = browser(9, false);
+        for _ in 0..7 {
+            page.key(Keycode::Down, false);
+        }
+        assert_eq!((page.selected, page.scroll), (7, 3));
+        page.key(Keycode::PageUp, false);
+        assert_eq!((page.selected, page.scroll), (2, 2));
+        assert!(matches!(page.key(Keycode::Escape, false), Reply::Back));
+    }
+}
