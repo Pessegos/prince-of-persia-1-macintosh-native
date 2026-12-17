@@ -41,6 +41,56 @@ pub fn latch(pad: Pad, buttons: &Buttons, input: &mut Input) {
     }
 }
 
+/// What a button does in the Hall of Fame's name dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Naming {
+    Edit,
+    Submit,
+    Cancel,
+}
+
+/// The letters a controller writes, in the order Up goes through them.
+const LETTERS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 .-'";
+
+/// Write a name with the D-pad, one letter at a time as on an arcade
+/// machine: Up and Down change the last letter, Right adds one, Left or X
+/// takes one away. A or Menu chooses OK and B Cancel.
+pub fn name_button(button: Button, name: &mut String, limit: usize) -> Option<Naming> {
+    let step = |c: char, by: isize| {
+        let letters: Vec<char> = LETTERS.chars().collect();
+        let count = letters.len() as isize;
+        letters.iter().position(|&l| l == c).map_or('A', |at| {
+            letters[(at as isize + by).rem_euclid(count) as usize]
+        })
+    };
+    match button {
+        Button::South | Button::Start => return Some(Naming::Submit),
+        Button::East => return Some(Naming::Cancel),
+        Button::DPadUp | Button::DPadDown => {
+            let by = if button == Button::DPadUp { 1 } else { -1 };
+            match name.pop() {
+                Some(last) => name.push(step(last, by)),
+                None => name.push('A'),
+            }
+        }
+        Button::DPadRight => {
+            if name.chars().count() < limit {
+                // A name goes on in small letters after its capital.
+                let next = match name.chars().last() {
+                    Some(last) if last.is_ascii_alphabetic() => 'a',
+                    _ => 'A',
+                };
+                name.push(next);
+            }
+        }
+        Button::DPadLeft | Button::West => {
+            name.pop();
+        }
+        _ => return None,
+    }
+    Some(Naming::Edit)
+}
+
 // A stick held still near a threshold must not flicker, and up needs a
 // firmer push than sideways so running does not turn into a jump.
 const SIDE: (i16, i16) = (16_000, 11_000);
@@ -238,6 +288,47 @@ mod tests {
         );
         latch(Pad::Button(Button::West), &buttons, &mut input);
         assert!(input.draw);
+    }
+
+    #[test]
+    fn the_d_pad_writes_a_name_letter_by_letter() {
+        let mut name = String::new();
+        let mut press = |button| name_button(button, &mut name, 4);
+        assert_eq!(press(Button::DPadUp), Some(Naming::Edit));
+        press(Button::DPadUp);
+        press(Button::DPadRight);
+        press(Button::DPadDown);
+        assert_eq!(name, "BZ");
+        let mut name = String::from("A");
+        name_button(Button::DPadDown, &mut name, 4);
+        assert_eq!(name, "'", "Down from A goes round to the last letter");
+        let mut name = String::from("Pr");
+        for button in [Button::DPadRight, Button::DPadRight, Button::DPadRight] {
+            name_button(button, &mut name, 4);
+        }
+        assert_eq!(name, "Praa", "a name stops at its limit");
+        name_button(Button::West, &mut name, 4);
+        name_button(Button::DPadLeft, &mut name, 4);
+        assert_eq!(name, "Pr");
+        name.push('é');
+        name_button(Button::DPadUp, &mut name, 4);
+        assert_eq!(
+            name, "PrA",
+            "a letter typed on the keyboard starts again at A"
+        );
+        assert_eq!(
+            name_button(Button::South, &mut name, 4),
+            Some(Naming::Submit)
+        );
+        assert_eq!(
+            name_button(Button::Start, &mut name, 4),
+            Some(Naming::Submit)
+        );
+        assert_eq!(
+            name_button(Button::East, &mut name, 4),
+            Some(Naming::Cancel)
+        );
+        assert_eq!(name_button(Button::North, &mut name, 4), None);
     }
 
     #[test]

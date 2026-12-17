@@ -1648,9 +1648,22 @@ impl GameMenu {
 
 /// A short message near the top of the picture, such as a saved screenshot.
 pub fn notice(canvas: &mut Canvas<'_>, text: &str) {
+    notice_at(canvas, text, 8);
+}
+
+/// How to write a name with a controller, under the Hall of Fame's dialog.
+pub fn name_hint(canvas: &mut Canvas<'_>) {
+    notice_at(
+        canvas,
+        "Up/Down letter   Right next   Left erase   A OK   B Cancel",
+        276,
+    );
+}
+
+fn notice_at(canvas: &mut Canvas<'_>, text: &str, top: i32) {
     let width = canvas.text_width(text) + 24;
     let left = (pop1mac::screen::WIDTH as i32 - width) / 2;
-    let rect = Rect::new(left, 8, left + width, 8 + 26);
+    let rect = Rect::new(left, top, left + width, top + 26);
     canvas.rectangle(rect, ui::PANEL, ui::PANEL_EDGE);
     let (x, y) = rect.middle();
     canvas.text_middle(text, x, y, ui::ACCENT, width);

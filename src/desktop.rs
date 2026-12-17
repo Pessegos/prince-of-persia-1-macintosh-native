@@ -14,6 +14,7 @@ use pop1mac::{
 use sdl3::{
     audio::{AudioFormat, AudioSpec, AudioStreamOwner},
     event::{Event, WindowEvent},
+    gamepad::Button,
     keyboard::{Keycode, Mod, Scancode},
     messagebox::{MessageBoxFlag, show_simple_message_box},
     mouse::MouseButton,
@@ -685,7 +686,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 }
                 Event::GamepadAxisMotion {
                     which, axis, value, ..
-                } if host.controller && !typing => {
+                } if host.controller => {
                     let Some(pads) = pads.as_mut() else {
                         continue;
                     };
@@ -695,7 +696,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     pads.used = Some(which);
                     press = Some(Press::Pad(pad));
                 }
-                Event::GamepadButtonDown { which, button, .. } if host.controller && !typing => {
+                Event::GamepadButtonDown { which, button, .. } if host.controller => {
                     if let Some(pads) = pads.as_mut() {
                         pads.used = Some(which);
                     }
@@ -709,7 +710,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     match session.name_button(x, y) {
                         Some(false) => session.resume_victory(),
                         Some(true) => {
-                            if let Err(e) = submit_score(&mut session, dir) {
+                            if let Err(e) = submit_score(&mut session, &mut prefs, dir) {
                                 report(canvas.window(), &e);
                             }
                         }
@@ -743,7 +744,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     pending = Input::default();
                 }
                 Event::TextInput { text, .. } if typing => {
-                    let available = 20_usize.saturating_sub(session.name.chars().count());
+                    let available = NAME_LIMIT.saturating_sub(session.name.chars().count());
                     session
                         .name
                         .extend(text.chars().filter(|c| !c.is_control()).take(available));
@@ -840,7 +841,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                             }
                             Keycode::Escape => session.resume_victory(),
                             Keycode::Return | Keycode::KpEnter => {
-                                if let Err(e) = submit_score(&mut session, dir) {
+                                if let Err(e) = submit_score(&mut session, &mut prefs, dir) {
                                     report(canvas.window(), &e);
                                 }
                             }
@@ -873,6 +874,31 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             }
             if let Some(press) = press {
                 pointer.hide();
+                if typing {
+                    // The name dialog takes the D-pad as letters. The first
+                    // button offers the name written last time.
+                    dirty = true;
+                    let Press::Pad(Pad::Button(button)) = press else {
+                        continue;
+                    };
+                    if session.name.is_empty()
+                        && button != Button::East
+                        && let Some(last) = prefs.get(LAST_NAME)
+                    {
+                        session.name = last.chars().take(NAME_LIMIT).collect();
+                        continue;
+                    }
+                    match pad::name_button(button, &mut session.name, NAME_LIMIT) {
+                        Some(pad::Naming::Submit) => {
+                            if let Err(e) = submit_score(&mut session, &mut prefs, dir) {
+                                report(canvas.window(), &e);
+                            }
+                        }
+                        Some(pad::Naming::Cancel) => session.resume_victory(),
+                        Some(pad::Naming::Edit) | None => (),
+                    }
+                    continue;
+                }
                 let act = match press {
                     Press::Key(code, _) => host.keys.action(code),
                     Press::Pad(pad) => host.buttons.action(pad),
@@ -1289,6 +1315,9 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             if let Some(notice) = &notice {
                 menu::notice(&mut page, &notice.text);
             }
+            if typing && host.controller && host.pad_name.is_some() {
+                menu::name_hint(&mut page);
+            }
             let overlays = page.take_overlays();
             present(&mut canvas, &pixels, &overlays)?;
             dirty = false;
@@ -1360,15 +1389,30 @@ fn saved(path: &Path) -> Notice {
     Notice::new(format!("Saved {name}"))
 }
 
-fn submit_score(session: &mut Session, dir: &Path) -> std::result::Result<(), String> {
+/// The longest name the Hall of Fame keeps.
+const NAME_LIMIT: usize = 20;
+
+fn submit_score(
+    session: &mut Session,
+    prefs: &mut Preferences,
+    dir: &Path,
+) -> std::result::Result<(), String> {
     let mut updated = session.scores.clone();
-    if !session.name.trim().is_empty() && updated.insert(session.score()?)? {
+    let name = session.name.trim().to_string();
+    if !name.is_empty() && updated.insert(session.score()?)? {
         updated.write(&dir.join("HIGH"))?;
         session.scores = updated;
     }
     session.resume_victory();
+    // A controller offers it again next time, as the PoP2 port does.
+    if !name.is_empty() && prefs.get(LAST_NAME) != Some(name.as_str()) {
+        prefs.set(LAST_NAME, &name);
+        prefs.write(dir)?;
+    }
     Ok(())
 }
+
+const LAST_NAME: &str = "last name";
 
 /// The keys the player chose, then the keypad. A chosen key does only what
 /// it was chosen for, and a key moved to another action no longer acts.
