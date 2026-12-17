@@ -663,6 +663,20 @@ impl Game {
         self.controls.reset();
     }
 
+    /// The Prince stands still and `input` has a new arrow, so with the
+    /// prompt start the next step need not wait for its picture.
+    pub fn ready_to_start(&self, input: Input) -> bool {
+        let p = &self.player;
+        self.number != 0
+            && self.extras.prompt_start
+            && self.status == Status::Playing
+            && p.room != 0
+            && p.hp > 0
+            && p.frame == 15
+            && !p.sword
+            && self.controls.fresh(input)
+    }
+
     pub fn show_retry_prompt(&self) -> bool {
         self.retry_timer
             .is_some_and(|t| t > 0 && (t >= 120 || t % 12 <= 3))

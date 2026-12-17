@@ -366,11 +366,19 @@ impl Session {
             if !self
                 .pacer
                 .ready_tick(self.ticks, self.game.player.sword, self.speed)
+                && !(self.prompt_start(input) && self.pacer.hurry(self.ticks))
             {
                 return Ok(false);
             }
         }
         self.advance(data, input, self.mixer.busy())
+    }
+
+    /// A move from rest starts without waiting for its picture.
+    fn prompt_start(&self, input: Input) -> bool {
+        self.mode == Mode::Playing
+            && self.trial.as_ref().is_none_or(|trial| !trial.prompt())
+            && self.game.ready_to_start(input)
     }
 
     /// Tab runs one picture and stays paused. Return true when the sound
@@ -1012,6 +1020,43 @@ mod tests {
         }
         assert!(session.tick(&data, Input::default()).unwrap());
         assert_eq!(session.game.steps, 3);
+    }
+
+    #[test]
+    fn an_arrow_at_rest_moves_at_the_next_tick_only_with_the_extra() {
+        use crate::control::Extras;
+        let data = map_data();
+        let right = Input {
+            right: true,
+            ..Input::default()
+        };
+        for extras in [Extras::default(), Extras::ALL] {
+            let mut session = Session::new(&data, HighScores::default()).unwrap();
+            session.teleport(&data, 1, 2).unwrap();
+            session.game.extras = extras;
+            while !session.tick(&data, Input::default()).unwrap() {}
+            session.game.player.frame = 15;
+            // A single tick after a picture is too soon, even from rest.
+            assert!(!session.tick(&data, right).unwrap());
+            let steps = session.game.steps;
+            assert_eq!(session.tick(&data, right).unwrap(), extras.prompt_start);
+            if !extras.prompt_start {
+                continue;
+            }
+            assert_eq!(session.game.steps, steps + 1);
+            // The pace starts again from the move, and a held arrow is old.
+            session.game.player.frame = 15;
+            for _ in 0..5 {
+                assert!(!session.tick(&data, right).unwrap());
+            }
+            assert!(session.tick(&data, right).unwrap());
+        }
+        // Never in the demonstration.
+        let mut session = Session::new(&data, HighScores::default()).unwrap();
+        session.mode = Mode::Demo;
+        session.game.extras = Extras::ALL;
+        session.game.player.frame = 15;
+        assert!(!session.prompt_start(right));
     }
 
     #[test]

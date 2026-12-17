@@ -41,6 +41,11 @@ pub struct Extras {
     /// The Mac needs the keys held at that moment, so a careful step queued
     /// during a brake or another step became a run when Shift was let go.
     pub queued_presses: bool,
+    /// An arrow pressed while the Prince stands still moves him at the next
+    /// tick of the 60 Hz clock, as moves from rest start at the key press in
+    /// the PoP2 port. The Mac waits for the next picture, up to six ticks
+    /// later. The game's clock counts pictures, so its time is unchanged.
+    pub prompt_start: bool,
 }
 
 impl Extras {
@@ -50,6 +55,7 @@ impl Extras {
         free_sword: true,
         early_run_jump: true,
         queued_presses: true,
+        prompt_start: true,
     };
 
     /// A new player's choices: all but the early running jump.
@@ -329,6 +335,21 @@ impl Controls {
         self.draw.update(input.draw);
         self.careful |= input.shift && self.keys.sideways();
         input
+    }
+
+    /// An arrow in `input` that the controls have not taken in yet. A key
+    /// held since its last use is not new.
+    pub(crate) fn fresh(&self, input: Input) -> bool {
+        let sideways = !(input.left && input.right);
+        let vertical = !(input.up && input.down);
+        [
+            (sideways && input.left, self.keys.forward),
+            (sideways && input.right, self.keys.back),
+            (vertical && input.up, self.keys.up),
+            (vertical && input.down, self.keys.down),
+        ]
+        .iter()
+        .any(|&(pressed, key)| pressed && key == Key::Free)
     }
 
     pub fn decide(&mut self, state: &State<'_>, input: Input) -> Option<u8> {
@@ -1228,6 +1249,25 @@ mod tests {
             let choice = controls.decide(&state, RIGHT);
             assert_eq!(choice, extras.queued_presses.then_some(4));
         }
+    }
+
+    #[test]
+    fn only_an_arrow_not_yet_taken_in_is_fresh() {
+        let level = level(&[]);
+        let state = standing(&level);
+        let mut controls = Controls::default();
+        assert!(controls.fresh(RIGHT));
+        assert!(controls.fresh(DOWN));
+        let both = Input {
+            left: true,
+            ..RIGHT
+        };
+        assert!(!controls.fresh(both));
+        assert!(!controls.fresh(CTRL));
+        assert_eq!(controls.decide(&state, DOWN), Some(50));
+        assert!(!controls.fresh(DOWN));
+        controls.decide(&state, Input::default());
+        assert!(controls.fresh(DOWN));
     }
 
     #[test]

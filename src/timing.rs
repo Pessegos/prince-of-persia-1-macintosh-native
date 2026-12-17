@@ -47,6 +47,16 @@ impl Pacer {
         self.last_tick = tick;
         true
     }
+
+    /// Take the next step now, unless the last one was a single tick ago.
+    /// The pace starts again from here.
+    pub fn hurry(&mut self, tick: u64) -> bool {
+        if tick < self.last_tick + 2 {
+            return false;
+        }
+        self.last_tick = tick;
+        true
+    }
 }
 
 pub(crate) const STEPS_PER_MINUTE: u16 = 719;
@@ -116,6 +126,16 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn a_hurried_step_needs_two_ticks_and_restarts_the_pace() {
+        let mut pacer = Pacer::default();
+        assert!(pacer.ready_tick(6, false, Speed::Macintosh));
+        assert!(!pacer.hurry(7));
+        assert!(pacer.hurry(8));
+        assert!(!pacer.ready_tick(13, false, Speed::Macintosh));
+        assert!(pacer.ready_tick(14, false, Speed::Macintosh));
     }
 
     #[test]
