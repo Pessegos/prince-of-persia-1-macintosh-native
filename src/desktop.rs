@@ -254,6 +254,50 @@ enum Press {
     Pad(Pad),
 }
 
+impl Press {
+    fn latch(self, input: &mut Input, keys: &Keys, buttons: &Buttons) {
+        match self {
+            Press::Key(code, _) => latch(input, code, keys),
+            Press::Pad(pad) => pad::latch(pad, buttons, input),
+        }
+    }
+}
+
+/// Letters, digits, punctuation, Space, Return, Backspace, the arrows and
+/// the keypad: the keys that end a pause in the PoP2 port. Modifiers, locks,
+/// function, editing and system keys leave it alone.
+fn ordinary_key(code: Scancode) -> bool {
+    use Scancode::*;
+    let within =
+        |first: Scancode, last: Scancode| (first.to_i32()..=last.to_i32()).contains(&code.to_i32());
+    within(A, Return)
+        || within(Space, Slash)
+        || within(Right, Up)
+        || within(KpDivide, NonUsBackslash)
+        || matches!(code, Backspace | KpEquals)
+}
+
+/// Whether a press in play ends a pause, as in the PoP2 port: Some(true)
+/// for a direction, which goes on into the game, Some(false) for another
+/// ordinary key. Grab and Sword wait for the game, as Shift and Ctrl do
+/// there, and a key with Alt or Command held belongs to the port.
+fn resumes(press: Press, keys: &Keys, buttons: &Buttons) -> Option<bool> {
+    if let Press::Key(_, keymod) = press
+        && (alt(keymod) || keymod.intersects(Mod::LGUIMOD | Mod::RGUIMOD))
+    {
+        return None;
+    }
+    let mut held = Input::default();
+    press.latch(&mut held, keys, buttons);
+    if held.left || held.right || held.up || held.down {
+        return Some(true);
+    }
+    match press {
+        Press::Key(code, _) if held == Input::default() => ordinary_key(code).then_some(false),
+        _ => None,
+    }
+}
+
 /// The keys held for the game. Keys in `spent` were pressed in a menu: they
 /// count again only once let go.
 fn keys(
@@ -541,6 +585,8 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     let mut smoke_ticks = 0;
     let mut has_audio = false;
     loop {
+        // A direction that ended a pause, for the game once it goes on.
+        let mut carried = None;
         while let Some(event) = pump.poll_event() {
             // The keyboard is the Mac's in the game's own dialogs and scenes;
             // controllers are the port's, so they follow the PoP2 port there too.
@@ -750,6 +796,8 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                             pad::spend(&mut spent_pads, Pad::Button(button));
                             Pad::Button(button)
                         }
+                        // Like the D-pad, the stick ends a pause.
+                        (None, Some(button)) if session.paused => Pad::Button(button),
                         _ => continue,
                     };
                     pads.used = Some(which);
@@ -1005,22 +1053,30 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                         Press::Key(code, keymod) => skips_scene(Some(code), keymod),
                         Press::Pad(_) => true,
                     };
-                    if !session.paused && skips {
+                    // A press that would skip the scene ends a pause instead.
+                    if skips && session.paused {
+                        action = Some(Command::Pause);
+                    } else if skips {
                         skip_scene(&data, &mut session, &mut files, stream.as_ref())?;
                     }
                 } else if act == Some(Act::Time)
                     && (session.paused || session.game.status != Status::Dead)
                 {
                     action = Some(Command::Time);
-                } else if !session.paused {
-                    if session.game.status == Status::Dead {
-                        pending.shift = true;
-                    } else {
-                        match press {
-                            Press::Key(code, _) => latch(&mut pending, code, &host.keys),
-                            Press::Pad(pad) => pad::latch(pad, &host.buttons, &mut pending),
+                } else if session.paused {
+                    if let Some(direction) = resumes(press, &host.keys, &host.buttons) {
+                        action = Some(Command::Pause);
+                        if direction && session.game.status == Status::Playing {
+                            if let Press::Pad(pad) = press {
+                                spent_pads.retain(|&spent| spent != pad);
+                            }
+                            carried = Some(press);
                         }
                     }
+                } else if session.game.status == Status::Dead {
+                    pending.shift = true;
+                } else {
+                    press.latch(&mut pending, &host.keys, &host.buttons);
                 }
             }
             if let Some(action) = action {
@@ -1267,6 +1323,9 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 }
             }
             dirty = true;
+        }
+        if let Some(press) = carried {
+            press.latch(&mut pending, &host.keys, &host.buttons);
         }
         let now = ticks(start);
         let count = if smoke {
@@ -1682,6 +1741,79 @@ mod tests {
         ] {
             assert!(!skips_scene(Some(code), Mod::NOMOD), "{code:?}");
         }
+    }
+
+    #[test]
+    fn ordinary_keys_and_buttons_end_a_pause_and_directions_go_on() {
+        use Scancode::*;
+        let buttons = Buttons::default();
+        let resume = |code, keymod, keys: &Keys| resumes(Press::Key(code, keymod), keys, &buttons);
+        let keys = Keys::default();
+        for code in [Left, Right, Up, Down, Kp4, Kp9] {
+            assert_eq!(resume(code, Mod::NOMOD, &keys), Some(true), "{code:?}");
+        }
+        assert_eq!(resume(Right, Mod::LSHIFTMOD, &keys), Some(true));
+        assert_eq!(resume(Left, Mod::LCTRLMOD, &keys), Some(true));
+        for code in [
+            A, _0, Return, Backspace, Slash, Space, KpDivide, KpEnter, KpEquals,
+        ] {
+            assert_eq!(resume(code, Mod::NOMOD, &keys), Some(false), "{code:?}");
+        }
+        // Shift and Ctrl wait for the game, as in the PoP2 port.
+        for code in [
+            LShift,
+            RShift,
+            LCtrl,
+            RCtrl,
+            Kp0,
+            LAlt,
+            LGui,
+            CapsLock,
+            NumLockClear,
+            F5,
+            Insert,
+            Home,
+            PageUp,
+            Delete,
+            End,
+            PageDown,
+            PrintScreen,
+            Mute,
+            VolumeUp,
+            Application,
+        ] {
+            assert_eq!(resume(code, Mod::NOMOD, &keys), None, "{code:?}");
+        }
+        assert_eq!(resume(Left, Mod::LALTMOD, &keys), None);
+        assert_eq!(resume(A, Mod::RGUIMOD, &keys), None);
+        // Keys follow their bindings: a letter moved onto Left goes on, the
+        // arrow it replaced only resumes, Grab on a letter waits and Shift,
+        // left free, is still no ordinary key.
+        let mut keys = Keys::default();
+        assert!(keys.set(Act::Left, 0, A));
+        assert!(keys.set(Act::Grab, 0, G));
+        assert_eq!(resume(A, Mod::NOMOD, &keys), Some(true));
+        assert_eq!(resume(Left, Mod::NOMOD, &keys), Some(false));
+        assert_eq!(resume(G, Mod::NOMOD, &keys), None);
+        assert_eq!(resume(LShift, Mod::NOMOD, &keys), None);
+        // The D-pad, the stick (as its direction) and A or B go on; grab,
+        // strike and buttons of no action wait.
+        let keys = Keys::default();
+        let pad = |pad| resumes(Press::Pad(pad), &keys, &buttons);
+        for button in [
+            Button::DPadLeft,
+            Button::DPadRight,
+            Button::DPadUp,
+            Button::DPadDown,
+            Button::South,
+            Button::East,
+        ] {
+            assert_eq!(pad(Pad::Button(button)), Some(true), "{button:?}");
+        }
+        for button in [Button::West, Button::RightShoulder, Button::LeftStick] {
+            assert_eq!(pad(Pad::Button(button)), None, "{button:?}");
+        }
+        assert_eq!(pad(Pad::RightTrigger), None);
     }
 
     #[test]
