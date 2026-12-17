@@ -268,10 +268,9 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
         .and_then(|display| display.get_usable_bounds())
         .map_or(1, |bounds| initial_scale((bounds.width(), bounds.height())));
     let mut builder = video.window(TITLE, WIDTH as u32 * scale, HEIGHT as u32 * scale);
-    builder.position_centered().resizable();
-    if smoke {
-        builder.hidden();
-    }
+    // Hidden until it is full screen if need be and painted black, so the
+    // bare window frame never shows while the game loads.
+    builder.position_centered().resizable().hidden();
     let mut window = builder.build()?;
     keep_aspect(&window);
     set_icon(&window);
@@ -363,6 +362,10 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
         }
         Ok(())
     };
+    if !smoke {
+        canvas.window_mut().show();
+        present(&mut canvas, &pixels, &[])?;
+    }
 
     let stream = match open_audio(&sdl) {
         Ok(stream) => Some(stream),
