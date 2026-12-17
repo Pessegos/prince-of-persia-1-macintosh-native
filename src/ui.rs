@@ -384,20 +384,26 @@ impl<'a> Canvas<'a> {
         } else {
             (self.font, self.cap)
         };
-        let natural = i32::from(font.width(text)).max(1);
-        let width = max_width.map_or(natural, |most| natural.min(most.max(1)));
+        // Pixel lettering is never squeezed: a line too long for its room
+        // ends in "..." instead.
+        let fitted;
+        let text = match max_width {
+            Some(most) if i32::from(font.width(text)) > most => {
+                fitted = fit(font, text, most, Cut::End);
+                fitted.as_str()
+            }
+            _ => text,
+        };
+        let width = i32::from(font.width(text)).max(1);
         let mut ink = Vec::new();
         font.ink(text, |gx, gy| ink.push((gx, gy)));
         // Placed by the strokes, not by the blank columns some letters
         // carry: as left-aligned lettering starts on `x`, right-aligned
         // lettering ends on it, and centred lettering has as much room on
         // either side.
-        let (first, last) = if width == natural {
-            ink.iter()
-                .fold((natural, 0), |(a, b), &(gx, _)| (a.min(gx), b.max(gx)))
-        } else {
-            (0, width - 1)
-        };
+        let (first, last) = ink
+            .iter()
+            .fold((width, 0), |(a, b), &(gx, _)| (a.min(gx), b.max(gx)));
         let (first, last) = if first > last {
             (0, width - 1)
         } else {
@@ -405,33 +411,19 @@ impl<'a> Canvas<'a> {
         };
         let left = match align {
             Align::Left => x,
-            Align::Centre => x - (first + last + 1) / 2,
+            Align::Centre => x - (first + last) / 2,
             Align::Right => x - last,
         };
         let top = y - cap;
-        if width == natural {
-            for (gx, gy) in ink {
-                self.point(left + gx, top + gy, colour);
-            }
-        } else {
-            // Nearest columns, as the PoP2 port squeezes a long label.
-            let mut columns = vec![false; (natural * 32) as usize];
-            let rows = 32;
-            for (gx, gy) in ink {
-                if (0..natural).contains(&gx) && (0..rows).contains(&gy) {
-                    columns[(gy * natural + gx) as usize] = true;
-                }
-            }
-            for gy in 0..rows {
-                for out in 0..width {
-                    let gx = out * natural / width;
-                    if columns[(gy * natural + gx) as usize] {
-                        self.point(left + out, top + gy, colour);
-                    }
-                }
-            }
+        for (gx, gy) in ink {
+            self.point(left + gx, top + gy, colour);
         }
         left + width
+    }
+
+    /// `text` as it fits in `room` pixels of the menu lettering.
+    pub fn fit(&self, text: &str, room: i32, cut: Cut) -> String {
+        fit(self.font, text, room, cut)
     }
 
     /// Lettering whose capitals are centred on `y`.
@@ -501,6 +493,49 @@ impl<'a> Canvas<'a> {
     }
 }
 
+/// Where a line too long for its room gives up letters.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Cut {
+    /// Keep both ends, as of a path or a file name.
+    Middle,
+    End,
+}
+
+const DOTS: &str = "...";
+
+/// `text`, or as much of it as fits in `room` pixels with "..." where
+/// letters were left out. Pixel lettering is cut, never squeezed.
+pub fn fit(font: &Font, text: &str, room: i32, cut: Cut) -> String {
+    let width = |s: &str| i32::from(font.width(s));
+    if width(text) <= room {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let part = |range: std::ops::Range<usize>| chars[range].iter().collect::<String>();
+    let n = chars.len();
+    for kept in (1..n).rev() {
+        let candidate = match cut {
+            Cut::End => format!("{}{DOTS}", part(0..kept).trim_end()),
+            Cut::Middle => {
+                let head = kept.div_ceil(2);
+                format!(
+                    "{}{DOTS}{}",
+                    part(0..head).trim_end(),
+                    part(n - (kept - head)..n).trim_start()
+                )
+            }
+        };
+        if width(&candidate) <= room {
+            return candidate;
+        }
+    }
+    if width(DOTS) <= room {
+        DOTS.to_string()
+    } else {
+        String::new()
+    }
+}
+
 /// The author's peach beside the About credit: the owner's own pixel art,
 /// as in the PoP2 port, at half opacity.
 const PEACH: [&str; 17] = [
@@ -549,6 +584,30 @@ mod tests {
         let panel = Rect::centred(432, 270);
         assert_eq!(panel, Rect::new(104, 57, 536, 327));
         assert!(panel.contains(104, 327) && !panel.contains(103, 200));
+    }
+
+    #[test]
+    fn long_lines_are_cut_with_dots_and_never_squeezed() {
+        let font = pop1mac::lettering::ours();
+        let width = |s: &str| i32::from(font.width(s));
+        let name = "Prince of Persia 12.png";
+        assert_eq!(fit(&font, name, width(name), Cut::End), name);
+        let room = width(name) - 10;
+        let end = fit(&font, name, room, Cut::End);
+        let middle = fit(&font, name, room, Cut::Middle);
+        for cut in [&end, &middle] {
+            assert!(width(cut) <= room && cut.contains("..."), "{cut}");
+        }
+        assert!(end.starts_with("Prince of Persia"));
+        assert!(middle.starts_with("Prince") && middle.ends_with(".png"));
+        assert_eq!(fit(&font, name, width("..."), Cut::End), "...");
+        assert_eq!(fit(&font, name, 1, Cut::End), "");
+        // Drawn in a box too narrow for it, the line keeps its letters' own
+        // widths: it ends where the cut line does.
+        let mut pixels = vec![0; WIDTH * HEIGHT * 3];
+        let mut canvas = Canvas::new(&mut pixels, &font, &font);
+        let end_x = canvas.text(name, 10, 20, TEXT, Align::Left, Some(room));
+        assert_eq!(end_x, 10 + width(&end));
     }
 
     #[test]

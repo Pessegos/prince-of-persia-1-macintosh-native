@@ -824,9 +824,22 @@ impl SaveBrowser {
                 canvas.rectangle(FIELD, ui::ACTIVE_FIELD, ui::ACCENT);
                 let x = FIELD.left + 10;
                 let y = FIELD.top + 8;
-                canvas.text(text, x, y, ui::TEXT, Align::Left, Some(FIELD.width() - 20));
-                let before: String = text.chars().take(*caret).collect();
-                let cursor = x + canvas.text_width(&before).min(FIELD.width() - 20);
+                // A name wider than the field scrolls to keep the caret in
+                // sight; its letters are never squeezed.
+                let room = FIELD.width() - 20;
+                let chars: Vec<char> = text.chars().collect();
+                let span = |a: usize, b: usize| chars[a..b].iter().collect::<String>();
+                let caret = (*caret).min(chars.len());
+                let mut start = 0;
+                while start < caret && canvas.text_width(&span(start, caret)) > room {
+                    start += 1;
+                }
+                let mut end = chars.len();
+                while end > caret && canvas.text_width(&span(start, end)) > room {
+                    end -= 1;
+                }
+                canvas.text(&span(start, end), x, y, ui::TEXT, Align::Left, None);
+                let cursor = x + canvas.text_width(&span(start, caret));
                 canvas.line(
                     (cursor, FIELD.top + 5),
                     (cursor, FIELD.bottom - 5),

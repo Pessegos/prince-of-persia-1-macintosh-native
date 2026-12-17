@@ -4,11 +4,12 @@ use crate::{
     host,
     menu::Command,
     saves,
-    ui::{self, Align, Canvas, Photo, Rect},
+    ui::{self, Align, Canvas, Cut, Photo, Rect},
 };
 use pop1mac::screen::{HEIGHT, WIDTH};
 use sdl3::keyboard::Keycode;
 use std::{
+    cell::Cell,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -69,6 +70,63 @@ fn short_date(date: &str) -> String {
         [day, month, _year, time] => format!("{day} {month} {time}"),
         _ => date.to_string(),
     }
+}
+
+/// "17 Dec 02:57" as "17/12 02:57", for a narrow label.
+fn numeric_date(date: &str) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    match date.split_whitespace().collect::<Vec<_>>().as_slice() {
+        [day, month, time] => match MONTHS.iter().position(|m| m == month) {
+            Some(i) => format!("{day}/{:02} {time}", i + 1),
+            None => date.to_string(),
+        },
+        _ => date.to_string(),
+    }
+}
+
+/// The buttons along the bottom between the panel's margins. Short labels
+/// share one width; a longer one gets what its lettering needs, so no
+/// label is ever squeezed or cut.
+fn button_rects(labels: [i32; 5]) -> [Rect; 5] {
+    const LEFT: i32 = 36;
+    const RIGHT: i32 = 602;
+    const GAP: i32 = 9;
+    let room = RIGHT - LEFT - GAP * 4;
+    // The most blank columns each side of a label, inside the outline,
+    // that leave every label whole: a wide menu font gets fewer.
+    let need = (4..=10)
+        .rev()
+        .map(|pad| labels.map(|w| w + 2 * pad + 2))
+        .find(|need| need.iter().sum::<i32>() <= room);
+    let mut widths = match need {
+        Some(need) => {
+            let total = |common: i32| need.iter().map(|&n| n.max(common)).sum::<i32>();
+            let mut common = room / 5;
+            while total(common) > room {
+                common -= 1;
+            }
+            need.map(|n| n.max(common))
+        }
+        None => [room / 5; 5],
+    };
+    // The pixels left over go to the first buttons, so the row ends on
+    // the margin.
+    let mut spare = room - widths.iter().sum::<i32>();
+    for width in &mut widths {
+        if spare > 0 {
+            *width += 1;
+            spare -= 1;
+        }
+    }
+    let (top, bottom) = (PANEL.bottom - 42, PANEL.bottom - 12);
+    let mut left = LEFT;
+    widths.map(|width| {
+        let rect = Rect::new(left, top, left + width, bottom);
+        left += width + GAP;
+        rect
+    })
 }
 
 pub enum Reply {
@@ -139,6 +197,8 @@ pub struct Gallery {
     status: String,
     error: bool,
     back: &'static str,
+    /// The buttons along the bottom, as wide as their labels need.
+    buttons: Cell<[Rect; 5]>,
 }
 
 impl Gallery {
@@ -156,6 +216,7 @@ impl Gallery {
             status: String::new(),
             error: false,
             back: if back_to_menu { "Back" } else { "Close" },
+            buttons: Cell::new(button_rects([0; 5])),
         };
         if gallery.shots.is_empty() {
             gallery.focus = Focus::Button(BUTTONS.len() - 1);
@@ -251,13 +312,8 @@ impl Gallery {
         }
     }
 
-    fn button_rects() -> [Rect; 5] {
-        let (top, bottom) = (PANEL.bottom - 42, PANEL.bottom - 12);
-        let width = 106;
-        std::array::from_fn(|i| {
-            let left = 36 + i as i32 * (width + 9);
-            Rect::new(left, top, left + width, bottom)
-        })
+    fn button_rects(&self) -> [Rect; 5] {
+        self.buttons.get()
     }
 
     fn press(&mut self, button: Button) -> Reply {
@@ -440,7 +496,7 @@ impl Gallery {
             return Reply::None;
         }
         if !click {
-            if let Some(i) = Self::button_rects().iter().position(|r| r.contains(x, y)) {
+            if let Some(i) = self.button_rects().iter().position(|r| r.contains(x, y)) {
                 self.focus = Focus::Button(i);
             }
             return Reply::None;
@@ -466,7 +522,7 @@ impl Gallery {
             self.settle();
             return Reply::None;
         }
-        if let Some(i) = Self::button_rects().iter().position(|r| r.contains(x, y)) {
+        if let Some(i) = self.button_rects().iter().position(|r| r.contains(x, y)) {
             self.focus = Focus::Button(i);
             return self.press(BUTTONS[i]);
         }
@@ -529,7 +585,8 @@ impl Gallery {
             None,
         );
         let path = self.folder.to_string_lossy().replace('\\', "/");
-        canvas.text(&path, 36, 76, ui::MUTED, Align::Left, Some(567));
+        let path = canvas.fit(&path, 567, Cut::Middle);
+        canvas.text(&path, 36, 76, ui::MUTED, Align::Left, None);
 
         let first = self.scroll * COLUMNS;
         for index in first..(first + ROWS * COLUMNS).min(self.shots.len()) {
@@ -549,8 +606,14 @@ impl Gallery {
             let inside = Rect::new(rect.left + 1, rect.top + 1, rect.right - 1, rect.bottom - 1);
             self.picture(canvas, shot, inside);
             let colour = if chosen { ui::ACTIVE } else { ui::MUTED };
+            // "17/12 19:37" where "17 Dec 19:37" would not fit.
+            let date = if canvas.text_width(&shot.date) <= CELL - 6 {
+                shot.date.clone()
+            } else {
+                numeric_date(&shot.date)
+            };
             canvas.text(
-                &shot.date,
+                &date,
                 rect.left,
                 rect.bottom + 4,
                 colour,
@@ -606,19 +669,26 @@ impl Gallery {
             self.picture(canvas, shot, inside);
             let y = PREVIEW.bottom + 6;
             let kb = shot.bytes.div_ceil(1024);
-            let details = match &shot.photo {
-                Some(photo) => format!("{} x {}   {kb} KB", photo.width, photo.height),
-                None => format!("{kb} KB"),
+            // The name comes first: the details give way to it, the weight
+            // before the size, before it is ever cut.
+            let mut options = match &shot.photo {
+                Some(photo) => vec![
+                    format!("{} x {}   {kb} KB", photo.width, photo.height),
+                    format!("{}x{}  {kb} KB", photo.width, photo.height),
+                    format!("{} x {}", photo.width, photo.height),
+                ],
+                None => vec![format!("{kb} KB")],
             };
-            let room = canvas.text_width(&details) + 12;
-            canvas.text(
-                &shot.name,
-                PREVIEW.left,
-                y,
-                ui::ACCENT,
-                Align::Left,
-                Some(PREVIEW.right - PREVIEW.left - room),
-            );
+            options.push(String::new());
+            let line = PREVIEW.right - PREVIEW.left;
+            let room = |details: &str| line - canvas.text_width(details) - 12;
+            let details = options
+                .iter()
+                .find(|d| canvas.text_width(&shot.name) <= room(d))
+                .unwrap_or(&options[0])
+                .clone();
+            let name = canvas.fit(&shot.name, room(&details), Cut::Middle);
+            canvas.text(&name, PREVIEW.left, y, ui::ACCENT, Align::Left, None);
             canvas.text(&details, PREVIEW.right, y, ui::MUTED, Align::Right, None);
         }
         if !self.status.is_empty() {
@@ -632,7 +702,10 @@ impl Gallery {
                 Some(PREVIEW.left - 48),
             );
         }
-        for (i, (rect, button)) in Self::button_rects().into_iter().zip(BUTTONS).enumerate() {
+        self.buttons.set(button_rects(
+            BUTTONS.map(|button| canvas.text_width(self.label(button))),
+        ));
+        for (i, (rect, button)) in self.button_rects().into_iter().zip(BUTTONS).enumerate() {
             let label = self.label(button);
             canvas.button(rect, label, self.lit(Focus::Button(i)));
             if !self.enabled(button) {
@@ -715,6 +788,25 @@ mod tests {
         let rgb = vec![90u8; WIDTH * HEIGHT * 3];
         let saved = host::save_screenshot(folder, &rgb, 1).unwrap();
         std::fs::rename(folder.join(saved), folder.join(name)).unwrap();
+    }
+
+    #[test]
+    fn the_bottom_buttons_give_every_label_its_whole_width() {
+        for labels in [[42, 52, 98, 118, 106], [47, 57, 105, 123, 111], [0; 5]] {
+            let rects = button_rects(labels);
+            assert_eq!((rects[0].left, rects[4].right), (36, 602));
+            for (rect, label) in rects.iter().zip(labels) {
+                assert!(rect.width() > label + 8, "{rect:?} {label}");
+            }
+            for pair in rects.windows(2) {
+                assert_eq!(pair[1].left - pair[0].right, 9);
+            }
+        }
+        // Labels of one length share one width.
+        let rects = button_rects([42, 42, 98, 118, 106]);
+        assert!(rects[0].width().abs_diff(rects[1].width()) <= 1);
+        assert_eq!(numeric_date("17 Dec 02:57"), "17/12 02:57");
+        assert_eq!(numeric_date("3 Jan 10:00"), "3/01 10:00");
     }
 
     #[test]

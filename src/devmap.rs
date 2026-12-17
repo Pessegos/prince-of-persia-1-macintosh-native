@@ -5,6 +5,7 @@
 //! window's own resolution: the lettering and the controls on a grid of
 //! page units 400 to the window's height, the rooms as sharp as the window
 //! allows. A development tool, not part of the Macintosh game.
+use crate::ui::{self, Cut};
 use pop1mac::{
     data::GameData,
     font::Font,
@@ -298,7 +299,7 @@ impl DevMap {
             Control::Previous => Area::new(middle - 126, 14, middle - 100, 40),
             Control::Level => Area::new(middle - 92, 14, middle + 92, 40),
             Control::Next => Area::new(middle + 100, 14, middle + 126, 40),
-            Control::Numbers => Area::new(page - 173, 14, page - 12, 40),
+            Control::Numbers => Area::new(page - 177, 14, page - 12, 40),
             Control::Map => Area::new(12, 52, page - 12, 346),
             Control::Return => Area::new(12, 364, 308, 388),
             Control::Go => Area::new(page - 196, 364, page - 120, 388),
@@ -726,17 +727,21 @@ impl<'a> Painter<'a> {
         cap_y: i32,
         most: Option<i32>,
     ) -> Result<(), String> {
-        let width = self.label(font, text, colour, false)? as i32;
-        let shown = most.map_or(width, |most| width.min(most));
+        // Cut with "...", never squeezed, when it is wider than its room.
+        let text = match most {
+            Some(most) => ui::fit(font, text, most, Cut::End),
+            None => text.to_owned(),
+        };
+        let width = self.label(font, &text, colour, false)? as i32;
         let top = cap_y - self.cap;
         let (left, upper) = (g.x(x), g.y(top));
         let rect = FRect::new(
             left,
             upper,
-            g.x(x + shown) - left,
+            g.x(x + width) - left,
             g.y(top + ROW as i32) - upper,
         );
-        let (texture, _) = &self.labels[&(text.to_owned(), colour, false)];
+        let (texture, _) = &self.labels[&(text, colour, false)];
         canvas.copy(texture, None, rect).map_err(|e| e.to_string())
     }
 
@@ -753,23 +758,23 @@ impl<'a> Painter<'a> {
         cap_y: i32,
         most: Option<i32>,
     ) -> Result<(), String> {
-        let width = i32::from(font.width(text));
+        let text = match most {
+            Some(most) => ui::fit(font, text, most, Cut::End),
+            None => text.to_owned(),
+        };
+        let width = i32::from(font.width(&text));
         // Centred on its strokes, as the menus centre their lettering,
         // not on the blank columns some letters carry.
-        let left = if most.is_some_and(|most| most < width) {
-            middle - most.unwrap_or(width) / 2
-        } else {
-            let (mut first, mut last) = (width, 0);
-            font.ink(text, |gx, _| {
-                first = first.min(gx);
-                last = last.max(gx);
-            });
-            if first > last {
-                (first, last) = (0, width - 1);
-            }
-            middle - (first + last + 1) / 2
-        };
-        self.write(canvas, g, font, text, colour, left, cap_y, most)
+        let (mut first, mut last) = (width, 0);
+        font.ink(&text, |gx, _| {
+            first = first.min(gx);
+            last = last.max(gx);
+        });
+        if first > last {
+            (first, last) = (0, width - 1);
+        }
+        let left = middle - (first + last) / 2;
+        self.write(canvas, g, font, &text, colour, left, cap_y, None)
     }
 
     /// A room's number in a corner of its picture: no plate, just the
