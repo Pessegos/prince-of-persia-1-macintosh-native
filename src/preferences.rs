@@ -5,14 +5,12 @@ use std::{
     path::Path,
 };
 
-use crate::control::Extras;
-
 pub const FILE_NAME: &str = "Preferences.txt";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Preferences {
     pub fullscreen: bool,
-    /// The manual challenge between the first and second levels.
+    /// The copy protection between the first and second levels.
     pub challenge: bool,
     pub muted: bool,
     pub controller: bool,
@@ -20,12 +18,8 @@ pub struct Preferences {
     pub volumes: [u8; 3],
     /// The F3 map shows every room's number.
     pub room_numbers: bool,
-    /// The dungeon colours DOS 1.3 gives some levels.
+    /// The dungeon colours DOS 1.3 and 1.4 give some levels.
     pub level_colours: bool,
-    /// Controls taken from the PoP2 port.
-    pub extras: Extras,
-    /// The Mac's letter keys move the Prince as well as the arrows.
-    pub letter_keys: bool,
     /// Lines this version does not know, kept for a later one.
     other: Vec<(String, String)>,
 }
@@ -40,8 +34,6 @@ impl Default for Preferences {
             volumes: [100; 3],
             room_numbers: false,
             level_colours: false,
-            extras: Extras::DEFAULT,
-            letter_keys: false,
             other: Vec::new(),
         }
     }
@@ -69,11 +61,12 @@ impl Preferences {
                 "controller" => flag(&mut prefs.controller),
                 "map room numbers" => flag(&mut prefs.room_numbers),
                 "dos level colours" => flag(&mut prefs.level_colours),
-                "held running jumps" => flag(&mut prefs.extras.held_jumps),
-                "quiet sheathe" => flag(&mut prefs.extras.quiet_sheathe),
-                "draw sword with ctrl" => flag(&mut prefs.extras.free_sword),
-                "early running jump" => flag(&mut prefs.extras.early_run_jump),
-                "letter keys" => flag(&mut prefs.letter_keys),
+                // Earlier versions let the player turn these off.
+                "held running jumps"
+                | "quiet sheathe"
+                | "draw sword with ctrl"
+                | "early running jump"
+                | "letter keys" => (),
                 "volume" | "music volume" | "sound volume" => {
                     let slot = match key {
                         "volume" => 0,
@@ -100,18 +93,13 @@ impl Preferences {
         let flag = |on: bool| if on { "on" } else { "off" };
         let [volume, music, sound] = self.volumes;
         let mut text = format!(
-            "fullscreen = {}\nmanual challenge = {}\ncontroller = {}\nmuted = {}\nvolume = {volume}\nmusic volume = {music}\nsound volume = {sound}\nmap room numbers = {}\ndos level colours = {}\nheld running jumps = {}\nquiet sheathe = {}\ndraw sword with ctrl = {}\nearly running jump = {}\nletter keys = {}\n",
+            "fullscreen = {}\nmanual challenge = {}\ncontroller = {}\nmuted = {}\nvolume = {volume}\nmusic volume = {music}\nsound volume = {sound}\nmap room numbers = {}\ndos level colours = {}\n",
             flag(self.fullscreen),
             flag(self.challenge),
             flag(self.controller),
             flag(self.muted),
             flag(self.room_numbers),
             flag(self.level_colours),
-            flag(self.extras.held_jumps),
-            flag(self.extras.quiet_sheathe),
-            flag(self.extras.free_sword),
-            flag(self.extras.early_run_jump),
-            flag(self.letter_keys),
         );
         for (key, value) in &self.other {
             text += &format!("{key} = {value}\n");
@@ -192,23 +180,20 @@ mod tests {
         prefs.controller = false;
         prefs.room_numbers = true;
         prefs.level_colours = true;
-        prefs.extras.quiet_sheathe = false;
-        prefs.extras.early_run_jump = true;
-        prefs.letter_keys = true;
         prefs.write(dir.path()).unwrap();
         let read = Preferences::read(dir.path()).unwrap();
         assert_eq!(read, prefs);
         assert_eq!(
             read.text(),
-            "fullscreen = on\nmanual challenge = off\ncontroller = off\nmuted = off\nvolume = 80\nmusic volume = 0\nsound volume = 100\nmap room numbers = on\ndos level colours = on\nheld running jumps = on\nquiet sheathe = off\ndraw sword with ctrl = on\nearly running jump = on\nletter keys = on\nfuture = 3\n"
+            "fullscreen = on\nmanual challenge = off\ncontroller = off\nmuted = off\nvolume = 80\nmusic volume = 0\nsound volume = 100\nmap room numbers = on\ndos level colours = on\nfuture = 3\n"
         );
     }
 
     #[test]
-    fn new_players_start_without_the_early_running_jump() {
-        let extras = Preferences::default().extras;
-        assert!(!extras.early_run_jump && extras.held_jumps);
-        assert!(extras.quiet_sheathe && extras.free_sword);
+    fn switches_for_the_controls_are_dropped() {
+        let prefs = Preferences::parse("quiet sheathe = off\nletter keys = on\nfuture = 3\n");
+        assert_eq!(prefs.text().lines().last(), Some("future = 3"));
+        assert!(!prefs.text().contains("sheathe"));
     }
 
     #[test]

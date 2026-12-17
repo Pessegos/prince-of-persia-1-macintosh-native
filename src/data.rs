@@ -52,7 +52,7 @@ pub struct GameData {
     pub sounds: BTreeMap<i16, Sound>,
     pub music: Music,
     pub font: Font,
-    /// Recolour the dungeon of some levels as DOS 1.3 does.
+    /// Recolour the dungeon of some levels as DOS 1.3 and 1.4 do.
     pub level_colours: bool,
     banks: BTreeMap<i16, Vec<Option<Sprite>>>,
 }

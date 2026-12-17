@@ -3,6 +3,7 @@
 //! game's own size in its own lettering.
 use crate::{
     bindings::{self, ACTS, Act, Buttons, Keys, PAD_ACTS, Pad},
+    gallery::{self, Gallery},
     saves::{self, SaveBrowser},
     ui::{self, Align, Canvas, Rect},
 };
@@ -19,13 +20,13 @@ pub struct Host {
     pub fullscreen: bool,
     pub level_colours: bool,
     pub controller: bool,
-    /// The Mac's letter keys (SDF, JKL and around them) also move the Prince.
-    pub letter_keys: bool,
     pub muted: bool,
     /// Master, music and sound volumes in percent.
     pub volumes: [u8; 3],
     pub keys: Keys,
     pub buttons: Buttons,
+    /// The F3 map shows every room's number.
+    pub room_numbers: bool,
     /// The controller last connected, for the Controller buttons page.
     pub pad_name: Option<String>,
 }
@@ -61,14 +62,21 @@ pub enum Command {
     Challenge,
     Mute,
     SetVolume(Slider, u8),
+    /// Open the screenshots folder in the system's file manager.
     Screenshots,
+    /// Open the F2 page of screenshots.
+    Gallery,
+    /// Save the game's picture as F8 would.
+    Capture,
+    /// Choose another folder for screenshots.
+    ShotFolder,
+    /// F8's size, in multiples of the picture, and whether it keeps menus.
+    ShotSettings(usize, bool),
     Controller,
+    /// Open the F3 map of the level.
+    Map,
+    RoomNumbers,
     SetLevelColours(bool),
-    HeldJumps,
-    EarlyJump,
-    QuietSheathe,
-    FreeSword,
-    LetterKeys,
     /// The chosen keys or buttons changed.
     Bindings,
     /// Open the saved games, to save (true) or to load.
@@ -87,7 +95,7 @@ impl Command {
         let playing = session.mode == Mode::Playing && !trial;
         match self {
             // The trial's own dialog keeps the keyboard until it is answered.
-            Show(_) | Saves(_) if session.prompt() => false,
+            Show(_) | Saves(_) | Gallery if session.prompt() => false,
             Show(Page::Confirm) | New | Load(_) | Saves(false) => !trial,
             Restart | Time | SaveNew(_) | Overwrite(_) | Saves(true) => playing,
             Pause => !trial && session.mode != Mode::EnterName,
@@ -117,6 +125,9 @@ pub enum Page {
     Confirm,
     Hall,
     Saves,
+    Shots,
+    /// F3's Developer Tools.
+    Tools,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -144,11 +155,8 @@ enum Item {
     KeysPage,
     ButtonsPage,
     Controller,
-    HeldJumps,
-    EarlyJump,
-    QuietSheathe,
-    FreeSword,
-    LetterKeys,
+    Map,
+    RoomNumbers,
     Back,
 }
 
@@ -188,7 +196,14 @@ impl Row {
     }
 }
 
-const LEVEL_COLOURS: [&str; 2] = ["Macintosh", "DOS 1.3"];
+/// F3's compact panel, as in the PoP2 port: two lines of the run around
+/// big buttons the width of the page.
+const TOOLS: Rect = Rect::centred(312, 218);
+/// Open map, Room numbers and Resume, from the panel's top.
+const TOOLS_ROWS: [(i32, i32); 3] = [(60, 96), (104, 134), (172, 202)];
+/// Where the two lines of the run stand, from the panel's top.
+const TOOLS_LINES: [i32; 2] = [40, 148];
+const LEVEL_COLOURS: [&str; 2] = ["Macintosh", "DOS 1.3-1.4"];
 const SPEEDS: [&str; 2] = ["Macintosh", "DOS"];
 
 const ROW: i32 = 22;
@@ -258,6 +273,9 @@ pub struct GameMenu {
     /// A line for the page, such as a key that cannot be chosen.
     note: String,
     pub saves: Option<SaveBrowser>,
+    pub gallery: Option<Gallery>,
+    /// The screenshots page was opened from Options.
+    shots_from_options: bool,
 }
 
 /// What the pages show beside their own state.
@@ -280,6 +298,8 @@ impl GameMenu {
             listening: false,
             note: String::new(),
             saves: None,
+            gallery: None,
+            shots_from_options: false,
         }
     }
 
@@ -306,6 +326,20 @@ impl GameMenu {
         self.saves = Some(browser);
     }
 
+    /// Open the screenshots, from Options or straight from F2.
+    pub fn show_gallery(&mut self, gallery: Gallery) {
+        self.shots_from_options = self.page == Page::Options;
+        let options_back = self.options_back_to_menu;
+        self.show(Page::Shots);
+        self.options_back_to_menu = options_back;
+        self.gallery = Some(gallery);
+    }
+
+    /// Whether the screenshots page is showing.
+    pub fn showing_gallery(&self) -> bool {
+        self.page == Page::Shots
+    }
+
     /// Back from a page: to the one it came from, or closed.
     fn back(&mut self) -> Option<Command> {
         self.dropdown = None;
@@ -326,6 +360,13 @@ impl GameMenu {
                 None
             }
             Page::Menu => Some(Close),
+            Page::Shots if self.shots_from_options => {
+                self.gallery = None;
+                self.page = Page::Options;
+                self.focus = 4;
+                self.back_to_menu = self.options_back_to_menu;
+                None
+            }
             _ if !self.back_to_menu => Some(Close),
             page => {
                 let saving = self.saves.take().is_some_and(|b| b.saving());
@@ -347,7 +388,6 @@ impl GameMenu {
 
     fn rows(&self, view: &View<'_>) -> Vec<Row> {
         let (session, host) = (view.session, view.host);
-        let extras = &session.game.extras;
         let volume = |slider: Slider, label| Row {
             volume: Some(host.volumes[slider.index()]),
             ..Row::new(Item::Volume(slider), label, "")
@@ -374,13 +414,13 @@ impl GameMenu {
                     value: Some(LEVEL_COLOURS[usize::from(host.level_colours)]),
                     ..Row::new(Item::LevelColours, "Level colours", "")
                 },
-                Row::new(Item::Screenshots, "Screenshots", "F8"),
+                Row::new(Item::Screenshots, "Screenshots", "F2"),
                 Row {
                     value: Some(SPEEDS[usize::from(session.speed() == Speed::Dos)]),
                     ..Row::new(Item::Speed, "Game speed", "")
                 }
                 .enabled(SetSpeed(Speed::Dos).enabled(session)),
-                Row::new(Item::Challenge, "Manual challenge", "").checked(session.challenge),
+                Row::new(Item::Challenge, "Copy protection", "").checked(session.challenge),
                 back(if self.back_to_menu { "Back" } else { "Close" }),
             ],
             Page::Sound => vec![
@@ -400,13 +440,12 @@ impl GameMenu {
                 Row::new(Item::KeysPage, "Keyboard keys", ""),
                 Row::new(Item::ButtonsPage, "Controller buttons", ""),
                 Row::new(Item::Controller, "Use controller", "").checked(host.controller),
-                Row::new(Item::HeldJumps, "Hold Up to keep jumping", "").checked(extras.held_jumps),
-                Row::new(Item::EarlyJump, "Early running jump", "").checked(extras.early_run_jump),
-                Row::new(Item::FreeSword, "Draw sword with Ctrl", "").checked(extras.free_sword),
-                Row::new(Item::QuietSheathe, "No crouch after sheathing", "")
-                    .checked(extras.quiet_sheathe),
-                Row::new(Item::LetterKeys, "Mac letter keys", "").checked(host.letter_keys),
                 back(if self.back_to_menu { "Back" } else { "Close" }),
+            ],
+            Page::Tools => vec![
+                Row::new(Item::Map, "Open map", ""),
+                Row::new(Item::RoomNumbers, "Room numbers", "").checked(host.room_numbers),
+                back("Resume"),
             ],
             _ => Vec::new(),
         }
@@ -416,7 +455,6 @@ impl GameMenu {
         match self.page {
             Page::Options => &[(0, "Sound"), (2, "Display"), (5, "Game")],
             Page::Sound => &[(0, "Volume"), (4, "Playback")],
-            Page::Controls => &[(0, "Keys"), (3, "Moves")],
             _ => &[],
         }
     }
@@ -430,6 +468,7 @@ impl GameMenu {
             Page::Keys => "Keyboard keys",
             Page::Buttons => "Controller buttons",
             Page::Hall => "Hall of Fame",
+            Page::Tools => "Developer Tools",
             _ => "",
         }
     }
@@ -437,14 +476,34 @@ impl GameMenu {
     fn list_page(&self) -> bool {
         matches!(
             self.page,
-            Page::Menu | Page::Options | Page::Sound | Page::Controls
+            Page::Menu | Page::Options | Page::Sound | Page::Controls | Page::Tools
         )
+    }
+
+    /// The game's run, as the PoP2 port's tools show it.
+    fn intro_lines(view: &View<'_>) -> [String; 2] {
+        let session = view.session;
+        let game = &session.game;
+        if session.mode != Mode::Playing || session.in_trial() || game.number == 0 {
+            return ["No game in progress".into(), String::new()];
+        }
+        let minutes = game.clock.minutes();
+        let time = match minutes {
+            0 => "Time has expired".to_string(),
+            1 => "Less than a minute left".to_string(),
+            m => format!("{m} minutes left"),
+        };
+        [
+            format!("Level {}   {time}", game.number.min(14)),
+            format!("Deaths {}   Guards defeated {}", game.deaths, game.kills),
+        ]
     }
 
     fn panel(&self, rows: usize) -> Rect {
         let rows = rows as i32;
         match self.page {
             Page::Menu => Rect::centred(WIDTH, 36 + rows * ROW + 14),
+            Page::Tools => TOOLS,
             _ => Rect::centred(
                 WIDTH,
                 36 + self.headings().len() as i32 * HEADING + rows * ROW + BACK_GAP + 14,
@@ -455,6 +514,10 @@ impl GameMenu {
     fn row_rect(&self, index: usize, rows: usize) -> Rect {
         let panel = self.panel(rows);
         let (left, right) = (panel.left + 16, panel.right - 16);
+        if self.page == Page::Tools {
+            let (top, bottom) = TOOLS_ROWS[index.min(TOOLS_ROWS.len() - 1)];
+            return Rect::new(left + 4, panel.top + top, right - 4, panel.top + bottom);
+        }
         let mut top = panel.top + 36 + index as i32 * ROW;
         if self.page != Page::Menu {
             top += HEADING
@@ -568,7 +631,7 @@ impl GameMenu {
                 None
             }
             Item::FullScreen => Some(FullScreen),
-            Item::Screenshots => Some(Screenshots),
+            Item::Screenshots => Some(Gallery),
             Item::Challenge => Some(Challenge),
             Item::Mute => Some(Mute),
             Item::Music => Some(Music),
@@ -584,11 +647,8 @@ impl GameMenu {
                 None
             }
             Item::Controller => Some(Controller),
-            Item::HeldJumps => Some(HeldJumps),
-            Item::EarlyJump => Some(EarlyJump),
-            Item::QuietSheathe => Some(QuietSheathe),
-            Item::FreeSword => Some(FreeSword),
-            Item::LetterKeys => Some(LetterKeys),
+            Item::Map => Some(Map),
+            Item::RoomNumbers => Some(RoomNumbers),
             Item::Back => self.back(),
             Item::LevelColours | Item::Speed => None,
         }
@@ -636,6 +696,14 @@ impl GameMenu {
                 saves::Reply::Back => self.back(),
                 saves::Reply::Command(command) => Some(command),
                 saves::Reply::None => None,
+            };
+        }
+        if self.page == Page::Shots {
+            let shots = self.gallery.as_mut()?;
+            return match shots.key(key, shift) {
+                gallery::Reply::Back => self.back(),
+                gallery::Reply::Command(command) => Some(command),
+                gallery::Reply::None => None,
             };
         }
         if matches!(self.page, Page::Keys | Page::Buttons) {
@@ -846,6 +914,9 @@ impl GameMenu {
         if let Some(browser) = self.saves.as_mut().filter(|_| self.page == Page::Saves) {
             browser.wheel(steps);
         }
+        if let Some(shots) = self.gallery.as_mut().filter(|_| self.page == Page::Shots) {
+            shots.wheel(steps);
+        }
     }
 
     pub fn listening_keys(&self) -> bool {
@@ -905,6 +976,14 @@ impl GameMenu {
                 saves::Reply::Back => self.back(),
                 saves::Reply::Command(command) => Some(command),
                 saves::Reply::None => None,
+            };
+        }
+        if self.page == Page::Shots {
+            let shots = self.gallery.as_mut()?;
+            return match shots.pointer(x, y, click) {
+                gallery::Reply::Back => self.back(),
+                gallery::Reply::Command(command) => Some(command),
+                gallery::Reply::None => None,
             };
         }
         if self.listening {
@@ -988,6 +1067,11 @@ impl GameMenu {
                     browser.render(canvas);
                 }
             }
+            Page::Shots => {
+                if let Some(shots) = &self.gallery {
+                    shots.render(canvas);
+                }
+            }
             Page::Confirm => self.render_confirm(canvas, view),
             Page::About => self.render_about(canvas),
             Page::Hall => self.render_hall(canvas, view),
@@ -1002,14 +1086,25 @@ impl GameMenu {
         let panel = self.panel(count);
         canvas.panel(panel);
         let middle = (panel.left + panel.right) / 2;
-        canvas.text(
+        canvas.heading(
             self.title(),
             middle,
             panel.top + 14,
             ui::ACCENT,
             Align::Centre,
-            None,
         );
+        if self.page == Page::Tools {
+            for (line, y) in Self::intro_lines(view).iter().zip(TOOLS_LINES) {
+                canvas.text(
+                    line,
+                    middle,
+                    panel.top + y,
+                    ui::MUTED_LIGHT,
+                    Align::Centre,
+                    None,
+                );
+            }
+        }
         let last = if self.page == Page::Menu {
             count
         } else {
@@ -1021,7 +1116,7 @@ impl GameMenu {
         let selected = rows.get(self.focus);
         for &(first, heading) in self.headings() {
             let y = self.row_rect(first, count).top - 18;
-            canvas.text(heading, panel.left + 18, y, ui::ACCENT, Align::Left, None);
+            canvas.heading(heading, panel.left + 18, y, ui::ACCENT, Align::Left);
             let right = panel.right - 26;
             if first == 0 && selected.is_some_and(|r| r.volume.is_some()) {
                 let hint = if view.host.muted {
@@ -1105,8 +1200,25 @@ impl GameMenu {
             },
         );
         let colour = if row.enabled { ui::TEXT } else { ui::MUTED };
-        let (mut x, y) = (rect.left + 10, rect.top + 5);
+        // F3's buttons are taller, and Open map is centred as in PoP2.
+        let y = if self.page == Page::Tools {
+            (rect.top + rect.bottom) / 2 - 6
+        } else {
+            rect.top + 5
+        };
+        let mut x = rect.left + 10;
         let right = rect.right - 10;
+        if self.page == Page::Tools && row.item == Item::Map {
+            let middle = (rect.left + rect.right) / 2;
+            canvas.text(row.label, middle, y, colour, Align::Centre, None);
+            canvas.arrow(
+                right,
+                y + 1,
+                1,
+                if selected { ui::ACCENT } else { ui::TEXT },
+            );
+            return;
+        }
         if let Some(checked) = row.checked {
             canvas.check(x, y + 1, checked);
             x += 20;
@@ -1140,7 +1252,7 @@ impl GameMenu {
         }
         if matches!(
             row.item,
-            Item::SoundPage | Item::KeysPage | Item::ButtonsPage
+            Item::SoundPage | Item::KeysPage | Item::ButtonsPage | Item::Map
         ) {
             canvas.arrow(
                 right,
@@ -1226,13 +1338,12 @@ impl GameMenu {
     fn render_confirm(&self, canvas: &mut Canvas<'_>, view: &View<'_>) {
         canvas.panel(DIALOG);
         let middle = (DIALOG.left + DIALOG.right) / 2;
-        canvas.text(
+        canvas.heading(
             "New game?",
             middle,
             DIALOG.top + 20,
             ui::ACCENT,
             Align::Centre,
-            None,
         );
         canvas.text(
             "Start a new game?",
@@ -1267,13 +1378,12 @@ impl GameMenu {
     fn render_about(&self, canvas: &mut Canvas<'_>) {
         canvas.panel(ABOUT);
         let middle = (ABOUT.left + ABOUT.right) / 2;
-        canvas.text(
+        canvas.heading(
             "Prince of Persia",
             middle,
             ABOUT.top + 20,
             ui::ACCENT,
             Align::Centre,
-            Some(360),
         );
         canvas.text(
             "Macintosh Native",
@@ -1309,13 +1419,12 @@ impl GameMenu {
         canvas.panel(HALL);
         let (name_x, time_x) = (HALL.left + 40, HALL.right - 40);
         let middle = (HALL.left + HALL.right) / 2;
-        canvas.text(
+        canvas.heading(
             "Hall of Fame",
             middle,
             HALL.top + 16,
             ui::ACCENT,
             Align::Centre,
-            None,
         );
         canvas.text("Name", name_x, HALL.top + 50, ui::ACCENT, Align::Left, None);
         canvas.text(
@@ -1362,13 +1471,12 @@ impl GameMenu {
     fn render_bindings(&self, canvas: &mut Canvas<'_>, view: &View<'_>) {
         canvas.panel(BINDINGS);
         let middle = (BINDINGS.left + BINDINGS.right) / 2;
-        canvas.text(
+        canvas.heading(
             self.title(),
             middle,
             BINDINGS.top + 14,
             ui::ACCENT,
             Align::Centre,
-            None,
         );
         let header = BINDINGS.top + 44;
         canvas.text(

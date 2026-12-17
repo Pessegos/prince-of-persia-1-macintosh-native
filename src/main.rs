@@ -13,6 +13,8 @@ mod devmap;
 #[cfg(feature = "desktop")]
 mod dialogs;
 #[cfg(feature = "desktop")]
+mod gallery;
+#[cfg(feature = "desktop")]
 mod host;
 #[cfg(feature = "desktop")]
 mod menu;

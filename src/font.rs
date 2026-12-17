@@ -21,6 +21,11 @@ pub struct Font {
     stride: usize,
     ascent: i16,
     glyphs: Vec<Glyph>,
+    /// Lowercase letters have their own glyphs; otherwise text is drawn in
+    /// capitals, as the game does.
+    cased: bool,
+    /// Characters drawn with another one's glyph.
+    aliases: Vec<(char, char)>,
 }
 
 impl Font {
@@ -35,7 +40,7 @@ impl Font {
         let height = usize::from(word(14));
         let ascent = word(18) as i16;
         let stride = usize::from(word(24)) * 2;
-        if word(0) != 0x9000
+        if word(0) & !3 != 0x9000
             || first > last
             || last > 255
             || stride == 0
@@ -93,36 +98,99 @@ impl Font {
             stride,
             ascent,
             glyphs,
+            ..Self::default()
         })
     }
 
+    /// A cased face from a strike drawn in code: each glyph's character,
+    /// first column, width and advance. Other characters use '?'.
+    pub fn from_strike(
+        bitmap: Vec<u8>,
+        stride: usize,
+        ascent: i16,
+        glyphs: &[(char, usize, usize, i16)],
+        space: i16,
+    ) -> Self {
+        let mut table = vec![Glyph::default(); 256];
+        for &(c, start, width, advance) in glyphs {
+            if let Some(slot) = table.get_mut(c as usize) {
+                *slot = Glyph {
+                    start,
+                    width,
+                    offset: 0,
+                    advance,
+                };
+            }
+        }
+        let missing = table[usize::from(b'?')];
+        for (code, slot) in table.iter_mut().enumerate() {
+            if slot.advance == 0 && code != usize::from(b' ') {
+                *slot = missing;
+            }
+        }
+        table[usize::from(b' ')] = Glyph {
+            advance: space,
+            ..Glyph::default()
+        };
+        Self {
+            bitmap,
+            stride,
+            ascent,
+            glyphs: table,
+            cased: true,
+            aliases: Vec::new(),
+        }
+    }
+
+    /// Draw lowercase letters with their own glyphs. PoP2's menu face puts
+    /// a trademark sign where '+' would be, so '+' borrows the hyphen.
+    pub fn keep_case(&mut self) {
+        self.cased = true;
+        self.aliases.push(('+', '-'));
+    }
+
     fn glyph(&self, c: char) -> Glyph {
-        // The game calls UprString before measuring and drawing. The strike
+        let c = self
+            .aliases
+            .iter()
+            .find(|(from, _)| *from == c)
+            .map_or(c, |&(_, to)| to);
+        let letter = match c {
+            'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'Æ' => 'A',
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'æ' => 'a',
+            'Ç' => 'C',
+            'ç' => 'c',
+            'È' | 'É' | 'Ê' | 'Ë' => 'E',
+            'è' | 'é' | 'ê' | 'ë' => 'e',
+            'Ì' | 'Í' | 'Î' | 'Ï' => 'I',
+            'ì' | 'í' | 'î' | 'ï' | 'ı' => 'i',
+            'Ñ' => 'N',
+            'ñ' => 'n',
+            'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' | 'Œ' => 'O',
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'œ' => 'o',
+            'Ù' | 'Ú' | 'Û' | 'Ü' => 'U',
+            'ù' | 'ú' | 'û' | 'ü' => 'u',
+            'Ÿ' => 'Y',
+            'ÿ' => 'y',
+            '‘' | '’' => '\'',
+            '“' | '”' => '"',
+            '–' | '—' => '-',
+            '\u{a0}' => ' ',
+            // FONT 25616 puts these three symbols in ASCII slots.
+            // The high Mac Roman slots themselves have no ink.
+            '•' if !self.cased => '@',
+            '®' if !self.cased => ']',
+            '©' if !self.cased => '^',
+            c if c.is_ascii_graphic() || c == ' ' => c,
+            _ => '?',
+        };
+        // The game calls UprString before measuring and drawing. Its strike
         // has capitals but no lowercase letters or accented Latin glyphs.
-        let letter =
-            match c {
-                'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'Æ'
-                | 'æ' => 'A',
-                'Ç' | 'ç' => 'C',
-                'È' | 'É' | 'Ê' | 'Ë' | 'è' | 'é' | 'ê' | 'ë' => 'E',
-                'Ì' | 'Í' | 'Î' | 'Ï' | 'ì' | 'í' | 'î' | 'ï' | 'ı' => 'I',
-                'Ñ' | 'ñ' => 'N',
-                'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' | 'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'Œ'
-                | 'œ' => 'O',
-                'Ù' | 'Ú' | 'Û' | 'Ü' | 'ù' | 'ú' | 'û' | 'ü' => 'U',
-                'Ÿ' | 'ÿ' => 'Y',
-                '‘' | '’' => '\'',
-                '“' | '”' => '"',
-                '–' | '—' => '-',
-                '\u{a0}' => ' ',
-                // FONT 25616 puts these three symbols in ASCII slots.
-                // The high Mac Roman slots themselves have no ink.
-                '•' => '@',
-                '®' => ']',
-                '©' => '^',
-                c if c.is_ascii_graphic() || c == ' ' => c.to_ascii_uppercase(),
-                _ => '?',
-            };
+        let letter = if self.cased {
+            letter
+        } else {
+            letter.to_ascii_uppercase()
+        };
         self.glyphs
             .get(letter as usize)
             .copied()

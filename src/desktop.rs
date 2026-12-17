@@ -23,14 +23,15 @@ use sdl3::{
 };
 use std::{
     error::Error,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
 use crate::{
     bindings::{Act, Buttons, Keys, Pad},
     devmap::{self, DevMap},
-    dialogs::{Files, Outcome, TITLE, choose, report},
+    dialogs::{Files, Outcome, TITLE, choose, choose_folder, report},
+    gallery::Gallery,
     host::{
         Notice, Pointer, file_url, initial_scale, keep_aspect, log, save_screenshot,
         screenshot_dir, set_icon,
@@ -38,7 +39,7 @@ use crate::{
     menu::{self, Command, GameMenu, Host, Page, Slider, View},
     pad::{self, Pads},
     saves::{self, SaveBrowser},
-    ui::Canvas,
+    ui::{Canvas, Overlay},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -209,16 +210,14 @@ enum Press {
     Pad(Pad),
 }
 
-fn keys(pump: &sdl3::EventPump, mut input: Input, bound: &Keys, letters: bool) -> Input {
+fn keys(pump: &sdl3::EventPump, mut input: Input, bound: &Keys) -> Input {
     let keyboard = pump.keyboard_state();
     let held = |a, b| keyboard.is_scancode_pressed(a) || keyboard.is_scancode_pressed(b);
     if held(Scancode::LGui, Scancode::RGui) {
         return Input::default();
     }
-    // Letters held with Alt are command keys.
-    let letters = letters && !held(Scancode::LAlt, Scancode::RAlt);
     for code in keyboard.pressed_scancodes() {
-        latch(&mut input, code, bound, letters);
+        latch(&mut input, code, bound);
     }
     input
 }
@@ -250,9 +249,9 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     let mut host = Host {
         level_colours: prefs.level_colours,
         controller: prefs.controller,
-        letter_keys: prefs.letter_keys,
         muted: prefs.muted,
         volumes: prefs.volumes,
+        room_numbers: prefs.room_numbers,
         keys: Keys::read(&prefs),
         buttons: Buttons::read(&prefs),
         ..Host::default()
@@ -285,12 +284,52 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     let mut pixels = vec![0; WIDTH * HEIGHT * 3];
     // The picture as the game drew it, before menus and notices.
     let mut clean = pixels.clone();
-    let mut present = |canvas: &mut sdl3::render::WindowCanvas, pixels: &[u8]| -> Result<()> {
+    // Photos in a page (save previews, screenshots) at their own size, kept
+    // while they are shown.
+    let mut sharp: Vec<(*const u8, sdl3::render::Texture)> = Vec::new();
+    let mut present = |canvas: &mut sdl3::render::WindowCanvas,
+                       pixels: &[u8],
+                       overlays: &[Overlay]|
+     -> Result<()> {
         texture.update(None, pixels, WIDTH * 3)?;
         // Full screen bars stay black whatever the map drew last.
         canvas.set_draw_color(sdl3::pixels::Color::BLACK);
         canvas.clear();
         canvas.copy(&texture, None, None)?;
+        sharp.retain(|(key, _)| overlays.iter().any(|o| o.photo.rgb.as_ptr() == *key));
+        let (out_w, out_h) = canvas.output_size()?;
+        let scale = (out_w as f32 / WIDTH as f32).min(out_h as f32 / HEIGHT as f32);
+        for overlay in overlays {
+            let photo = &overlay.photo;
+            let key = photo.rgb.as_ptr();
+            if !sharp.iter().any(|(k, _)| *k == key) {
+                let mut made = creator.create_texture_static(
+                    PixelFormat::RGB24,
+                    photo.width as u32,
+                    photo.height as u32,
+                )?;
+                made.update(None, &photo.rgb, photo.width * 3)?;
+                sharp.push((key, made));
+            }
+            let Some((_, made)) = sharp.iter_mut().find(|(k, _)| *k == key) else {
+                continue;
+            };
+            let rect = overlay.rect;
+            let (w, h) = (rect.right - rect.left + 1, rect.bottom - rect.top + 1);
+            // Shrinking averages; growing keeps the pixels square.
+            let mode = if w as f32 * scale < photo.width as f32 {
+                sdl3::sys::surface::SDL_ScaleMode::LINEAR
+            } else {
+                sdl3::sys::surface::SDL_ScaleMode::PIXELART
+            };
+            // SAFETY: the texture is alive and belongs to this renderer.
+            unsafe {
+                sdl3::sys::render::SDL_SetTextureScaleMode(made.raw(), mode);
+            }
+            let dst =
+                sdl3::render::FRect::new(rect.left as f32, rect.top as f32, w as f32, h as f32);
+            canvas.copy(made, None, dst)?;
+        }
         if !canvas.present() {
             return Err(sdl3::get_error().into());
         }
@@ -310,14 +349,14 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
         for (i, pixel) in pixels.as_chunks_mut::<3>().0.iter_mut().enumerate() {
             pixel[i % 3] = 255;
         }
-        present(&mut canvas, &pixels)?;
+        present(&mut canvas, &pixels, &[])?;
         if let Some(stream) = &stream {
             stream.put_data_f32(&[0.0; 480])?;
             stream.resume()?;
             stream.pause()?;
         }
         pump.pump_events();
-        let _ = keys(&pump, Input::default(), &Keys::default(), false);
+        let _ = keys(&pump, Input::default(), &Keys::default());
         if !dir.join(assets::FILE_NAME).exists() {
             println!("Video, audio and keyboard ready.");
             return Ok(());
@@ -359,7 +398,8 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
         / 1_000_000_000) as u32;
     let mut session = Session::boot(&data, scores, tick_count)?;
     session.challenge = prefs.challenge;
-    session.game.extras = prefs.extras;
+    // The PoP2 port's improvements to the controls are always on.
+    session.game.extras = pop1mac::control::Extras::ALL;
     if stream.is_none() {
         session.audio(false, false);
     } else if !smoke {
@@ -374,7 +414,14 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             Err(error) => report(canvas.window(), &error),
         }
     }
-    // F1 opens the game menu over the frozen game.
+    // F1 opens the game menu over the frozen game. It letters in the PoP2
+    // port's menu face when that game is imported here, else in our own.
+    let menu_font = {
+        let chosen = prefs.get("pop2 folder").map(PathBuf::from);
+        let program = std::env::current_exe().ok();
+        let candidates = pop1mac::lettering::pop2_candidates(chosen.as_deref(), program.as_deref());
+        pop1mac::lettering::menu(&candidates).0
+    };
     let mut menu: Option<GameMenu> = None;
     // F3 opens the development map over the frozen game.
     let mut painter = devmap::Painter::new(&creator, &data.font);
@@ -448,6 +495,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     }
                     Some(devmap::Action::Numbers) => {
                         prefs.room_numbers = view.numbers;
+                        host.room_numbers = view.numbers;
                         if let Err(e) = prefs.write(dir) {
                             report(canvas.window(), &e);
                         }
@@ -455,6 +503,12 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     Some(devmap::Action::Close) => {
                         map_level = view.level;
                         map = None;
+                    }
+                    Some(devmap::Action::Tools) => {
+                        map_level = view.level;
+                        host.room_numbers = view.numbers;
+                        map = None;
+                        menu = Some(GameMenu::new(Page::Tools));
                     }
                     Some(devmap::Action::Teleport(level, room)) => {
                         map_level = level;
@@ -642,21 +696,23 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     } else if alt && key == Keycode::T && !typing && !naming {
                         action = Some(Command::Mute);
                     } else if key == Keycode::F8 {
-                        // Shift+F8 keeps the menus and notices on screen.
-                        let picture = if shift { &mut pixels } else { &mut clean };
-                        notice = Some(screenshot(dir, picture));
+                        // Shift+F8 does the opposite of the page's "With menus".
+                        let (scale, with_menus) = shot_settings(&prefs);
+                        let picture = if with_menus != shift { &pixels } else { &clean };
+                        notice = Some(screenshot(dir, &prefs, picture, scale));
+                    } else if key == Keycode::F2 && !typing && !naming {
+                        if menu.as_ref().is_some_and(GameMenu::showing_gallery) {
+                            action = Some(Command::Close);
+                        } else {
+                            action = Some(Command::Gallery);
+                        }
                     } else if key == Keycode::F3 && !typing && !naming {
-                        menu = None;
-                        match DevMap::open(&data, &session, map_level, prefs.room_numbers) {
-                            Ok(view) => {
-                                canvas.set_logical_size(
-                                    0,
-                                    0,
-                                    SDL_RendererLogicalPresentation::DISABLED,
-                                )?;
-                                map = Some(view);
-                            }
-                            Err(e) => report(canvas.window(), &e),
+                        // F3 opens the Developer Tools, as in the PoP2 port.
+                        if menu.as_ref().is_some_and(|open| open.page == Page::Tools) {
+                            action = Some(Command::Close);
+                        } else {
+                            menu = Some(GameMenu::new(Page::Tools));
+                            dirty = true;
                         }
                     } else if typing {
                         match key {
@@ -737,7 +793,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 } else if act == Some(Act::Pause) {
                     action = Some(Command::Pause);
                 } else if matches!(press, Press::Key(Scancode::Tab, _)) && !session.in_trial() {
-                    let input = keys(&pump, pending, &host.keys, host.letter_keys);
+                    let input = keys(&pump, pending, &host.keys);
                     if session.single_step(&data, input)?
                         && let Some(stream) = &stream
                     {
@@ -762,12 +818,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                         pending.shift = true;
                     } else {
                         match press {
-                            Press::Key(code, keymod) => latch(
-                                &mut pending,
-                                code,
-                                &host.keys,
-                                host.letter_keys && !alt(keymod),
-                            ),
+                            Press::Key(code, _) => latch(&mut pending, code, &host.keys),
                             Press::Pad(pad) => pad::latch(pad, &host.buttons, &mut pending),
                         }
                     }
@@ -850,11 +901,6 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                         prefs.level_colours = on;
                         prefs.write(dir).map(|()| Outcome::Continue)
                     }
-                    Command::LetterKeys => {
-                        host.letter_keys = !host.letter_keys;
-                        prefs.letter_keys = host.letter_keys;
-                        prefs.write(dir).map(|()| Outcome::Continue)
-                    }
                     Command::Bindings => {
                         host.keys.write(&mut prefs);
                         host.buttons.write(&mut prefs);
@@ -863,21 +909,6 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     Command::Challenge => {
                         session.challenge = !session.challenge;
                         prefs.challenge = session.challenge;
-                        prefs.write(dir).map(|()| Outcome::Continue)
-                    }
-                    Command::HeldJumps
-                    | Command::EarlyJump
-                    | Command::QuietSheathe
-                    | Command::FreeSword => {
-                        let extras = &mut session.game.extras;
-                        let flag = match action {
-                            Command::HeldJumps => &mut extras.held_jumps,
-                            Command::EarlyJump => &mut extras.early_run_jump,
-                            Command::QuietSheathe => &mut extras.quiet_sheathe,
-                            _ => &mut extras.free_sword,
-                        };
-                        *flag = !*flag;
-                        prefs.extras = *extras;
                         prefs.write(dir).map(|()| Outcome::Continue)
                     }
                     Command::Mute => {
@@ -891,8 +922,73 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                         notice = Some(Notice::new(text.into()));
                         prefs.write(dir).map(|()| Outcome::Continue)
                     }
+                    Command::Map => {
+                        close = true;
+                        match DevMap::open(&data, &session, map_level, prefs.room_numbers) {
+                            Ok(view) => {
+                                canvas.set_logical_size(
+                                    0,
+                                    0,
+                                    SDL_RendererLogicalPresentation::DISABLED,
+                                )?;
+                                map = Some(view);
+                                Ok(Outcome::Continue)
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                    Command::RoomNumbers => {
+                        prefs.room_numbers = !prefs.room_numbers;
+                        host.room_numbers = prefs.room_numbers;
+                        prefs.write(dir).map(|()| Outcome::Continue)
+                    }
+                    Command::Gallery => {
+                        let (scale, with_menus) = shot_settings(&prefs);
+                        let back = menu.as_ref().is_some_and(|open| open.page == Page::Menu);
+                        let gallery =
+                            Gallery::new(shots_folder(dir, &prefs), scale, with_menus, back);
+                        menu.get_or_insert_with(|| GameMenu::new(Page::Shots))
+                            .show_gallery(gallery);
+                        Ok(Outcome::Continue)
+                    }
+                    Command::Capture => {
+                        let (scale, _) = shot_settings(&prefs);
+                        let folder = shots_folder(dir, &prefs);
+                        let saved = save_screenshot(&folder, &clean, scale);
+                        if let Some(gallery) = menu.as_mut().and_then(|open| open.gallery.as_mut())
+                        {
+                            match &saved {
+                                Ok(name) => {
+                                    gallery.refresh(None, Some(name), &format!("Saved {name}"))
+                                }
+                                Err(error) => gallery.fail(error),
+                            }
+                        }
+                        saved.map(|_| Outcome::Continue)
+                    }
+                    Command::ShotFolder => {
+                        let start = shots_folder(dir, &prefs);
+                        match choose_folder(canvas.window(), &mut pump, &start) {
+                            Ok(Some(folder)) => {
+                                prefs.set("screenshot folder", &folder.to_string_lossy());
+                                if let Some(gallery) =
+                                    menu.as_mut().and_then(|open| open.gallery.as_mut())
+                                {
+                                    gallery.refresh(Some(folder), None, "");
+                                }
+                                prefs.write(dir).map(|()| Outcome::Continue)
+                            }
+                            Ok(None) => Ok(Outcome::Continue),
+                            Err(e) => Err(e),
+                        }
+                    }
+                    Command::ShotSettings(scale, with_menus) => {
+                        prefs.set("screenshot scale", &scale.to_string());
+                        prefs.set("screenshot menus", if with_menus { "on" } else { "off" });
+                        prefs.write(dir).map(|()| Outcome::Continue)
+                    }
                     Command::Screenshots => {
-                        let folder = screenshot_dir(dir);
+                        let folder = shots_folder(dir, &prefs);
                         std::fs::create_dir_all(&folder)
                             .map_err(|e| format!("{}: {e}", folder.display()))
                             .and_then(|()| {
@@ -977,7 +1073,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
         if !stopped {
             for _ in 0..count {
                 dirty |= flash.take().is_some();
-                let mut input = keys(&pump, pending, &host.keys, host.letter_keys);
+                let mut input = keys(&pump, pending, &host.keys);
                 if host.controller
                     && let Some(pads) = pads.as_mut()
                 {
@@ -1057,7 +1153,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             }
             screen.rgb(&mut clean);
             pixels.copy_from_slice(&clean);
-            let mut page = Canvas::new(&mut pixels, &data.font);
+            let mut page = Canvas::new(&mut pixels, &menu_font, &data.font);
             if let Some(open) = &menu {
                 let view = View {
                     session: &session,
@@ -1068,7 +1164,8 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             if let Some(notice) = &notice {
                 menu::notice(&mut page, &notice.text);
             }
-            present(&mut canvas, &pixels)?;
+            let overlays = page.take_overlays();
+            present(&mut canvas, &pixels, &overlays)?;
             dirty = false;
         }
         if !smoke {
@@ -1101,15 +1198,35 @@ fn skip_scene(
     Ok(())
 }
 
+/// Where screenshots go: the folder chosen on the F2 page, or Pictures.
+fn shots_folder(dir: &Path, prefs: &Preferences) -> PathBuf {
+    prefs
+        .get("screenshot folder")
+        .filter(|folder| !folder.is_empty())
+        .map_or_else(|| screenshot_dir(dir), PathBuf::from)
+}
+
+/// F8's size in multiples of the picture, and whether it keeps the menus.
+fn shot_settings(prefs: &Preferences) -> (usize, bool) {
+    let scale = prefs
+        .get("screenshot scale")
+        .and_then(|s| s.parse().ok())
+        .filter(|s| (1..=4).contains(s))
+        .unwrap_or(1);
+    (scale, prefs.get("screenshot menus") == Some("on"))
+}
+
 /// Save a picture and say where it went.
-fn screenshot(dir: &Path, picture: &mut [u8]) -> Notice {
-    Notice::new(match save_screenshot(&screenshot_dir(dir), picture) {
-        Ok(name) => format!("Saved {name}"),
-        Err(error) => {
-            log(dir, &error);
-            "The screenshot could not be saved".into()
-        }
-    })
+fn screenshot(dir: &Path, prefs: &Preferences, picture: &[u8], scale: usize) -> Notice {
+    Notice::new(
+        match save_screenshot(&shots_folder(dir, prefs), picture, scale) {
+            Ok(name) => format!("Saved {name}"),
+            Err(error) => {
+                log(dir, &error);
+                "The screenshot could not be saved".into()
+            }
+        },
+    )
 }
 
 /// Say which save the game went to.
@@ -1128,26 +1245,24 @@ fn submit_score(session: &mut Session, dir: &Path) -> std::result::Result<(), St
     Ok(())
 }
 
-/// The keys the player chose, then the keypad, and the Mac's letter keys
-/// when the player asks for them in Controls. A chosen key does only what it
-/// was chosen for, and a key moved to another action no longer acts.
-fn latch(input: &mut Input, key: Scancode, bound: &Keys, letters: bool) {
+/// The keys the player chose, then the keypad. A chosen key does only what
+/// it was chosen for, and a key moved to another action no longer acts.
+fn latch(input: &mut Input, key: Scancode, bound: &Keys) {
     use Scancode::*;
     if let Some(act) = bound.action(key) {
         act.hold(input);
         return;
     }
     match key {
-        S | J | F | L | E | I | D | K | W | U | R | O if !letters => (),
-        S | J | Kp1 | Kp4 => input.left = true,
-        F | L | Kp3 | Kp6 => input.right = true,
-        E | I | Kp8 => input.up = true,
-        D | K | Kp2 | Kp5 => input.down = true,
-        W | U | Kp7 => {
+        Kp1 | Kp4 => input.left = true,
+        Kp3 | Kp6 => input.right = true,
+        Kp8 => input.up = true,
+        Kp2 | Kp5 => input.down = true,
+        Kp7 => {
             input.up = true;
             input.left = true;
         }
-        R | O | Kp9 => {
+        Kp9 => {
             input.up = true;
             input.right = true;
         }
@@ -1326,8 +1441,8 @@ mod tests {
     fn diagonals_latch_both_axes_and_keypad_zero_grabs() {
         let bound = Keys::default();
         let mut keys = Input::default();
-        latch(&mut keys, Scancode::Kp7, &bound, false);
-        latch(&mut keys, Scancode::Kp0, &bound, false);
+        latch(&mut keys, Scancode::Kp7, &bound);
+        latch(&mut keys, Scancode::Kp0, &bound);
         assert_eq!(
             keys,
             Input {
@@ -1337,12 +1452,12 @@ mod tests {
                 ..Input::default()
             }
         );
-        latch(&mut keys, Scancode::O, &bound, true);
+        latch(&mut keys, Scancode::Kp9, &bound);
         assert!(keys.left && keys.right && keys.up);
     }
 
     #[test]
-    fn letters_and_alt_leave_the_prince_alone_by_default() {
+    fn letters_and_alt_leave_the_prince_alone() {
         let bound = Keys::default();
         let mut keys = Input::default();
         for key in [
@@ -1352,11 +1467,11 @@ mod tests {
             Scancode::K,
             Scancode::LAlt,
         ] {
-            latch(&mut keys, key, &bound, false);
+            latch(&mut keys, key, &bound);
         }
         assert_eq!(keys, Input::default());
-        latch(&mut keys, Scancode::Left, &bound, false);
-        latch(&mut keys, Scancode::LShift, &bound, false);
+        latch(&mut keys, Scancode::Left, &bound);
+        latch(&mut keys, Scancode::LShift, &bound);
         assert!(keys.left && keys.shift && !keys.up);
     }
 
@@ -1366,13 +1481,13 @@ mod tests {
         assert!(bound.set(Act::Left, 0, Scancode::A));
         assert!(bound.set(Act::Up, 1, Scancode::Kp4));
         let mut keys = Input::default();
-        latch(&mut keys, Scancode::Left, &bound, false);
+        latch(&mut keys, Scancode::Left, &bound);
         assert_eq!(keys, Input::default());
-        latch(&mut keys, Scancode::A, &bound, false);
-        latch(&mut keys, Scancode::Kp4, &bound, false);
+        latch(&mut keys, Scancode::A, &bound);
+        latch(&mut keys, Scancode::Kp4, &bound);
         assert!(keys.left && keys.up && !keys.right);
         let mut keys = Input::default();
-        latch(&mut keys, Scancode::RCtrl, &bound, false);
+        latch(&mut keys, Scancode::RCtrl, &bound);
         assert!(keys.shift && keys.draw);
     }
 

@@ -4,6 +4,7 @@ use pop1mac::{
     font::Font,
     screen::{HEIGHT, VIEW, WIDTH},
 };
+use std::{cell::RefCell, rc::Rc};
 
 pub type Rgb = [u8; 3];
 
@@ -95,25 +96,143 @@ pub fn mix(colour: Rgb, other: Rgb, amount: f32) -> Rgb {
     })
 }
 
-pub struct Canvas<'a> {
-    pixels: &'a mut [u8],
-    pub font: &'a Font,
-    /// Rows from the top of the strike to the top of the capitals.
-    cap: i32,
+/// A picture kept at its own size, such as a saved game's room or a
+/// screenshot, to show smaller than it is.
+#[derive(Clone)]
+pub struct Photo {
+    pub width: usize,
+    pub height: usize,
+    pub rgb: Rc<[u8]>,
+    /// Reduced copies already made, by size.
+    reductions: Rc<RefCell<Vec<Reduction>>>,
 }
 
-impl<'a> Canvas<'a> {
-    pub fn new(pixels: &'a mut [u8], font: &'a Font) -> Self {
-        let mut cap = i32::MAX;
-        font.ink("H", |_, y| cap = cap.min(y));
+/// A reduced copy of a photo: its width, height and pixels.
+type Reduction = (usize, usize, Rc<[u8]>);
+
+impl Photo {
+    pub fn new(width: usize, height: usize, rgb: Vec<u8>) -> Self {
+        debug_assert_eq!(rgb.len(), width * height * 3);
         Self {
-            pixels,
-            font,
-            cap: if cap == i32::MAX { 0 } else { cap },
+            width,
+            height,
+            rgb: rgb.into(),
+            reductions: Rc::default(),
         }
     }
 
+    /// `reduced`, kept for the next time the page is drawn.
+    fn reduced_kept(&self, width: usize, height: usize) -> Rc<[u8]> {
+        let mut kept = self.reductions.borrow_mut();
+        if let Some((_, _, rgb)) = kept.iter().find(|(w, h, _)| (*w, *h) == (width, height)) {
+            return rgb.clone();
+        }
+        let rgb: Rc<[u8]> = self.reduced(width, height).into();
+        if kept.len() >= 2 {
+            kept.remove(0);
+        }
+        kept.push((width, height, rgb.clone()));
+        rgb
+    }
+
+    /// The picture at `width` by `height`, each pixel the mean of the part
+    /// of the picture it covers.
+    pub fn reduced(&self, width: usize, height: usize) -> Vec<u8> {
+        let mut out = vec![0; width * height * 3];
+        if self.width == 0 || self.height == 0 {
+            return out;
+        }
+        for y in 0..height {
+            let (top, bottom) = (
+                y * self.height / height,
+                ((y + 1) * self.height / height).max(y * self.height / height + 1),
+            );
+            for x in 0..width {
+                let (left, right) = (
+                    x * self.width / width,
+                    ((x + 1) * self.width / width).max(x * self.width / width + 1),
+                );
+                let mut sum = [0u32; 3];
+                for sy in top..bottom.min(self.height) {
+                    for sx in left..right.min(self.width) {
+                        let at = (sy * self.width + sx) * 3;
+                        for c in 0..3 {
+                            sum[c] += u32::from(self.rgb[at + c]);
+                        }
+                    }
+                }
+                let count = ((bottom.min(self.height) - top) * (right.min(self.width) - left))
+                    .max(1) as u32;
+                for c in 0..3 {
+                    out[(y * width + x) * 3 + c] = ((sum[c] + count / 2) / count) as u8;
+                }
+            }
+        }
+        out
+    }
+}
+
+/// A photo the window draws over the page at its own resolution.
+#[derive(Clone)]
+pub struct Overlay {
+    pub rect: Rect,
+    pub photo: Photo,
+}
+
+pub struct Canvas<'a> {
+    pixels: &'a mut [u8],
+    /// Photos to draw sharp over the finished page.
+    overlays: Vec<Overlay>,
+    /// The lettering of rows, values and buttons.
+    pub font: &'a Font,
+    /// The game's own lettering, for titles and headings.
+    pub title: &'a Font,
+    /// Rows from the top of each strike to the top of its capitals.
+    cap: i32,
+    title_cap: i32,
+}
+
+/// Rows from the top of a strike to the top of its capitals.
+fn cap_top(font: &Font) -> i32 {
+    let mut cap = i32::MAX;
+    font.ink("H", |_, y| cap = cap.min(y));
+    if cap == i32::MAX { 0 } else { cap }
+}
+
+impl<'a> Canvas<'a> {
+    pub fn new(pixels: &'a mut [u8], font: &'a Font, title: &'a Font) -> Self {
+        Self {
+            pixels,
+            overlays: Vec::new(),
+            font,
+            title,
+            cap: cap_top(font),
+            title_cap: cap_top(title),
+        }
+    }
+
+    /// Show `photo` inside `rect`: reduced on the page itself, and sharp
+    /// over it in the window unless something covers it later.
+    pub fn photo(&mut self, rect: Rect, photo: &Photo) {
+        // Both corners are inside the rectangle.
+        let width = (rect.right - rect.left + 1).max(1) as usize;
+        let height = (rect.bottom - rect.top + 1).max(1) as usize;
+        let small = photo.reduced_kept(width, height);
+        self.picture(rect.left, rect.top, width, &small);
+        self.overlays.push(Overlay {
+            rect,
+            photo: photo.clone(),
+        });
+    }
+
+    /// The photos to draw sharp over the page.
+    pub fn take_overlays(&mut self) -> Vec<Overlay> {
+        std::mem::take(&mut self.overlays)
+    }
+
     pub fn dim(&mut self, alpha: u8) {
+        // A veil over the whole page leaves every photo below it reduced.
+        self.overlays.clear();
         for pixel in self.pixels.as_chunks_mut::<3>().0 {
             *pixel = darken(*pixel, alpha);
         }
@@ -241,16 +360,40 @@ impl<'a> Canvas<'a> {
         align: Align,
         max_width: Option<i32>,
     ) -> i32 {
-        let natural = self.text_width(text).max(1);
+        self.letters(false, text, x, y, colour, align, max_width)
+    }
+
+    /// A title or heading in the game's own lettering.
+    pub fn heading(&mut self, text: &str, x: i32, y: i32, colour: Rgb, align: Align) -> i32 {
+        self.letters(true, text, x, y, colour, align, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn letters(
+        &mut self,
+        title: bool,
+        text: &str,
+        x: i32,
+        y: i32,
+        colour: Rgb,
+        align: Align,
+        max_width: Option<i32>,
+    ) -> i32 {
+        let (font, cap) = if title {
+            (self.title, self.title_cap)
+        } else {
+            (self.font, self.cap)
+        };
+        let natural = i32::from(font.width(text)).max(1);
         let width = max_width.map_or(natural, |most| natural.min(most.max(1)));
         let left = match align {
             Align::Left => x,
             Align::Centre => x - width / 2,
             Align::Right => x - width,
         };
-        let top = y - self.cap;
+        let top = y - cap;
         let mut ink = Vec::new();
-        self.font.ink(text, |gx, gy| ink.push((gx, gy)));
+        font.ink(text, |gx, gy| ink.push((gx, gy)));
         if width == natural {
             for (gx, gy) in ink {
                 self.point(left + gx, top + gy, colour);
@@ -276,18 +419,14 @@ impl<'a> Canvas<'a> {
         left + width
     }
 
-    /// Lettering whose ink is centred on `y`.
+    /// Lettering whose capitals are centred on `y`.
     pub fn text_middle(&mut self, text: &str, x: i32, y: i32, colour: Rgb, max_width: i32) {
-        let (mut top, mut bottom) = (i32::MAX, i32::MIN);
-        self.font.ink(text, |_, gy| {
-            top = top.min(gy);
-            bottom = bottom.max(gy);
-        });
-        if top > bottom {
+        let mut bottom = i32::MIN;
+        self.font.ink("H", |_, gy| bottom = bottom.max(gy));
+        if bottom == i32::MIN {
             return;
         }
-        let ink_middle = (top + bottom) / 2;
-        let caps = y - (ink_middle - self.cap);
+        let caps = y - (bottom - self.cap) / 2;
         self.text(text, x, caps, colour, Align::Centre, Some(max_width));
     }
 

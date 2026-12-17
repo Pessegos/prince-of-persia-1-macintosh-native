@@ -85,8 +85,27 @@ pub fn next_screenshot<'a>(existing: impl IntoIterator<Item = &'a str>) -> Strin
     format!("Prince of Persia {}.png", last + 1)
 }
 
-/// Save the 640 x 400 picture as a PNG and return its file name.
-pub fn save_screenshot(folder: &Path, rgb: &mut [u8]) -> Result<String, String> {
+/// The 640 x 400 picture `scale` times larger, each pixel a square.
+pub fn enlarged(rgb: &[u8], scale: usize) -> Vec<u8> {
+    let scale = scale.max(1);
+    let mut out = Vec::with_capacity(rgb.len() * scale * scale);
+    for line in rgb.as_chunks::<{ WIDTH * 3 }>().0 {
+        let mut wide = Vec::with_capacity(line.len() * scale);
+        for pixel in line.as_chunks::<3>().0 {
+            for _ in 0..scale {
+                wide.extend_from_slice(pixel);
+            }
+        }
+        for _ in 0..scale {
+            out.extend_from_slice(&wide);
+        }
+    }
+    out
+}
+
+/// Save the 640 x 400 picture as a PNG, `scale` times larger, and return
+/// its file name.
+pub fn save_screenshot(folder: &Path, rgb: &[u8], scale: usize) -> Result<String, String> {
     use sdl3::sys::{pixels::SDL_PIXELFORMAT_RGB24, surface};
     std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
     let names: Vec<String> = std::fs::read_dir(folder)
@@ -97,21 +116,24 @@ pub fn save_screenshot(folder: &Path, rgb: &mut [u8]) -> Result<String, String> 
     let path = folder.join(&name);
     let c_path =
         std::ffi::CString::new(path.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
-    // SAFETY: the surface borrows `rgb`, which outlives it, and is
+    let scale = scale.clamp(1, 4);
+    let mut picture = enlarged(rgb, scale);
+    let (width, height) = ((WIDTH * scale) as i32, (HEIGHT * scale) as i32);
+    // SAFETY: the surface borrows `picture`, which outlives it, and is
     // destroyed before returning.
     let saved = unsafe {
-        let picture = surface::SDL_CreateSurfaceFrom(
-            WIDTH as i32,
-            HEIGHT as i32,
+        let surface = surface::SDL_CreateSurfaceFrom(
+            width,
+            height,
             SDL_PIXELFORMAT_RGB24,
-            rgb.as_mut_ptr().cast(),
-            WIDTH as i32 * 3,
+            picture.as_mut_ptr().cast(),
+            width * 3,
         );
-        if picture.is_null() {
+        if surface.is_null() {
             false
         } else {
-            let saved = surface::SDL_SavePNG(picture, c_path.as_ptr());
-            surface::SDL_DestroySurface(picture);
+            let saved = surface::SDL_SavePNG(surface, c_path.as_ptr());
+            surface::SDL_DestroySurface(surface);
             saved
         }
     };
@@ -119,6 +141,40 @@ pub fn save_screenshot(folder: &Path, rgb: &mut [u8]) -> Result<String, String> 
         Ok(name)
     } else {
         Err(format!("{}: {}", path.display(), sdl3::get_error()))
+    }
+}
+
+/// A PNG file as RGB, with its width and height. Pictures larger than a
+/// 4x screenshot are left out.
+pub fn load_png(path: &Path) -> Option<(usize, usize, Vec<u8>)> {
+    use sdl3::sys::{pixels::SDL_PIXELFORMAT_RGB24, surface};
+    let c_path = std::ffi::CString::new(path.to_string_lossy().as_bytes()).ok()?;
+    // SAFETY: each surface is checked before use and destroyed once read.
+    unsafe {
+        let loaded = surface::SDL_LoadPNG(c_path.as_ptr());
+        if loaded.is_null() {
+            return None;
+        }
+        let rgb = surface::SDL_ConvertSurface(loaded, SDL_PIXELFORMAT_RGB24);
+        surface::SDL_DestroySurface(loaded);
+        if rgb.is_null() {
+            return None;
+        }
+        let (width, height, pitch) = ((*rgb).w, (*rgb).h, (*rgb).pitch);
+        let fits =
+            (1..=WIDTH as i32 * 4).contains(&width) && (1..=HEIGHT as i32 * 4).contains(&height);
+        let mut out = None;
+        if fits && !(*rgb).pixels.is_null() {
+            let (width, height, pitch) = (width as usize, height as usize, pitch as usize);
+            let bytes = std::slice::from_raw_parts((*rgb).pixels.cast::<u8>(), pitch * height);
+            let mut pixels = Vec::with_capacity(width * height * 3);
+            for row in bytes.chunks_exact(pitch) {
+                pixels.extend_from_slice(&row[..width * 3]);
+            }
+            out = Some((width, height, pixels));
+        }
+        surface::SDL_DestroySurface(rgb);
+        out
     }
 }
 

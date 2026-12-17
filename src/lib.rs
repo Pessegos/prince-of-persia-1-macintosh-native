@@ -11,6 +11,7 @@ pub mod font;
 pub mod game;
 pub mod graphics;
 pub mod hfs;
+pub mod lettering;
 pub mod level;
 pub mod map;
 pub mod mixer;

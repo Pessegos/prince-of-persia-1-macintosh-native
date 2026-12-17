@@ -11,7 +11,7 @@ use crate::{
 };
 use std::collections::VecDeque;
 
-/// Levels offered on the map. Level 15 is the manual challenge.
+/// Levels offered on the map. Level 15 is the copy protection.
 pub const LEVELS: std::ops::RangeInclusive<u8> = 1..=14;
 /// A room picture is 640 by 384. The top six lines repeat the floor of
 /// the room above, so rooms stacked in a column overlap by that much.

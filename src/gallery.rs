@@ -1,0 +1,782 @@
+//! The F2 page: the screenshots in their folder, as the PoP2 port shows
+//! them, with the size and the menus that F8 captures.
+use crate::{
+    host,
+    menu::Command,
+    saves,
+    ui::{self, Align, Canvas, Photo, Rect},
+};
+use pop1mac::screen::{HEIGHT, WIDTH};
+use sdl3::keyboard::Keycode;
+use std::{
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+pub struct Shot {
+    pub path: PathBuf,
+    pub name: String,
+    date: String,
+    bytes: u64,
+    modified: SystemTime,
+    /// The picture, read while it is on the page.
+    photo: Option<Photo>,
+    /// The picture could not be read.
+    broken: bool,
+}
+
+/// Every PNG in the folder, the newest first.
+pub fn list(folder: &Path) -> Vec<Shot> {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    let mut shots: Vec<Shot> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let meta = entry.metadata().ok()?;
+            let path = entry.path();
+            let name = path.file_name()?.to_string_lossy().into_owned();
+            let png = path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+            if !meta.is_file() || !png || name.starts_with('.') {
+                return None;
+            }
+            let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+            Some(Shot {
+                path,
+                name,
+                date: short_date(&saves::date(modified)),
+                bytes: meta.len(),
+                modified,
+                photo: None,
+                broken: false,
+            })
+        })
+        .collect();
+    shots.sort_by(|a, b| {
+        b.modified
+            .cmp(&a.modified)
+            .then_with(|| b.name.to_lowercase().cmp(&a.name.to_lowercase()))
+    });
+    shots
+}
+
+/// "17 Dec 2026  02:57" without the year, as the PoP2 port labels pictures.
+fn short_date(date: &str) -> String {
+    let parts: Vec<&str> = date.split_whitespace().collect();
+    match parts.as_slice() {
+        [day, month, _year, time] => format!("{day} {month} {time}"),
+        _ => date.to_string(),
+    }
+}
+
+pub enum Reply {
+    None,
+    Back,
+    Command(Command),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Focus {
+    Size(usize),
+    Menus,
+    Refresh,
+    Grid,
+    Button(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Button {
+    Back,
+    Delete,
+    Open,
+    Folder,
+    Capture,
+}
+
+const BUTTONS: [Button; 5] = [
+    Button::Back,
+    Button::Delete,
+    Button::Open,
+    Button::Folder,
+    Button::Capture,
+];
+
+/// The page fills the room above the strip where the game shows its time.
+const PANEL: Rect = Rect::new(16, 8, 623, 375);
+const REFRESH: Rect = Rect::new(503, 16, 603, 38);
+const SIZES: [Rect; 4] = [
+    Rect::new(84, 46, 122, 68),
+    Rect::new(128, 46, 166, 68),
+    Rect::new(172, 46, 210, 68),
+    Rect::new(216, 46, 254, 68),
+];
+const MENUS: Rect = Rect::new(463, 46, 603, 68);
+const GRID_LEFT: i32 = 36;
+const GRID_TOP: i32 = 94;
+const COLUMNS: usize = 2;
+const ROWS: usize = 3;
+const CELL: i32 = 104;
+const ROW_HEIGHT: i32 = 80;
+const THUMB: (i32, i32) = (96, 60);
+const PREVIEW: Rect = Rect::new(262, 94, 603, 307);
+const DIALOG: Rect = Rect::centred(400, 166);
+
+pub struct Gallery {
+    folder: PathBuf,
+    shots: Vec<Shot>,
+    selected: usize,
+    /// The first row shown.
+    scroll: usize,
+    focus: Focus,
+    /// F8 saves pictures this many times the game's size.
+    pub scale: usize,
+    /// F8 keeps the menus and notices in the picture.
+    pub with_menus: bool,
+    confirm: bool,
+    dialog_focus: usize,
+    status: String,
+    error: bool,
+    back: &'static str,
+}
+
+impl Gallery {
+    pub fn new(folder: PathBuf, scale: usize, with_menus: bool, back_to_menu: bool) -> Self {
+        let mut gallery = Self {
+            shots: list(&folder),
+            folder,
+            selected: 0,
+            scroll: 0,
+            focus: Focus::Grid,
+            scale: scale.clamp(1, 4),
+            with_menus,
+            confirm: false,
+            dialog_focus: 1,
+            status: String::new(),
+            error: false,
+            back: if back_to_menu { "Back" } else { "Close" },
+        };
+        if gallery.shots.is_empty() {
+            gallery.focus = Focus::Button(BUTTONS.len() - 1);
+        }
+        gallery.settle();
+        gallery
+    }
+
+    /// The folder read again, choosing `select` if it is there.
+    pub fn refresh(&mut self, folder: Option<PathBuf>, select: Option<&str>, status: &str) {
+        if let Some(folder) = folder {
+            self.folder = folder;
+            self.selected = 0;
+            self.scroll = 0;
+        }
+        let previous = self.shot().map(|s| s.path.clone());
+        self.shots = list(&self.folder);
+        self.selected = select
+            .and_then(|name| self.shots.iter().position(|s| s.name == name))
+            .or_else(|| previous.and_then(|path| self.shots.iter().position(|s| s.path == path)))
+            .unwrap_or(self.selected.min(self.shots.len().saturating_sub(1)));
+        self.status = status.into();
+        self.error = false;
+        self.confirm = false;
+        if self.shots.is_empty() && self.focus == Focus::Grid {
+            self.focus = Focus::Button(BUTTONS.len() - 1);
+        }
+        self.settle();
+    }
+
+    /// Say something went wrong.
+    pub fn fail(&mut self, message: &str) {
+        self.status = message.into();
+        self.error = true;
+    }
+
+    fn shot(&self) -> Option<&Shot> {
+        self.shots.get(self.selected)
+    }
+
+    fn rows(&self) -> usize {
+        self.shots.len().div_ceil(COLUMNS)
+    }
+
+    /// Keep the chosen picture in sight and read the pictures on the page.
+    fn settle(&mut self) {
+        let row = self.selected / COLUMNS;
+        if row < self.scroll {
+            self.scroll = row;
+        } else if row >= self.scroll + ROWS {
+            self.scroll = row + 1 - ROWS;
+        }
+        self.scroll = self.scroll.min(self.rows().saturating_sub(ROWS));
+        self.read_shown();
+    }
+
+    /// Read the pictures shown and let the others go.
+    fn read_shown(&mut self) {
+        let first = self.scroll * COLUMNS;
+        let shown = first..first + ROWS * COLUMNS;
+        let selected = self.selected;
+        for (i, shot) in self.shots.iter_mut().enumerate() {
+            if shown.contains(&i) || i == selected {
+                if shot.photo.is_none() && !shot.broken {
+                    match host::load_png(&shot.path) {
+                        Some((w, h, rgb)) => shot.photo = Some(Photo::new(w, h, rgb)),
+                        None => shot.broken = true,
+                    }
+                }
+            } else {
+                shot.photo = None;
+            }
+        }
+    }
+
+    pub fn wheel(&mut self, steps: i32) {
+        let most = self.rows().saturating_sub(ROWS) as i32;
+        self.scroll = (self.scroll as i32 - steps).clamp(0, most) as usize;
+        self.read_shown();
+    }
+
+    fn enabled(&self, button: Button) -> bool {
+        button != Button::Delete || self.shot().is_some()
+    }
+
+    fn label(&self, button: Button) -> &'static str {
+        match button {
+            Button::Back => self.back,
+            Button::Delete => "Delete",
+            Button::Open => "Open folder",
+            Button::Folder => "Change folder",
+            Button::Capture => "Capture PNG",
+        }
+    }
+
+    fn button_rects() -> [Rect; 5] {
+        let (top, bottom) = (PANEL.bottom - 42, PANEL.bottom - 12);
+        let width = 106;
+        std::array::from_fn(|i| {
+            let left = 36 + i as i32 * (width + 9);
+            Rect::new(left, top, left + width, bottom)
+        })
+    }
+
+    fn press(&mut self, button: Button) -> Reply {
+        if !self.enabled(button) {
+            return Reply::None;
+        }
+        match button {
+            Button::Back => Reply::Back,
+            Button::Delete => {
+                self.confirm = true;
+                self.dialog_focus = 1;
+                Reply::None
+            }
+            Button::Open => Reply::Command(Command::Screenshots),
+            Button::Folder => Reply::Command(Command::ShotFolder),
+            Button::Capture => Reply::Command(Command::Capture),
+        }
+    }
+
+    fn set_scale(&mut self, scale: usize) -> Reply {
+        self.scale = scale;
+        Reply::Command(Command::ShotSettings(self.scale, self.with_menus))
+    }
+
+    fn toggle_menus(&mut self) -> Reply {
+        self.with_menus = !self.with_menus;
+        Reply::Command(Command::ShotSettings(self.scale, self.with_menus))
+    }
+
+    fn delete(&mut self) -> Reply {
+        self.confirm = false;
+        let Some(shot) = self.shot() else {
+            return Reply::None;
+        };
+        let name = shot.name.clone();
+        match std::fs::remove_file(&shot.path) {
+            Ok(()) => {
+                self.shots.remove(self.selected);
+                self.selected = self.selected.min(self.shots.len().saturating_sub(1));
+                self.status = format!("Deleted {name}");
+                self.error = false;
+                if self.shots.is_empty() && self.focus == Focus::Grid {
+                    self.focus = Focus::Button(BUTTONS.len() - 1);
+                }
+                self.settle();
+            }
+            Err(e) => self.fail(&format!("{name}: {e}")),
+        }
+        Reply::None
+    }
+
+    fn activate(&mut self) -> Reply {
+        match self.focus {
+            Focus::Size(i) => self.set_scale(i + 1),
+            Focus::Menus => self.toggle_menus(),
+            Focus::Refresh => {
+                self.refresh(None, None, "");
+                Reply::None
+            }
+            Focus::Grid => Reply::None,
+            Focus::Button(i) => self.press(BUTTONS[i]),
+        }
+    }
+
+    pub fn key(&mut self, key: Keycode, shift: bool) -> Reply {
+        if self.confirm {
+            match key {
+                Keycode::Escape => self.confirm = false,
+                Keycode::Left => self.dialog_focus = 0,
+                Keycode::Right => self.dialog_focus = 1,
+                Keycode::Tab | Keycode::Up | Keycode::Down => {
+                    self.dialog_focus = 1 - self.dialog_focus;
+                }
+                Keycode::Return | Keycode::KpEnter | Keycode::Space => {
+                    if self.dialog_focus == 1 {
+                        return self.delete();
+                    }
+                    self.confirm = false;
+                }
+                _ => (),
+            }
+            return Reply::None;
+        }
+        let last = self.shots.len().saturating_sub(1);
+        let header = |gallery: &Self| Focus::Size(gallery.scale - 1);
+        match key {
+            Keycode::Escape => return Reply::Back,
+            Keycode::Delete if self.shot().is_some() => return self.press(Button::Delete),
+            Keycode::Return | Keycode::KpEnter | Keycode::Space => return self.activate(),
+            Keycode::F5 => self.refresh(None, None, ""),
+            Keycode::Tab => {
+                let order = |f: Focus| match f {
+                    Focus::Size(_) | Focus::Menus | Focus::Refresh => 0,
+                    Focus::Grid => 1,
+                    Focus::Button(_) => 2,
+                };
+                let next = (order(self.focus) + if shift { 2 } else { 1 }) % 3;
+                self.focus = match next {
+                    0 => header(self),
+                    1 if !self.shots.is_empty() => Focus::Grid,
+                    _ => Focus::Button(BUTTONS.len() - 1),
+                };
+            }
+            Keycode::Up => match self.focus {
+                Focus::Grid if self.selected < COLUMNS => self.focus = header(self),
+                Focus::Grid => self.selected -= COLUMNS,
+                Focus::Button(_) if !self.shots.is_empty() => self.focus = Focus::Grid,
+                Focus::Button(_) => self.focus = header(self),
+                Focus::Refresh => (),
+                Focus::Size(_) | Focus::Menus => self.focus = Focus::Refresh,
+            },
+            Keycode::Down => match self.focus {
+                Focus::Refresh => self.focus = header(self),
+                Focus::Size(_) | Focus::Menus if !self.shots.is_empty() => self.focus = Focus::Grid,
+                Focus::Size(_) | Focus::Menus => self.focus = Focus::Button(BUTTONS.len() - 1),
+                Focus::Grid if self.selected + COLUMNS <= last => self.selected += COLUMNS,
+                Focus::Grid if self.selected / COLUMNS + 1 < self.rows() => self.selected = last,
+                Focus::Grid => self.focus = Focus::Button(BUTTONS.len() - 1),
+                Focus::Button(_) => (),
+            },
+            Keycode::Left | Keycode::Right => {
+                let right = key == Keycode::Right;
+                self.focus = match self.focus {
+                    Focus::Size(i) if right && i == 3 => Focus::Menus,
+                    Focus::Size(i) if right => Focus::Size(i + 1),
+                    Focus::Size(i) => Focus::Size(i.saturating_sub(1)),
+                    Focus::Menus if !right => Focus::Size(3),
+                    Focus::Grid => {
+                        if right {
+                            self.selected = (self.selected + 1).min(last);
+                        } else {
+                            self.selected = self.selected.saturating_sub(1);
+                        }
+                        Focus::Grid
+                    }
+                    Focus::Button(i) if right => Focus::Button((i + 1).min(BUTTONS.len() - 1)),
+                    Focus::Button(i) => Focus::Button(i.saturating_sub(1)),
+                    other => other,
+                };
+            }
+            Keycode::Home if self.focus == Focus::Grid => self.selected = 0,
+            Keycode::End if self.focus == Focus::Grid => self.selected = last,
+            Keycode::PageUp => self.selected = self.selected.saturating_sub(ROWS * COLUMNS),
+            Keycode::PageDown => self.selected = (self.selected + ROWS * COLUMNS).min(last),
+            _ => (),
+        }
+        self.settle();
+        Reply::None
+    }
+
+    fn cell(&self, index: usize) -> Option<Rect> {
+        let row = (index / COLUMNS)
+            .checked_sub(self.scroll)
+            .filter(|&r| r < ROWS)?;
+        let left = GRID_LEFT + (index % COLUMNS) as i32 * CELL;
+        let top = GRID_TOP + row as i32 * ROW_HEIGHT;
+        Some(Rect::new(left, top, left + THUMB.0 + 1, top + THUMB.1 + 1))
+    }
+
+    fn dialog_buttons() -> [Rect; 2] {
+        let (top, bottom) = (DIALOG.top + 120, DIALOG.top + 150);
+        let middle = (DIALOG.left + DIALOG.right) / 2;
+        [
+            Rect::new(DIALOG.left + 24, top, middle - 6, bottom),
+            Rect::new(middle + 6, top, DIALOG.right - 24, bottom),
+        ]
+    }
+
+    pub fn pointer(&mut self, x: i32, y: i32, click: bool) -> Reply {
+        if self.confirm {
+            if let Some(i) = Self::dialog_buttons().iter().position(|r| r.contains(x, y)) {
+                self.dialog_focus = i;
+                if click {
+                    if i == 1 {
+                        return self.delete();
+                    }
+                    self.confirm = false;
+                }
+            }
+            return Reply::None;
+        }
+        if !click {
+            if let Some(i) = Self::button_rects().iter().position(|r| r.contains(x, y)) {
+                self.focus = Focus::Button(i);
+            }
+            return Reply::None;
+        }
+        if let Some(i) = SIZES.iter().position(|r| r.contains(x, y)) {
+            self.focus = Focus::Size(i);
+            return self.set_scale(i + 1);
+        }
+        if MENUS.contains(x, y) {
+            self.focus = Focus::Menus;
+            return self.toggle_menus();
+        }
+        if REFRESH.contains(x, y) {
+            self.focus = Focus::Refresh;
+            self.refresh(None, None, "");
+            return Reply::None;
+        }
+        if let Some(index) = (self.scroll * COLUMNS..self.shots.len())
+            .find(|&i| self.cell(i).is_some_and(|r| r.contains(x, y)))
+        {
+            self.selected = index;
+            self.focus = Focus::Grid;
+            self.settle();
+            return Reply::None;
+        }
+        if let Some(i) = Self::button_rects().iter().position(|r| r.contains(x, y)) {
+            self.focus = Focus::Button(i);
+            return self.press(BUTTONS[i]);
+        }
+        Reply::None
+    }
+
+    fn lit(&self, focus: Focus) -> bool {
+        self.focus == focus && !self.confirm
+    }
+
+    pub fn render(&self, canvas: &mut Canvas<'_>) {
+        canvas.panel(PANEL);
+        canvas.heading("Screenshots", 36, 22, ui::ACCENT, Align::Left);
+        let count = match self.shots.len() {
+            1 => "1 PNG".to_string(),
+            n => format!("{n} PNG"),
+        };
+        canvas.text(&count, REFRESH.left - 12, 22, ui::MUTED, Align::Right, None);
+        canvas.button(REFRESH, "Refresh", self.lit(Focus::Refresh));
+        canvas.text("Size", 36, 52, ui::MUTED, Align::Left, None);
+        for (i, rect) in SIZES.into_iter().enumerate() {
+            let chosen = self.scale == i + 1;
+            let lit = self.lit(Focus::Size(i));
+            canvas.rectangle(
+                rect,
+                if chosen { ui::ACTIVE_FILL } else { ui::ROW },
+                if lit {
+                    ui::ACCENT
+                } else if chosen {
+                    ui::ACTIVE
+                } else {
+                    ui::ROW_EDGE
+                },
+            );
+            let (x, y) = rect.middle();
+            canvas.text_middle(&format!("{}x", i + 1), x, y, ui::TEXT, rect.width() - 6);
+        }
+        let size = format!("{} x {}", WIDTH * self.scale, HEIGHT * self.scale);
+        canvas.text(&size, SIZES[3].right + 14, 52, ui::MUTED, Align::Left, None);
+        canvas.rectangle(
+            MENUS,
+            if self.lit(Focus::Menus) {
+                ui::SELECTED
+            } else {
+                ui::ROW
+            },
+            if self.lit(Focus::Menus) {
+                ui::ACCENT
+            } else {
+                ui::ROW_EDGE
+            },
+        );
+        canvas.check(MENUS.left + 10, MENUS.top + 6, self.with_menus);
+        canvas.text(
+            "With menus",
+            MENUS.left + 28,
+            52,
+            ui::TEXT,
+            Align::Left,
+            None,
+        );
+        let path = self.folder.to_string_lossy().replace('\\', "/");
+        canvas.text(&path, 36, 76, ui::MUTED, Align::Left, Some(567));
+
+        let first = self.scroll * COLUMNS;
+        for index in first..(first + ROWS * COLUMNS).min(self.shots.len()) {
+            let Some(rect) = self.cell(index) else {
+                continue;
+            };
+            let shot = &self.shots[index];
+            let chosen = index == self.selected;
+            let edge = if chosen && self.lit(Focus::Grid) {
+                ui::ACCENT
+            } else if chosen {
+                ui::ACTIVE
+            } else {
+                ui::ROW_EDGE
+            };
+            canvas.rectangle(rect, ui::WELL, edge);
+            let inside = Rect::new(rect.left + 1, rect.top + 1, rect.right - 1, rect.bottom - 1);
+            self.picture(canvas, shot, inside);
+            let colour = if chosen { ui::ACTIVE } else { ui::MUTED };
+            canvas.text(
+                &shot.date,
+                rect.left,
+                rect.bottom + 4,
+                colour,
+                Align::Left,
+                Some(CELL - 6),
+            );
+        }
+        if self.shots.is_empty() {
+            canvas.text(
+                "No screenshots yet",
+                GRID_LEFT + CELL,
+                GRID_TOP + 60,
+                ui::MUTED,
+                Align::Centre,
+                None,
+            );
+            canvas.text(
+                "Take one with F8",
+                GRID_LEFT + CELL,
+                GRID_TOP + 82,
+                ui::MUTED,
+                Align::Centre,
+                None,
+            );
+        }
+        // The scroll bar beside the pictures.
+        let rows = self.rows();
+        if rows > ROWS {
+            let track = Rect::new(
+                GRID_LEFT + CELL * 2,
+                GRID_TOP,
+                GRID_LEFT + CELL * 2 + 3,
+                GRID_TOP + ROWS as i32 * ROW_HEIGHT - 14,
+            );
+            canvas.fill(track, ui::RULE);
+            let length = track.bottom - track.top;
+            let thumb = (length * ROWS as i32 / rows as i32).max(10);
+            let top = track.top + (length - thumb) * self.scroll as i32 / (rows - ROWS) as i32;
+            canvas.fill(
+                Rect::new(track.left, top, track.right, top + thumb),
+                ui::MUTED,
+            );
+        }
+
+        canvas.rectangle(PREVIEW, ui::WELL, ui::ROW_EDGE);
+        if let Some(shot) = self.shot() {
+            let inside = Rect::new(
+                PREVIEW.left + 1,
+                PREVIEW.top + 1,
+                PREVIEW.right - 1,
+                PREVIEW.bottom - 1,
+            );
+            self.picture(canvas, shot, inside);
+            let y = PREVIEW.bottom + 6;
+            let kb = shot.bytes.div_ceil(1024);
+            let details = match &shot.photo {
+                Some(photo) => format!("{} x {}   {kb} KB", photo.width, photo.height),
+                None => format!("{kb} KB"),
+            };
+            let room = canvas.text_width(&details) + 12;
+            canvas.text(
+                &shot.name,
+                PREVIEW.left,
+                y,
+                ui::ACCENT,
+                Align::Left,
+                Some(PREVIEW.right - PREVIEW.left - room),
+            );
+            canvas.text(&details, PREVIEW.right, y, ui::MUTED, Align::Right, None);
+        }
+        if !self.status.is_empty() {
+            let colour = if self.error { ui::ERROR } else { ui::ACCENT };
+            canvas.text(
+                &self.status,
+                36,
+                PANEL.bottom - 62,
+                colour,
+                Align::Left,
+                Some(PREVIEW.left - 48),
+            );
+        }
+        for (i, (rect, button)) in Self::button_rects().into_iter().zip(BUTTONS).enumerate() {
+            let label = self.label(button);
+            canvas.button(rect, label, self.lit(Focus::Button(i)));
+            if !self.enabled(button) {
+                let (x, y) = rect.middle();
+                canvas.rectangle(rect, ui::ROW, ui::ROW_EDGE_SOFT);
+                canvas.text_middle(label, x, y, ui::MUTED, rect.width() - 12);
+            }
+        }
+        if self.confirm {
+            self.render_confirm(canvas);
+        }
+    }
+
+    /// A picture fitted inside `rect`, keeping its shape.
+    fn picture(&self, canvas: &mut Canvas<'_>, shot: &Shot, rect: Rect) {
+        let (width, height) = (rect.right - rect.left + 1, rect.bottom - rect.top + 1);
+        match &shot.photo {
+            Some(photo) => {
+                let (pw, ph) = (photo.width as i32, photo.height as i32);
+                let (w, h) = if pw * height > ph * width {
+                    (width, (ph * width / pw).max(1))
+                } else {
+                    ((pw * height / ph).max(1), height)
+                };
+                let left = rect.left + (width - w) / 2;
+                let top = rect.top + (height - h) / 2;
+                canvas.photo(Rect::new(left, top, left + w - 1, top + h - 1), photo);
+            }
+            None => {
+                let (x, y) = rect.middle();
+                let text = if shot.broken { "Unreadable" } else { "" };
+                canvas.text_middle(text, x, y, ui::ERROR, width - 8);
+            }
+        }
+    }
+
+    fn render_confirm(&self, canvas: &mut Canvas<'_>) {
+        canvas.dim(140);
+        canvas.panel(DIALOG);
+        let middle = (DIALOG.left + DIALOG.right) / 2;
+        canvas.heading(
+            "Delete screenshot?",
+            middle,
+            DIALOG.top + 20,
+            ui::ACCENT,
+            Align::Centre,
+        );
+        let name = self.shot().map_or("", |s| s.name.as_str());
+        canvas.text(
+            name,
+            middle,
+            DIALOG.top + 57,
+            ui::TEXT,
+            Align::Centre,
+            Some(352),
+        );
+        canvas.text(
+            "This cannot be undone.",
+            middle,
+            DIALOG.top + 79,
+            ui::MUTED,
+            Align::Centre,
+            Some(352),
+        );
+        for (i, (rect, label)) in Self::dialog_buttons()
+            .into_iter()
+            .zip(["Cancel", "Delete"])
+            .enumerate()
+        {
+            canvas.button(rect, label, i == self.dialog_focus);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn png(folder: &Path, name: &str) {
+        let rgb = vec![90u8; WIDTH * HEIGHT * 3];
+        let saved = host::save_screenshot(folder, &rgb, 1).unwrap();
+        std::fs::rename(folder.join(saved), folder.join(name)).unwrap();
+    }
+
+    #[test]
+    fn pictures_list_newest_first_and_read_only_when_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..9 {
+            png(dir.path(), &format!("Shot {i}.png"));
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        std::fs::write(dir.path().join("notes.txt"), "x").unwrap();
+        let mut gallery = Gallery::new(dir.path().to_path_buf(), 2, false, true);
+        assert_eq!(gallery.shots.len(), 9);
+        assert_eq!(gallery.shots[0].name, "Shot 8.png");
+        assert_eq!(short_date("17 Dec 2026  02:57"), "17 Dec 02:57");
+        let read = |g: &Gallery| g.shots.iter().filter(|s| s.photo.is_some()).count();
+        assert_eq!(read(&gallery), ROWS * COLUMNS);
+        let photo = gallery.shots[0].photo.as_ref().unwrap();
+        assert_eq!((photo.width, photo.height), (WIDTH, HEIGHT));
+        gallery.key(Keycode::End, false);
+        assert_eq!(gallery.selected, 8);
+        assert_eq!(gallery.scroll, 2);
+        assert!(gallery.shots[0].photo.is_none());
+        // Rows 2 to 4: pictures 4 to 8.
+        assert_eq!(read(&gallery), 5);
+    }
+
+    #[test]
+    fn delete_asks_first_and_size_changes_are_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        png(dir.path(), "One.png");
+        let mut gallery = Gallery::new(dir.path().to_path_buf(), 1, false, false);
+        assert!(matches!(gallery.key(Keycode::Delete, false), Reply::None));
+        assert!(gallery.confirm);
+        gallery.key(Keycode::Escape, false);
+        assert!(!gallery.confirm && dir.path().join("One.png").exists());
+        gallery.key(Keycode::Delete, false);
+        gallery.key(Keycode::Return, false);
+        assert!(!dir.path().join("One.png").exists());
+        assert!(gallery.shots.is_empty());
+        let reply = gallery.pointer(SIZES[2].left + 2, SIZES[2].top + 2, true);
+        assert!(matches!(
+            reply,
+            Reply::Command(Command::ShotSettings(3, false))
+        ));
+        let reply = gallery.pointer(MENUS.left + 2, MENUS.top + 2, true);
+        assert!(matches!(
+            reply,
+            Reply::Command(Command::ShotSettings(3, true))
+        ));
+        assert!(matches!(gallery.key(Keycode::Escape, false), Reply::Back));
+    }
+
+    #[test]
+    fn captures_are_whole_multiples_of_the_picture() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rgb = vec![0u8; WIDTH * HEIGHT * 3];
+        rgb[..3].copy_from_slice(&[200, 100, 50]);
+        let name = host::save_screenshot(dir.path(), &rgb, 3).unwrap();
+        let (w, h, read) = host::load_png(&dir.path().join(name)).unwrap();
+        assert_eq!((w, h), (WIDTH * 3, HEIGHT * 3));
+        assert_eq!(&read[..9], &[200, 100, 50, 200, 100, 50, 200, 100, 50]);
+        assert_eq!(&read[w * 3 * 2..w * 3 * 2 + 3], &[200, 100, 50]);
+        assert_eq!(&read[9..12], &[0, 0, 0]);
+    }
+}

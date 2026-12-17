@@ -130,7 +130,7 @@ const LEVEL_COLOURS: [[[u8; 3]; 15]; 3] = [
     ],
 ];
 
-/// Give a level the DOS 1.3 dungeon colours, if it has them. DOS also
+/// Give a level the DOS 1.3 and 1.4 dungeon colours, if it has them. DOS also
 /// recolours the final palace room, which the port leaves alone.
 pub fn level_colours(number: u8, palette: &mut Palette) {
     let scheme = match number {

@@ -3,7 +3,7 @@
 //! named after the save, so they still open in the original game.
 use crate::{
     menu::Command,
-    ui::{self, Align, Canvas, Rect},
+    ui::{self, Align, Canvas, Photo, Rect},
 };
 use pop1mac::{
     data::GameData,
@@ -28,8 +28,8 @@ pub struct Slot {
     pub save: Option<SaveGame>,
     pub date: String,
     modified: SystemTime,
-    /// The room the save starts in, at half size.
-    preview: Option<Vec<u8>>,
+    /// The room the save starts in, at full size.
+    preview: Option<Photo>,
 }
 
 pub fn folder(dir: &Path) -> PathBuf {
@@ -75,7 +75,7 @@ pub fn list(folder: &Path, data: &GameData) -> Vec<Slot> {
 }
 
 /// The room a save starts in, drawn as the game draws it, at half size.
-pub fn preview(data: &GameData, save: SaveGame) -> Option<Vec<u8>> {
+pub fn preview(data: &GameData, save: SaveGame) -> Option<Photo> {
     let mut session = Session::new(data, HighScores::default()).ok()?;
     session.challenge = false;
     session.open(data, save).ok()?;
@@ -83,19 +83,9 @@ pub fn preview(data: &GameData, save: SaveGame) -> Option<Vec<u8>> {
     session.render(data, &mut screen);
     let mut rgb = vec![0; WIDTH * pop1mac::screen::HEIGHT * 3];
     screen.rgb(&mut rgb);
-    let mut small = vec![0; PREVIEW_WIDTH * PREVIEW_HEIGHT * 3];
-    for y in 0..PREVIEW_HEIGHT {
-        for x in 0..PREVIEW_WIDTH {
-            for c in 0..3 {
-                let at = |dx: usize, dy: usize| {
-                    u32::from(rgb[((2 * y + dy) * WIDTH + 2 * x + dx) * 3 + c])
-                };
-                let sum = at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1);
-                small[(y * PREVIEW_WIDTH + x) * 3 + c] = ((sum + 2) / 4) as u8;
-            }
-        }
-    }
-    Some(small)
+    // The room without the strip below it.
+    rgb.truncate(WIDTH * VIEW.bottom as usize * 3);
+    Some(Photo::new(WIDTH, VIEW.bottom as usize, rgb))
 }
 
 /// A file name for a save's name: characters no system takes in a file
@@ -153,7 +143,7 @@ const MONTHS: [&str; 12] = [
 ];
 
 /// The day and time a save was written, in the computer's own time zone.
-fn date(time: SystemTime) -> String {
+pub fn date(time: SystemTime) -> String {
     let nanos = time
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos() as i64);
@@ -631,7 +621,7 @@ impl SaveBrowser {
 
     pub fn render(&self, canvas: &mut Canvas<'_>) {
         canvas.panel(PANEL);
-        canvas.text("Saved Games", 36, 20, ui::ACCENT, Align::Left, None);
+        canvas.heading("Saved Games", 36, 20, ui::ACCENT, Align::Left);
         let count = match self.slots.len() {
             1 => "1 save".to_string(),
             n => format!("{n} saves"),
@@ -757,8 +747,14 @@ impl SaveBrowser {
         }
         canvas.rectangle(PREVIEW, ui::WELL, ui::ROW_EDGE);
         if let Some(slot) = self.slot() {
-            if let Some(picture) = &slot.preview {
-                canvas.picture(PREVIEW.left + 1, PREVIEW.top + 1, PREVIEW_WIDTH, picture);
+            if let Some(photo) = &slot.preview {
+                let inside = Rect::new(
+                    PREVIEW.left + 1,
+                    PREVIEW.top + 1,
+                    PREVIEW.right - 1,
+                    PREVIEW.bottom - 1,
+                );
+                canvas.photo(inside, photo);
             }
             let y = PREVIEW.bottom + 8;
             canvas.text(&slot.date, PREVIEW.right, y, ui::MUTED, Align::Right, None);
@@ -822,14 +818,7 @@ impl SaveBrowser {
             Dialog::Delete => ("Delete save?", "Delete"),
             Dialog::Overwrite => ("Overwrite save?", "Overwrite"),
         };
-        canvas.text(
-            title,
-            middle,
-            DIALOG.top + 20,
-            ui::ACCENT,
-            Align::Centre,
-            None,
-        );
+        canvas.heading(title, middle, DIALOG.top + 20, ui::ACCENT, Align::Centre);
         match dialog {
             Dialog::Name { text, caret } => {
                 canvas.rectangle(FIELD, ui::ACTIVE_FIELD, ui::ACCENT);

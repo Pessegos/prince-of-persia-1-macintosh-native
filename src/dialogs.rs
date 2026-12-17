@@ -4,7 +4,10 @@ use crate::menu::Command;
 use pop1mac::{data::GameData, save::SaveGame, session::Session};
 use sdl3::{
     EventPump,
-    dialog::{DialogCallback, DialogError, DialogFileFilter, show_open_file_dialog},
+    dialog::{
+        DialogCallback, DialogError, DialogFileFilter, show_open_file_dialog,
+        show_open_folder_dialog,
+    },
     event::Event,
     messagebox::{MessageBoxFlag, show_simple_message_box},
     video::Window,
@@ -50,6 +53,32 @@ pub fn choose(window: &Window, pump: &mut EventPump) -> Result<Option<PathBuf>, 
         callback,
     )
     .map_err(|error| error.to_string())?;
+    wait(pump, &rx)
+}
+
+/// Ask for a folder, starting in `start`.
+pub fn choose_folder(
+    window: &Window,
+    pump: &mut EventPump,
+    start: &Path,
+) -> Result<Option<PathBuf>, String> {
+    let (tx, rx) = mpsc::channel();
+    let callback: DialogCallback = Box::new(move |files, _| {
+        let _ = tx.send(match files {
+            Ok(paths) => Ok(paths.into_iter().next()),
+            Err(DialogError::Canceled) => Ok(None),
+            Err(error) => Err(error.to_string()),
+        });
+    });
+    show_open_folder_dialog(Some(start), false, window, callback);
+    wait(pump, &rx)
+}
+
+/// The dialog's answer, or nothing if the window is closed meanwhile.
+fn wait(
+    pump: &mut EventPump,
+    rx: &mpsc::Receiver<Result<Option<PathBuf>, String>>,
+) -> Result<Option<PathBuf>, String> {
     loop {
         if let Some(Event::Quit { .. }) = pump.wait_event_timeout(Duration::from_millis(20)) {
             return Ok(None);

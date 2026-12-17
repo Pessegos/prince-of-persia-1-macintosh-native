@@ -31,9 +31,11 @@ const BLACK: [u8; 3] = [0, 0, 0];
 const NUMBER: [u8; 3] = [243, 230, 196];
 const NUMBER_OUTLINE: [u8; 4] = [10, 9, 8, 205];
 const NUMBERS_LABEL: &str = "Room numbers";
+const TOOLS_LABEL: &str = "< Tools";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Button {
+    Tools,
     Previous,
     Next,
     Numbers,
@@ -43,6 +45,8 @@ pub enum Button {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Action {
     Close,
+    /// Back to the Developer Tools page.
+    Tools,
     Teleport(u8, u8),
     /// Show another level.
     Level(u8),
@@ -182,7 +186,7 @@ impl DevMap {
             .find(|&room| self.room_rect(g, room).is_some_and(|r| inside(r, x, y)))
     }
 
-    fn buttons(&self, g: &Geometry, font: &Font) -> [(Button, FRect); 4] {
+    fn buttons(&self, g: &Geometry, font: &Font) -> [(Button, FRect); 5] {
         let u = g.unit;
         let t = g.text();
         let bar = g.bar();
@@ -194,7 +198,9 @@ impl DevMap {
         let resume = f32::from(font.width("Resume")) * t + 24.0 * u;
         let next = centre + title / 2.0 + 10.0 * u;
         let numbers = f32::from(font.width(NUMBERS_LABEL)) * t + 30.0 * u;
+        let tools = f32::from(font.width(TOOLS_LABEL)) * t + 18.0 * u;
         [
+            (Button::Tools, FRect::new(MARGIN * u, top, tools, height)),
             (
                 Button::Previous,
                 FRect::new(centre - title / 2.0 - 10.0 * u - arrow, top, arrow, height),
@@ -224,7 +230,7 @@ impl DevMap {
         match button {
             Button::Previous => self.level > *LEVELS.start(),
             Button::Next => self.level < *LEVELS.end(),
-            Button::Numbers | Button::Resume => true,
+            Button::Tools | Button::Numbers | Button::Resume => true,
         }
     }
 
@@ -263,6 +269,7 @@ impl DevMap {
                 Some(Action::Numbers)
             }
             Button::Resume => Some(Action::Close),
+            Button::Tools => Some(Action::Tools),
         }
     }
 
@@ -273,7 +280,8 @@ impl DevMap {
 
     pub fn key(&mut self, key: Keycode) -> Option<Action> {
         let step = match key {
-            Keycode::Escape | Keycode::F3 => return Some(Action::Close),
+            Keycode::F3 => return Some(Action::Close),
+            Keycode::Escape | Keycode::Backspace => return Some(Action::Tools),
             Keycode::N => {
                 self.numbers = !self.numbers;
                 return Some(Action::Numbers);
@@ -702,6 +710,7 @@ impl<'a> Painter<'a> {
         )?;
         for (button, rect) in view.buttons(g, font) {
             let label = match button {
+                Button::Tools => TOOLS_LABEL,
                 Button::Previous => "<",
                 Button::Next => ">",
                 Button::Numbers => NUMBERS_LABEL,
@@ -855,7 +864,7 @@ mod tests {
     }
 
     #[test]
-    fn the_bar_buttons_change_level_and_resume() {
+    fn the_bar_buttons_go_back_change_level_and_resume() {
         let font = Font::default();
         let output = (1280, 800);
         for (level, previous, next) in [(1, false, true), (7, true, true), (14, true, false)] {
@@ -866,19 +875,20 @@ mod tests {
                 let (x, y) = centre(buttons[i].1);
                 view.pointer(&font, output, x, y, true)
             };
+            assert_eq!(click(&mut view, 0), Some(Action::Tools));
             assert_eq!(
-                click(&mut view, 0),
+                click(&mut view, 1),
                 previous.then_some(Action::Level(level - 1))
             );
             assert_eq!(
-                click(&mut view, 1),
+                click(&mut view, 2),
                 next.then_some(Action::Level(level + 1))
             );
-            assert_eq!(click(&mut view, 2), Some(Action::Numbers));
+            assert_eq!(click(&mut view, 3), Some(Action::Numbers));
             assert!(view.numbers);
-            assert_eq!(click(&mut view, 2), Some(Action::Numbers));
+            assert_eq!(click(&mut view, 3), Some(Action::Numbers));
             assert!(!view.numbers);
-            assert_eq!(click(&mut view, 3), Some(Action::Close));
+            assert_eq!(click(&mut view, 4), Some(Action::Close));
             // The controls do not overlap one another.
             for (i, (_, a)) in buttons.iter().enumerate() {
                 for (_, b) in &buttons[i + 1..] {
@@ -914,7 +924,7 @@ mod tests {
         assert_eq!(view.key(Keycode::N), Some(Action::Numbers));
         assert!(view.numbers);
         assert_eq!(view.key(Keycode::F3), Some(Action::Close));
-        assert_eq!(view.key(Keycode::Escape), Some(Action::Close));
+        assert_eq!(view.key(Keycode::Escape), Some(Action::Tools));
         assert_eq!(sample(1).key(Keycode::Comma), None);
         assert_eq!(sample(14).key(Keycode::PageDown), None);
     }
