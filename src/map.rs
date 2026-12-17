@@ -5,7 +5,7 @@
 use crate::{
     data::GameData,
     game::Game,
-    level::{Level, ROOMS},
+    level::{Level, Position, ROOMS, Tile},
     screen::{Screen, WIDTH},
     timing::Clock,
 };
@@ -17,11 +17,35 @@ use std::collections::VecDeque;
 pub const PAGES: [u8; 13] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14];
 /// Level 12 ends in its room 23, which is room 23 of level 13.
 const JOIN: (u8, u8) = (12, 23);
-/// Rooms left off the map: level 13's room 24 is only there to hold a
-/// switch, and entering level 14's room 5 ends the game.
-const HIDDEN: [Spot; 2] = [Spot::new(13, 24), Spot::new(14, 5)];
-/// Three levels end on entering a room rather than at a door.
-const STORY_ENDS: [Spot; 3] = [Spot::new(6, 3), Spot::new(12, 23), Spot::new(14, 5)];
+/// Rooms left off the map: rooms of open air, rooms that only hold a
+/// switch, and the rooms that end level 6 and the game on entering.
+const HIDDEN: [Spot; 10] = [
+    Spot::new(5, 23),
+    Spot::new(6, 3),
+    Spot::new(6, 5),
+    Spot::new(10, 3),
+    Spot::new(10, 9),
+    Spot::new(11, 12),
+    Spot::new(11, 17),
+    Spot::new(12, 17),
+    Spot::new(13, 24),
+    Spot::new(14, 5),
+];
+/// Levels that end on entering a room rather than at a door, marked on
+/// the room before it: level 6 ends on the fall from room 1.
+const STORY_ENDS: [Spot; 3] = [Spot::new(6, 1), Spot::new(12, 23), Spot::new(14, 5)];
+/// The Prince falls into level 7's first room: the map leaves out the
+/// wall the game draws above it.
+const OPEN_ABOVE: [Spot; 1] = [Spot::new(7, 17)];
+/// Rooms of open air in level 12 whose top row is wall, drawn without it
+/// so the sky above level 12 reads as one, as in room 16.
+const NO_CEILING: [Spot; 3] = [Spot::new(12, 5), Spot::new(12, 10), Spot::new(12, 22)];
+
+/// The number a page goes by. The last level follows level 12 on the
+/// map, so it is shown as level 13.
+pub fn page_name(page: u8) -> u8 {
+    if page == 14 { 13 } else { page }
+}
 /// A room picture is 640 by 384. The top six lines repeat the floor of
 /// the room above, so rooms stacked in a column overlap by that much.
 pub const ROOM_WIDTH: usize = WIDTH;
@@ -310,9 +334,16 @@ impl Pictures {
                 continue;
             };
             let mut game = base.clone();
+            // Each room shows the edge of the one to its left.
+            for spot in NO_CEILING.iter().filter(|s| s.level == cell.spot.level) {
+                clear_ceiling(&mut game.level, spot.room);
+            }
             game.overview(data, cell.spot.room)?;
             screen.render_overview(data, &game);
             screen.rgb(&mut rgb);
+            if OPEN_ABOVE.contains(&cell.spot) {
+                rgb[..(ROOM_HEIGHT - ROOM_PITCH) * ROOM_WIDTH * 3].fill(0);
+            }
             let x0 = usize::from(cell.column) * ROOM_WIDTH;
             let y0 = usize::from(cell.row) * ROOM_PITCH;
             for y in 0..ROOM_HEIGHT {
@@ -328,6 +359,27 @@ impl Pictures {
             width,
             height,
         })
+    }
+}
+
+/// Empty the top row of a room, but for walls that carry on below.
+fn clear_ceiling(level: &mut Level, room: u8) {
+    for tile in 0..10 {
+        let below = level
+            .tile(Position {
+                room,
+                tile: tile + 10,
+            })
+            .is_some_and(|t| t.kind == 20);
+        if let Some(t) = level.tile_mut(Position { room, tile })
+            && !below
+        {
+            *t = Tile {
+                kind: 0,
+                flags: 0,
+                modifier: 0,
+            };
+        }
     }
 }
 
@@ -535,6 +587,23 @@ mod tests {
         assert_eq!(page_step(14, -1), Some(12));
         assert_eq!(page_step(14, 1), None);
         assert_eq!(page_step(1, -1), None);
+        assert_eq!(page_name(12), 12);
+        assert_eq!(page_name(14), 13);
+    }
+
+    #[test]
+    fn a_cleared_ceiling_keeps_the_walls_that_carry_on_below() {
+        let mut level = level();
+        let pos = |tile| Position { room: 2, tile };
+        for tile in [0, 9, 19] {
+            level.tile_mut(pos(tile)).unwrap().kind = 20;
+        }
+        clear_ceiling(&mut level, 2);
+        assert_eq!(level.tile(pos(0)).unwrap().kind, 0);
+        assert_eq!(level.tile(pos(5)).unwrap().kind, 0);
+        assert_eq!(level.tile(pos(9)).unwrap().kind, 20);
+        assert_eq!(level.tile(pos(19)).unwrap().kind, 20);
+        assert_eq!(level.tile(Position { room: 1, tile: 0 }).unwrap().kind, 1);
     }
 
     #[test]

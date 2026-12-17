@@ -544,9 +544,6 @@ impl DevMap {
     fn caption(&self, room: Spot) -> String {
         let layout = &self.pictures.layout;
         let mut text = format!("Room {}", room.room);
-        if room.level != self.level {
-            text += &format!(" of Level {}", room.level);
-        }
         if room == layout.start {
             text += " - Start";
         }
@@ -1059,7 +1056,7 @@ impl<'a> Painter<'a> {
                     Self::units(canvas, g, &chevron, ink)?;
                 }
                 Control::Level => {
-                    let text = format!("Level {}", view.level);
+                    let text = format!("Level {}", map::page_name(view.level));
                     let most = area.right - area.left - 34;
                     self.centre(
                         canvas,
@@ -1299,7 +1296,7 @@ impl<'a> Painter<'a> {
             }
             let colour = if level == view.level { GOLD } else { TEXT };
             let most = row.right - row.left - 20;
-            let text = format!("Level {level}");
+            let text = format!("Level {}", map::page_name(level));
             self.write(
                 canvas,
                 g,
@@ -1617,7 +1614,7 @@ mod tests {
     fn level_thirteen_shares_level_twelves_page() {
         let output = (1280, 800);
         let mut view = joined(at(13, 23));
-        assert_eq!(view.caption(at(13, 23)), "Room 23 of Level 13");
+        assert_eq!(view.caption(at(13, 23)), "Room 23");
         assert_eq!(view.caption(at(12, 1)), "Room 1 - Start");
         // The Prince is in level 13: Go and Return stay in it.
         assert_eq!(
