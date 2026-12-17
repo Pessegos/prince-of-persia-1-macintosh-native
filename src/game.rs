@@ -42,6 +42,21 @@ impl Flash {
     }
 }
 
+/// F3's playtest switches, as in the PoP2 port. They last for the
+/// session, through restarts, loads and level changes, and never touch
+/// the demonstration.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Cheats {
+    /// No guards: the level's opponents are hidden and still.
+    pub peaceful: bool,
+    /// Nothing takes the Prince's life.
+    pub god: bool,
+}
+
+/// God mode's clock stops adding minutes here, as much as the Mac's
+/// counter holds.
+const MOST_MINUTES: u16 = 90;
+
 #[derive(Clone, Debug)]
 pub struct Game {
     pub number: u8,
@@ -62,6 +77,15 @@ pub struct Game {
     pub steps: u32,
     /// Port choices that change the controls, kept across levels.
     pub extras: Extras,
+    cheats: Cheats,
+    /// The last room the Prince stood in, for God mode's way back from a
+    /// fall out of the level.
+    last_room: u8,
+    /// God mode's K waits for the next step, so its sound is heard.
+    smite: bool,
+    /// For each level, the room the Prince was in when it last began
+    /// again: the F3 map's way back there.
+    returns: [u8; 16],
     flash: Flash,
     death_age: Option<u8>,
     retry_timer: Option<u16>,
@@ -168,6 +192,10 @@ impl Game {
             guard_hurt: false,
             steps: 0,
             extras: Extras::default(),
+            cheats: Cheats::default(),
+            last_room: 0,
+            smite: false,
+            returns: [0; 16],
             flash: Flash::default(),
             death_age: None,
             retry_timer: None,
@@ -187,7 +215,110 @@ impl Game {
     pub(crate) fn replace(&mut self, mut next: Self) {
         next.environment.inherit_sounds(&self.environment);
         next.extras = self.extras;
+        next.returns = self.returns;
+        next.set_cheats(self.cheats);
         *self = next;
+    }
+
+    pub fn cheats(&self) -> Cheats {
+        self.cheats
+    }
+
+    /// Turn F3's switches on or off. They take effect at once.
+    pub fn set_cheats(&mut self, cheats: Cheats) {
+        self.cheats = cheats;
+        self.sync_cheats();
+    }
+
+    /// A new Prince or a new level's guards take up the switches.
+    fn sync_cheats(&mut self) {
+        let playing = self.number != 0;
+        self.combat.peaceful = self.cheats.peaceful && playing;
+        self.player.god = self.cheats.god && playing;
+    }
+
+    /// The room to go back to on this level, if the Prince has been
+    /// somewhere on it before it began again.
+    pub fn return_room(&self, number: u8) -> Option<u8> {
+        self.returns
+            .get(usize::from(number))
+            .copied()
+            .filter(|&room| room != 0)
+    }
+
+    /// Remember where the Prince is, as a restart does.
+    pub fn mark_return(&mut self) {
+        let room = if self.player.room != 0 {
+            self.player.room
+        } else {
+            self.last_room
+        };
+        if room != 0
+            && self.number != 0
+            && let Some(slot) = self.returns.get_mut(usize::from(self.number))
+        {
+            *slot = room;
+        }
+    }
+
+    /// God mode's K: the opponent in the Prince's room falls on the next
+    /// step.
+    pub fn request_smite(&mut self) {
+        self.smite = self.cheats.god && self.number != 0;
+    }
+
+    fn smite(&mut self, data: &GameData) -> Result<(), String> {
+        if !self.cheats.god || self.number == 0 || self.status != Status::Playing {
+            return Ok(());
+        }
+        let world = Terrain {
+            data,
+            level: &self.level,
+            guard_bank: guard_bank(self.number),
+            floating: false,
+        };
+        let mut events = Vec::new();
+        if self.combat.smite(&world, &self.player, &mut events)? {
+            self.kills = self.kills.saturating_add(1);
+        }
+        self.sounds
+            .extend(events.into_iter().filter_map(|event| match event {
+                Event::Sound(id) => Some(id),
+                _ => None,
+            }));
+        Ok(())
+    }
+
+    /// God mode's + and -: a minute more or less on the clock, up to
+    /// [`MOST_MINUTES`]. Taking one never ends the time by itself.
+    pub fn add_minutes(&mut self, minutes: i16) -> bool {
+        if !self.cheats.god || !(1..=15).contains(&self.number) || self.clock.expired() {
+            return false;
+        }
+        let step = i32::from(crate::timing::STEPS_PER_MINUTE);
+        let most = i32::from(MOST_MINUTES) * step;
+        let now = i32::from(self.clock.steps());
+        let next = (now + i32::from(minutes) * step).clamp(1, most.max(now));
+        self.clock = Clock::from_steps(next as u16);
+        next != now
+    }
+
+    /// God mode's Alt+Shift+T: heal one point, or when whole, one more
+    /// point of life, up to ten.
+    pub fn add_heart(&mut self) -> bool {
+        let p = &mut self.player;
+        if !self.cheats.god || self.number == 0 || p.hp == 0 || self.status != Status::Playing {
+            return false;
+        }
+        if p.hp < p.max_hp {
+            p.hp += 1;
+        } else if p.max_hp < 10 {
+            p.max_hp += 1;
+            p.hp = p.max_hp;
+        } else {
+            return false;
+        }
+        true
     }
 
     pub(crate) fn skip_opening_cue(&mut self) {
@@ -217,6 +348,8 @@ impl Game {
         let mut best = None;
         for tile in crate::map::entries(&self.level, room) {
             let mut test = self.clone();
+            // The trial judges the room itself, without God mode's help.
+            test.cheats.god = false;
             test.put(data, Position { room, tile })?;
             let hp = test.player.hp;
             for _ in 0..24 {
@@ -256,10 +389,12 @@ impl Game {
         self.opening_cue = 0;
         self.environment.settle_start(&mut self.level);
         self.environment.enter(&mut self.level, pos);
+        self.sync_cheats();
         Ok(())
     }
 
     pub fn retry(&mut self, data: &GameData) -> Result<(), String> {
+        self.mark_return();
         let checkpoint = self.story.checkpoint;
         let opening_cue = self.opening_cue;
         let stats = (self.kills, self.deaths);
@@ -447,7 +582,9 @@ impl Game {
             }
             Some(Item::Potion(4)) => self.flipped = !self.flipped,
             Some(Item::Potion(5)) => {
-                let damage = if self.number == 15 {
+                let damage = if player.god {
+                    0
+                } else if self.number == 15 {
                     player.max_hp.saturating_sub(1)
                 } else {
                     1
@@ -496,6 +633,7 @@ impl Game {
                 let jaw = 64 + 14 * col;
                 if collision.hit_left() <= jaw
                     && collision.hit_right() > jaw
+                    && !p.god
                     && let Some(pos) = position(&self.level, p.room, col, p.row)
                     && let Some(tile) = self.level.tile_mut(pos)
                     && tile.kind == 18
@@ -732,7 +870,11 @@ impl Game {
         notice_finished: bool,
     ) -> Result<(), String> {
         let time_up = notice_finished && self.clock.expired() && (1..=12).contains(&self.number);
+        self.sync_cheats();
         self.sounds.clear();
+        if std::mem::take(&mut self.smite) {
+            self.smite(data)?;
+        }
         self.player_hurt = false;
         self.guard_hurt = false;
         self.flash.steps = self.flash.steps.saturating_sub(1);
@@ -745,6 +887,13 @@ impl Game {
         }
         // CODE 3, $4bf8. A missing room link is noticed on the step
         // following the crossing. There is no further falling animation.
+        if self.player.room == 0 && self.player.god && self.last_room != 0 {
+            // God mode: back where the Prince last stood, with his life.
+            return self.place(data, self.last_room);
+        }
+        if self.player.room != 0 {
+            self.last_room = self.player.room;
+        }
         if self.player.room == 0 {
             self.player.hp = 0;
             self.player.frame = 185;
@@ -794,7 +943,9 @@ impl Game {
             p.action,
         ) {
             p.y = baseline(p.row);
-            p.hp = p.hp.saturating_sub(1);
+            if !p.god {
+                p.hp = p.hp.saturating_sub(1);
+            }
             if p.hp == 0 {
                 p.select(&data.animations, 22)?;
             } else if p.frame != 109 {
@@ -1393,5 +1544,93 @@ mod tests {
             assert_eq!(game.player.frame, 185);
         }
         assert!(game.show_retry_prompt());
+    }
+
+    fn god() -> Cheats {
+        Cheats {
+            peaceful: false,
+            god: true,
+        }
+    }
+
+    #[test]
+    fn the_switches_last_through_a_restart_and_spare_the_demo() {
+        let data = fixture(&[106; 8]);
+        let mut game = Game::new(&data).unwrap();
+        assert_eq!(game.cheats(), Cheats::default());
+        assert!(!game.player.god && !game.combat.peaceful);
+        game.set_cheats(Cheats {
+            peaceful: true,
+            god: true,
+        });
+        assert!(game.player.god && game.combat.peaceful);
+        game.retry(&data).unwrap();
+        assert!(game.player.god && game.combat.peaceful);
+        game.number = 0;
+        game.set_cheats(game.cheats());
+        assert!(!game.player.god && !game.combat.peaceful);
+    }
+
+    #[test]
+    fn god_mode_brings_the_prince_back_from_a_fall_out_of_the_level() {
+        let data = fixture(&[106; 8]);
+        let mut game = Game::new(&data).unwrap();
+        game.set_cheats(god());
+        game.step(&data, Input::default()).unwrap();
+        game.room_delay = 0;
+        game.player.row = 3;
+        game.player.action = 4;
+        game.player.y = 205;
+        game.player.vy = 30;
+        game.step(&data, Input::default()).unwrap();
+        assert_eq!(game.player.room, 0);
+        game.step(&data, Input::default()).unwrap();
+        assert_eq!((game.player.room, game.player.hp), (1, 3));
+        assert_eq!((game.status, game.deaths), (Status::Playing, 0));
+    }
+
+    #[test]
+    fn god_mode_drinks_poison_unharmed_and_adds_life_up_to_ten() {
+        let data = fixture(&[102; 12]);
+        let mut game = Game::new(&data).unwrap();
+        assert!(!game.add_heart());
+        game.set_cheats(god());
+        game.item = Some(Item::Potion(5));
+        game.consume();
+        assert_eq!(game.player.hp, 3);
+        game.player.hp = 2;
+        assert!(game.add_heart());
+        assert_eq!((game.player.hp, game.player.max_hp), (3, 3));
+        while game.add_heart() {}
+        assert_eq!((game.player.hp, game.player.max_hp), (10, 10));
+        // A restart takes back the life added on this level.
+        game.retry(&data).unwrap();
+        assert_eq!(game.player.max_hp, 3);
+    }
+
+    #[test]
+    fn god_mode_moves_the_clock_by_whole_minutes_within_bounds() {
+        let data = fixture(&[102; 12]);
+        let mut game = Game::new(&data).unwrap();
+        assert!(!game.add_minutes(1));
+        game.set_cheats(god());
+        assert!(game.add_minutes(1));
+        assert_eq!(game.clock.minutes(), 61);
+        assert!(game.add_minutes(100));
+        assert_eq!(game.clock.minutes(), MOST_MINUTES);
+        assert!(!game.add_minutes(1));
+        assert!(game.add_minutes(-200));
+        assert!(!game.clock.expired());
+    }
+
+    #[test]
+    fn a_restart_remembers_the_room_for_the_map_to_return_to() {
+        let data = fixture(&[106; 8]);
+        let mut game = Game::new(&data).unwrap();
+        assert_eq!(game.return_room(1), None);
+        game.player.room = 2;
+        game.retry(&data).unwrap();
+        assert_eq!(game.return_room(1), Some(2));
+        assert_eq!(game.player.room, game.level.start.room);
     }
 }

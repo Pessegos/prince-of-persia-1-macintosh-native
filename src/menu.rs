@@ -25,8 +25,6 @@ pub struct Host {
     pub volumes: [u8; 3],
     pub keys: Keys,
     pub buttons: Buttons,
-    /// The F3 map shows every room's number.
-    pub room_numbers: bool,
     /// The controller last connected, for the Controller buttons page.
     pub pad_name: Option<String>,
 }
@@ -75,7 +73,8 @@ pub enum Command {
     Controller,
     /// Open the F3 map of the level.
     Map,
-    RoomNumbers,
+    Peaceful,
+    God,
     SetLevelColours(bool),
     /// The chosen keys or buttons changed.
     Bindings,
@@ -156,7 +155,8 @@ enum Item {
     ButtonsPage,
     Controller,
     Map,
-    RoomNumbers,
+    Peaceful,
+    God,
     Back,
 }
 
@@ -196,13 +196,16 @@ impl Row {
     }
 }
 
-/// F3's compact panel, as in the PoP2 port: two lines of the run around
-/// big buttons the width of the page.
-const TOOLS: Rect = Rect::centred(312, 218);
-/// Open map, Room numbers and Resume, from the panel's top.
-const TOOLS_ROWS: [(i32, i32); 3] = [(60, 96), (104, 134), (172, 202)];
-/// Where the two lines of the run stand, from the panel's top.
-const TOOLS_LINES: [i32; 2] = [40, 148];
+/// F3's compact panel, as in the PoP2 port's 0.8 release: Open map, the
+/// two switches side by side, and Resume.
+const TOOLS: Rect = Rect::centred(312, 206);
+/// Open map, Peaceful, God mode and Resume, from the panel's corner.
+const TOOLS_ROWS: [Rect; 4] = [
+    Rect::new(20, 58, 292, 94),
+    Rect::new(20, 102, 152, 132),
+    Rect::new(164, 102, 292, 132),
+    Rect::new(20, 156, 292, 186),
+];
 const LEVEL_COLOURS: [&str; 2] = ["Macintosh", "DOS 1.3-1.4"];
 const SPEEDS: [&str; 2] = ["Macintosh", "DOS"];
 
@@ -442,11 +445,15 @@ impl GameMenu {
                 Row::new(Item::Controller, "Use controller", "").checked(host.controller),
                 back(if self.back_to_menu { "Back" } else { "Close" }),
             ],
-            Page::Tools => vec![
-                Row::new(Item::Map, "Open map", ""),
-                Row::new(Item::RoomNumbers, "Room numbers", "").checked(host.room_numbers),
-                back("Resume"),
-            ],
+            Page::Tools => {
+                let cheats = view.session.game.cheats();
+                vec![
+                    Row::new(Item::Map, "Open map", ""),
+                    Row::new(Item::Peaceful, "Peaceful", "").checked(cheats.peaceful),
+                    Row::new(Item::God, "God mode", "").checked(cheats.god),
+                    back("Resume"),
+                ]
+            }
             _ => Vec::new(),
         }
     }
@@ -480,25 +487,6 @@ impl GameMenu {
         )
     }
 
-    /// The game's run, as the PoP2 port's tools show it.
-    fn intro_lines(view: &View<'_>) -> [String; 2] {
-        let session = view.session;
-        let game = &session.game;
-        if session.mode != Mode::Playing || session.in_trial() || game.number == 0 {
-            return ["No game in progress".into(), String::new()];
-        }
-        let minutes = game.clock.minutes();
-        let time = match minutes {
-            0 => "Time has expired".to_string(),
-            1 => "Less than a minute left".to_string(),
-            m => format!("{m} minutes left"),
-        };
-        [
-            format!("Level {}   {time}", game.number.min(14)),
-            format!("Deaths {}   Guards defeated {}", game.deaths, game.kills),
-        ]
-    }
-
     fn panel(&self, rows: usize) -> Rect {
         let rows = rows as i32;
         match self.page {
@@ -515,8 +503,13 @@ impl GameMenu {
         let panel = self.panel(rows);
         let (left, right) = (panel.left + 16, panel.right - 16);
         if self.page == Page::Tools {
-            let (top, bottom) = TOOLS_ROWS[index.min(TOOLS_ROWS.len() - 1)];
-            return Rect::new(left + 4, panel.top + top, right - 4, panel.top + bottom);
+            let r = TOOLS_ROWS[index.min(TOOLS_ROWS.len() - 1)];
+            return Rect::new(
+                panel.left + r.left,
+                panel.top + r.top,
+                panel.left + r.right,
+                panel.top + r.bottom,
+            );
         }
         let mut top = panel.top + 36 + index as i32 * ROW;
         if self.page != Page::Menu {
@@ -648,7 +641,8 @@ impl GameMenu {
             }
             Item::Controller => Some(Controller),
             Item::Map => Some(Map),
-            Item::RoomNumbers => Some(RoomNumbers),
+            Item::Peaceful => Some(Peaceful),
+            Item::God => Some(God),
             Item::Back => self.back(),
             Item::LevelColours | Item::Speed => None,
         }
@@ -762,6 +756,12 @@ impl GameMenu {
                                 if key == Keycode::Home { 0 } else { 100 },
                             );
                         }
+                    }
+                    // F3's two switches stand side by side.
+                    Keycode::Left | Keycode::Right
+                        if self.page == Page::Tools && matches!(self.focus, 1 | 2) =>
+                    {
+                        self.focus = if key == Keycode::Left { 1 } else { 2 };
                     }
                     Keycode::Left | Keycode::Right => {
                         let row = rows.get(self.focus)?;
@@ -1093,18 +1093,6 @@ impl GameMenu {
             ui::ACCENT,
             Align::Centre,
         );
-        if self.page == Page::Tools {
-            for (line, y) in Self::intro_lines(view).iter().zip(TOOLS_LINES) {
-                canvas.text(
-                    line,
-                    middle,
-                    panel.top + y,
-                    ui::MUTED_LIGHT,
-                    Align::Centre,
-                    None,
-                );
-            }
-        }
         let last = if self.page == Page::Menu {
             count
         } else {
@@ -1190,6 +1178,10 @@ impl GameMenu {
     ) {
         let rect = self.row_rect(index, count);
         let selected = index == self.focus && self.dropdown.is_none();
+        if self.page == Page::Tools {
+            Self::render_tool(canvas, rect, row, selected);
+            return;
+        }
         canvas.rectangle(
             rect,
             if selected { ui::SELECTED } else { ui::ROW },
@@ -1200,25 +1192,9 @@ impl GameMenu {
             },
         );
         let colour = if row.enabled { ui::TEXT } else { ui::MUTED };
-        // F3's buttons are taller, and Open map is centred as in PoP2.
-        let y = if self.page == Page::Tools {
-            (rect.top + rect.bottom) / 2 - 6
-        } else {
-            rect.top + 5
-        };
+        let y = rect.top + 5;
         let mut x = rect.left + 10;
         let right = rect.right - 10;
-        if self.page == Page::Tools && row.item == Item::Map {
-            let middle = (rect.left + rect.right) / 2;
-            canvas.text(row.label, middle, y, colour, Align::Centre, None);
-            canvas.arrow(
-                right,
-                y + 1,
-                1,
-                if selected { ui::ACCENT } else { ui::TEXT },
-            );
-            return;
-        }
         if let Some(checked) = row.checked {
             canvas.check(x, y + 1, checked);
             x += 20;
@@ -1270,6 +1246,70 @@ impl GameMenu {
                 colour,
                 Align::Right,
                 Some(right - end - 12),
+            );
+        }
+    }
+
+    /// F3's buttons, drawn as the PoP2 port's 0.8 release draws them:
+    /// Open map with its label centred and a gold chevron, the switches
+    /// with a box and a gold tick. Resume is the page's back button.
+    fn render_tool(canvas: &mut Canvas<'_>, rect: Rect, row: &Row, selected: bool) {
+        canvas.rectangle(
+            rect,
+            if selected { ui::SELECTED } else { ui::ROW },
+            if selected { ui::ACCENT } else { ui::ROW_EDGE },
+        );
+        let (left, top, right) = (rect.left, rect.top, rect.right);
+        if let Some(checked) = row.checked {
+            canvas.rectangle(
+                Rect::new(left + 10, top + 9, left + 21, top + 20),
+                ui::WELL,
+                ui::MUTED_LIGHT,
+            );
+            if checked {
+                for d in 0..2 {
+                    canvas.line(
+                        (left + 12, top + 14 + d),
+                        (left + 15, top + 17 + d),
+                        ui::ACCENT,
+                    );
+                    canvas.line(
+                        (left + 15, top + 17 + d),
+                        (left + 19, top + 11 + d),
+                        ui::ACCENT,
+                    );
+                }
+            }
+            let room = right - left - 39;
+            canvas.text(
+                row.label,
+                left + 31,
+                top + 10,
+                ui::TEXT,
+                Align::Left,
+                Some(room),
+            );
+            return;
+        }
+        let middle = (top + rect.bottom) / 2;
+        canvas.text(
+            row.label,
+            (left + right) / 2 - 10,
+            middle - 5,
+            ui::TEXT,
+            Align::Centre,
+            None,
+        );
+        for d in 0..2 {
+            canvas.line(
+                (right - 23 + d, middle - 5),
+                (right - 18 + d, middle),
+                ui::ACCENT,
+            );
+            canvas.line(
+                (right - 18 + d, middle),
+                (right - 23 + d, middle + 5),
+                ui::ACCENT,
             );
         }
     }
@@ -1646,6 +1686,20 @@ mod tests {
             menu.row_rect(2, rows).top,
             panel.top + 36 + 2 * ROW + 2 * HEADING
         );
+    }
+
+    #[test]
+    fn the_tools_switches_stand_side_by_side_between_open_map_and_resume() {
+        let menu = GameMenu::new(Page::Tools);
+        let panel = menu.panel(4);
+        assert_eq!((panel.width(), panel.bottom - panel.top), (312, 206));
+        let [map, peaceful, god, resume] = [0, 1, 2, 3].map(|i| menu.row_rect(i, 4));
+        assert_eq!((peaceful.top, peaceful.bottom), (god.top, god.bottom));
+        assert!(map.bottom < peaceful.top && god.bottom < resume.top);
+        assert_eq!((map.left, map.right), (peaceful.left, god.right));
+        assert_eq!((resume.left, resume.right), (map.left, map.right));
+        assert!(peaceful.right < god.left);
+        assert_eq!(map.left - panel.left, panel.right - map.right);
     }
 
     #[test]

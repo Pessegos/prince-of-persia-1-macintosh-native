@@ -386,14 +386,29 @@ impl<'a> Canvas<'a> {
         };
         let natural = i32::from(font.width(text)).max(1);
         let width = max_width.map_or(natural, |most| natural.min(most.max(1)));
-        let left = match align {
-            Align::Left => x,
-            Align::Centre => x - width / 2,
-            Align::Right => x - width,
-        };
-        let top = y - cap;
         let mut ink = Vec::new();
         font.ink(text, |gx, gy| ink.push((gx, gy)));
+        // Placed by the strokes, not by the blank columns some letters
+        // carry: as left-aligned lettering starts on `x`, right-aligned
+        // lettering ends on it, and centred lettering has as much room on
+        // either side.
+        let (first, last) = if width == natural {
+            ink.iter()
+                .fold((natural, 0), |(a, b), &(gx, _)| (a.min(gx), b.max(gx)))
+        } else {
+            (0, width - 1)
+        };
+        let (first, last) = if first > last {
+            (0, width - 1)
+        } else {
+            (first, last)
+        };
+        let left = match align {
+            Align::Left => x,
+            Align::Centre => x - (first + last + 1) / 2,
+            Align::Right => x - last,
+        };
+        let top = y - cap;
         if width == natural {
             for (gx, gy) in ink {
                 self.point(left + gx, top + gy, colour);

@@ -153,32 +153,35 @@ impl Terrain<'_> {
             }
         }
         let spikes = self.tile(actor, spike_col, actor.row);
-        if spikes.kind == 2 && spike_state(spikes.modifier) != 0 {
+        if spikes.kind == 2 && spike_state(spikes.modifier) != 0 && !actor.god {
             return self.impale(actor, spike_col, events);
         }
-        let sequence =
-            if actor.hp == 0 || actor.vy >= 33 || (actor.vy >= 22 && actor.role == Role::Guard) {
-                actor.hp = 0;
+        // God mode turns a deadly fall into a hard landing.
+        let deadly = actor.vy >= 33 || (actor.vy >= 22 && actor.role == Role::Guard);
+        let sequence = if actor.hp == 0 || (deadly && !actor.god) {
+            actor.hp = 0;
+            events.push(Event::Sound(5000));
+            22
+        } else if actor.vy >= 22 && actor.role != Role::Shadow {
+            if !actor.god {
+                actor.hp -= 1;
+            }
+            if actor.hp == 0 {
                 events.push(Event::Sound(5000));
                 22
-            } else if actor.vy >= 22 && actor.role != Role::Shadow {
-                actor.hp -= 1;
-                if actor.hp == 0 {
-                    events.push(Event::Sound(5000));
-                    22
-                } else {
-                    events.push(Event::Sound(5016));
-                    20
-                }
-            } else if matches!(actor.role, Role::Guard | Role::Skeleton) {
-                actor.sword = true;
-                63
             } else {
-                if actor.role == Role::Prince {
-                    events.push(Event::Sound(5017));
-                }
-                17
-            };
+                events.push(Event::Sound(5016));
+                20
+            }
+        } else if matches!(actor.role, Role::Guard | Role::Skeleton) {
+            actor.sword = true;
+            63
+        } else {
+            if actor.role == Role::Prince {
+                events.push(Event::Sound(5017));
+            }
+            17
+        };
         self.next_frame(actor, sequence, events)?;
         actor.vy = 0;
         Ok(())
@@ -452,7 +455,7 @@ impl Physics {
         }
         self.contact = contact_at(actor, world, col, supported);
         let tile = world.ahead(actor, 0);
-        if tile.kind == 2 && actor.hp > 0 {
+        if tile.kind == 2 && actor.hp > 0 && !actor.god {
             let state = spike_state(tile.modifier);
             if (state == 2 && matches!(actor.frame,7..=14|34..=39))
                 || (state > 0 && matches!(actor.frame, 26 | 43))

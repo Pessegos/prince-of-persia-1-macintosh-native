@@ -256,6 +256,13 @@ impl Session {
         Ok(())
     }
 
+    /// God mode's + and -: the clock shows the new time.
+    pub fn add_minutes(&mut self, minutes: i16) {
+        if self.mode == Mode::Playing && self.trial.is_none() && self.game.add_minutes(minutes) {
+            self.hud.show_time(&self.game);
+        }
+    }
+
     /// Leave a pause or a single step and give the sound channels back.
     pub fn resume(&mut self) {
         self.paused = false;

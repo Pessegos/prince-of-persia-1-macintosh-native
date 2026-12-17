@@ -49,7 +49,7 @@ impl Pacer {
     }
 }
 
-const STEPS_PER_MINUTE: u16 = 719;
+pub(crate) const STEPS_PER_MINUTE: u16 = 719;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Clock {

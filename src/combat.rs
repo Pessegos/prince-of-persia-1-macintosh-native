@@ -56,6 +56,11 @@ pub struct Combat {
     pub(crate) defeated: bool,
     rising: bool,
     player_alive: bool,
+    /// F3's Peaceful mode: the guard stays where he is, unseen and still,
+    /// until it is turned off.
+    pub(crate) peaceful: bool,
+    /// God mode's K laid the level three bones to rest.
+    skeleton_disabled: bool,
 }
 
 impl Combat {
@@ -89,26 +94,71 @@ impl Combat {
             defeated: false,
             rising: false,
             player_alive: false,
+            peaceful: false,
+            skeleton_disabled: false,
         }
     }
 
+    /// The duel in play, none while Peaceful mode keeps it out of the game.
+    fn active(&self) -> Option<&Duel> {
+        self.current.as_ref().filter(|_| !self.peaceful)
+    }
+
     pub fn foe(&self) -> Option<&Actor> {
-        self.current.as_ref().map(|duel| &duel.guard)
+        self.active().map(|duel| &duel.guard)
     }
 
     pub(crate) fn floor_contact(&self) -> Option<Position> {
-        self.current.as_ref()?.physics.contact
+        self.active()?.physics.contact
     }
 
     pub(crate) fn impact(&self) -> Option<(i16, Bounds)> {
-        self.current.as_ref()?.physics.impact
+        self.active()?.physics.impact
     }
 
     pub(crate) fn blocker(&self) -> Option<&Actor> {
-        self.current
-            .as_ref()
+        self.active()
             .filter(|duel| duel.visible())
             .map(|duel| &duel.guard)
+    }
+
+    /// God mode's K: the opponent in the Prince's room falls as from a
+    /// last blow, and the level three bones there will not rise. Returns
+    /// whether a guard was killed, which counts as a kill.
+    pub(crate) fn smite(
+        &mut self,
+        world: &Terrain<'_>,
+        player: &Actor,
+        events: &mut Vec<Event>,
+    ) -> Result<bool, String> {
+        if self.number == 3 && player.room == 1 && !self.skeleton_raised {
+            self.skeleton_disabled = true;
+        }
+        if self.peaceful {
+            return Ok(false);
+        }
+        let Some(duel) = self.current.as_mut() else {
+            return Ok(false);
+        };
+        let guard = &mut duel.guard;
+        if guard.room != player.room || guard.hp == 0 {
+            return Ok(false);
+        }
+        if guard.role == Role::Skeleton {
+            // Bones cannot die by the sword: they fall apart and stay down.
+            self.current = None;
+            events.push(Event::Sound(5012));
+            return Ok(false);
+        }
+        let anim = &world.data.animations;
+        guard.hp = 0;
+        guard.y = baseline(guard.row);
+        guard.vy = 0;
+        guard.select(anim, 85)?;
+        events.push(Event::Sound(5012));
+        guard.animate(anim, false, events)?;
+        self.lethal_hit = guard.role == Role::Guard;
+        Ok(self.lethal_hit)
     }
 
     pub fn colour(&self) -> u8 {
@@ -233,6 +283,8 @@ impl Combat {
             && player.room == 1
             && self.exit_open
             && !self.skeleton_raised
+            && !self.skeleton_disabled
+            && !self.peaceful
             && matches!(column(player.foot(&world.data.animations)), 2 | 3)
             && world
                 .level
@@ -320,6 +372,9 @@ impl Combat {
             self.error = Some(error);
             return None;
         }
+        if self.peaceful {
+            return None;
+        }
         let duel = self.current.as_mut()?;
         let guard = &duel.guard;
         // CODE 3, $1924 checks the alive flag before $4d5c notices
@@ -375,6 +430,9 @@ impl Combat {
         self.defeated = std::mem::take(&mut self.lethal_hit);
         if let Some(error) = self.error.take() {
             return Err(error);
+        }
+        if self.peaceful {
+            return Ok(());
         }
         let Some(duel) = self.current.as_mut() else {
             return Ok(());
@@ -854,7 +912,9 @@ fn hurt(
     events: &mut Vec<Event>,
 ) -> Result<(), String> {
     let anim = &world.data.animations;
-    if !actor.sword {
+    if actor.god {
+        // God mode: the blow still knocks the Prince back.
+    } else if !actor.sword {
         actor.hp = 0;
     } else if actor.role != Role::Skeleton {
         actor.hp = actor.hp.saturating_sub(1);
@@ -981,6 +1041,53 @@ mod tests {
         assert_eq!(column(player.foot(&data.animations)), 5);
         hurt(&world, &mut player, None, Some(6), &mut vec![]).unwrap();
         assert_eq!((player.hp, player.row, player.x), (0, 2, 155));
+    }
+
+    #[test]
+    fn god_mode_takes_the_blow_without_losing_life() {
+        let data = crate::data::fixture(&[102]);
+        let level = data.levels[1].clone();
+        let world = Terrain {
+            data: &data,
+            level: &level,
+            guard_bank: 3750,
+            floating: false,
+        };
+        let cursor = data.animations.start(7).unwrap();
+        let pos = Position { room: 1, tile: 16 };
+        for sword in [false, true] {
+            let mut player = Actor::new(Role::Prince, pos, true, 3, cursor);
+            player.god = true;
+            player.sword = sword;
+            // The fixture has no recoil sequence; the life is taken first.
+            let _ = hurt(&world, &mut player, None, None, &mut vec![]);
+            assert_eq!(player.hp, 3);
+        }
+    }
+
+    #[test]
+    fn peaceful_mode_hides_the_guard_until_it_is_turned_off() {
+        let data = crate::data::fixture(&[102]);
+        let level = data.levels[1].clone();
+        let world = Terrain {
+            data: &data,
+            level: &level,
+            guard_bank: 3750,
+            floating: false,
+        };
+        let cursor = data.animations.start(7).unwrap();
+        let pos = Position { room: 1, tile: 16 };
+        let mut player = Actor::new(Role::Prince, pos, true, 3, cursor);
+        let guard = Actor::new(Role::Guard, pos, false, 3, cursor);
+        let mut combat = Combat::new(world.level, 4);
+        combat.current = Some(Duel::shadow(guard));
+        combat.peaceful = true;
+        assert!(combat.foe().is_none() && combat.blocker().is_none());
+        assert!(combat.prepare(&world, &player, true).is_none());
+        combat.tick(&world, &mut player, &mut vec![]).unwrap();
+        assert_eq!(player.hp, 3);
+        combat.peaceful = false;
+        assert!(combat.foe().is_some());
     }
 
     #[test]

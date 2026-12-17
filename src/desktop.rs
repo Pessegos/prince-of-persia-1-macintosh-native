@@ -139,6 +139,35 @@ fn alt(modifiers: Mod) -> bool {
         && !modifiers.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD)
 }
 
+/// God mode's keys, as in the PoP2 port's F3 tools.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GodKey {
+    /// K: the opponent in the Prince's room falls.
+    Smite,
+    /// + and -: a minute more or less. They repeat while held.
+    Minutes(i16),
+    /// Alt+Shift+T: one more point of life.
+    Heart,
+}
+
+fn god_key(key: Keycode, modifiers: Mod, repeat: bool) -> Option<GodKey> {
+    let ctrl = modifiers.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD);
+    let shift = modifiers.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD);
+    let gui = modifiers.intersects(Mod::LGUIMOD | Mod::RGUIMOD);
+    if ctrl || gui {
+        return None;
+    }
+    if alt(modifiers) {
+        return (shift && key == Keycode::T && !repeat).then_some(GodKey::Heart);
+    }
+    match key {
+        Keycode::K if !repeat && !shift => Some(GodKey::Smite),
+        Keycode::Plus | Keycode::Equals | Keycode::KpPlus => Some(GodKey::Minutes(1)),
+        Keycode::Minus | Keycode::KpMinus => Some(GodKey::Minutes(-1)),
+        _ => None,
+    }
+}
+
 /// Whether a key pressed during a scene skips it. The Mac skips on any key
 /// held in its KeyMap but ignores the whole keyboard while Command is down
 /// (CODE 3 $0a3a). Alt and the Command or Windows key carry the port's
@@ -251,7 +280,6 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
         controller: prefs.controller,
         muted: prefs.muted,
         volumes: prefs.volumes,
-        room_numbers: prefs.room_numbers,
         keys: Keys::read(&prefs),
         buttons: Buttons::read(&prefs),
         ..Host::default()
@@ -424,7 +452,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     };
     let mut menu: Option<GameMenu> = None;
     // F3 opens the development map over the frozen game.
-    let mut painter = devmap::Painter::new(&creator, &data.font);
+    let mut painter = devmap::Painter::new(&creator, &menu_font);
     let mut map: Option<DevMap> = None;
     let mut map_level = 1;
     let mut dirty = true;
@@ -446,6 +474,25 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     let mut has_audio = false;
     loop {
         while let Some(event) = pump.poll_event() {
+            // F1 and F2 leave the map for the game menu or the screenshots.
+            if matches!(
+                event,
+                Event::KeyDown {
+                    keycode: Some(Keycode::F1 | Keycode::F2),
+                    repeat: false,
+                    ..
+                }
+            ) && let Some(view) = map.take()
+            {
+                map_level = view.level;
+                painter.release();
+                canvas.set_logical_size(
+                    WIDTH as u32,
+                    HEIGHT as u32,
+                    SDL_RendererLogicalPresentation::LETTERBOX,
+                )?;
+                dirty = true;
+            }
             if let Some(view) = map.as_mut()
                 && !passes_map(&event)
             {
@@ -461,7 +508,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                         );
                         let output = canvas.output_size()?;
                         let (x, y) = output_point(canvas.window().size(), output, x, y);
-                        view.pointer(&data.font, output, x, y, click)
+                        view.pointer(output, x, y, click)
                     }
                     Event::Window {
                         win_event: WindowEvent::MouseLeave,
@@ -474,6 +521,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     // does not go on to act a second time.
                     Event::KeyDown {
                         keycode: Some(key),
+                        keymod,
                         repeat,
                         ..
                     } if !repeat
@@ -482,7 +530,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                             Keycode::Left | Keycode::Right | Keycode::Up | Keycode::Down
                         ) =>
                     {
-                        view.key(key)
+                        view.key(key, keymod.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD))
                     }
                     _ => None,
                 };
@@ -495,7 +543,6 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     }
                     Some(devmap::Action::Numbers) => {
                         prefs.room_numbers = view.numbers;
-                        host.room_numbers = view.numbers;
                         if let Err(e) = prefs.write(dir) {
                             report(canvas.window(), &e);
                         }
@@ -506,7 +553,6 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     }
                     Some(devmap::Action::Tools) => {
                         map_level = view.level;
-                        host.room_numbers = view.numbers;
                         map = None;
                         menu = Some(GameMenu::new(Page::Tools));
                     }
@@ -689,6 +735,23 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                             }
                             _ => continue,
                         }
+                    } else if let Some(cheat) = god_key(key, keymod, repeat).filter(|_| {
+                        menu.is_none()
+                            && !typing
+                            && !session.paused
+                            && session.mode == Mode::Playing
+                            && session.game.cheats().god
+                            && scancode.is_none_or(|code| host.keys.action(code).is_none())
+                    }) {
+                        match cheat {
+                            GodKey::Smite => session.game.request_smite(),
+                            GodKey::Minutes(m) => session.add_minutes(m),
+                            GodKey::Heart => {
+                                session.game.add_heart();
+                            }
+                        }
+                        dirty = true;
+                        continue;
                     } else if repeat && !(menu.is_some() && repeats(key)) {
                         continue;
                     } else if alt && key == Keycode::Return {
@@ -711,6 +774,11 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                         if menu.as_ref().is_some_and(|open| open.page == Page::Tools) {
                             action = Some(Command::Close);
                         } else {
+                            // As in the PoP2 port, the map can take the
+                            // Prince back to the room he just died in.
+                            if session.game.status == Status::Dead {
+                                session.game.mark_return();
+                            }
                             menu = Some(GameMenu::new(Page::Tools));
                             dirty = true;
                         }
@@ -937,10 +1005,16 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                             Err(e) => Err(e),
                         }
                     }
-                    Command::RoomNumbers => {
-                        prefs.room_numbers = !prefs.room_numbers;
-                        host.room_numbers = prefs.room_numbers;
-                        prefs.write(dir).map(|()| Outcome::Continue)
+                    // F3's switches last for the session and are never saved.
+                    switch @ (Command::Peaceful | Command::God) => {
+                        let mut cheats = session.game.cheats();
+                        if switch == Command::Peaceful {
+                            cheats.peaceful = !cheats.peaceful;
+                        } else {
+                            cheats.god = !cheats.god;
+                        }
+                        session.game.set_cheats(cheats);
+                        Ok(Outcome::Continue)
                     }
                     Command::Gallery => {
                         let (scale, with_menus) = shot_settings(&prefs);
@@ -1137,7 +1211,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             dirty = true;
         }
         if dirty && let Some(view) = &map {
-            painter.draw(&mut canvas, view, &data.font)?;
+            painter.draw(&mut canvas, view, &menu_font)?;
             if !canvas.present() {
                 return Err(sdl3::get_error().into());
             }

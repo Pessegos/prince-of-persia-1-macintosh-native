@@ -14,7 +14,7 @@ Controllers work too: the d-pad or left stick runs, **A** jumps, **B** crouches,
 
 A few things are brought over from my PoP2 port and are always on. Holding **Up** while running keeps taking running jumps, and **Up** just after the Prince starts to run waits for the running jump. **Ctrl** (or **X**) draws the sword while the Prince stands still, even with nobody around, and it stays out until you press **Down**. Pressing **Down** while the Prince puts his sword away after a fight no longer makes him crouch afterwards.
 
-**F3** opens the developer tools I use for testing. Their map shows every room of a level, and clicking one starts the level there.
+**F3** opens the developer tools I use for testing. Their map shows every room of a level, and clicking one starts the level there. **Peaceful** sets the guards aside, and in **God mode** nothing takes the Prince's life: there **K** defeats the guard in the room, **+** and **-** change the time by a minute and **Alt+Shift+T** adds a life. Both last until you quit.
 
 ## Building
 

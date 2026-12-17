@@ -72,6 +72,9 @@ pub struct Actor {
     pub sword: bool,
     pub hp: u8,
     pub max_hp: u8,
+    /// F3's God mode: nothing takes the Prince's life. Never set by the
+    /// original game.
+    pub god: bool,
     cursor: Cursor,
 }
 
@@ -107,6 +110,7 @@ impl Actor {
             sword: false,
             hp,
             max_hp: hp,
+            god: false,
             cursor,
         }
     }

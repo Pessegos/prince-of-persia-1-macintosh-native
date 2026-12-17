@@ -1,6 +1,10 @@
-//! F3: a map of the level for testing the port. Every room is drawn at the
-//! window's own resolution, and clicking one starts the level there. A
-//! development tool, not part of the Macintosh game.
+//! F3: the level map of the Developer Tools, laid out as in the PoP2
+//! port's 0.8 release. A toolbar with a way back, the level and its
+//! arrows and the room numbers; the map; and Return, Go and Resume.
+//! Clicking a room starts the level there. The page is drawn at the
+//! window's own resolution: the lettering and the controls on a grid of
+//! page units 400 to the window's height, the rooms as sharp as the window
+//! allows. A development tool, not part of the Macintosh game.
 use pop1mac::{
     data::GameData,
     font::Font,
@@ -16,31 +20,60 @@ use sdl3::{
 };
 use std::collections::HashMap;
 
-/// Height of the two bars in picture units, as in the menu bar.
-const BAR: f32 = 23.0;
-const MARGIN: f32 = 8.0;
-const BACKGROUND: Color = Color::RGB(14, 14, 18);
-const CURRENT: [u8; 3] = [64, 224, 255];
-const START: [u8; 3] = [120, 232, 176];
-const END: [u8; 3] = [255, 128, 110];
-const HOVER: [u8; 3] = [255, 204, 64];
-const SELECTED: [u8; 3] = [255, 255, 255];
-const WHITE: [u8; 3] = [255, 255, 255];
-const BLACK: [u8; 3] = [0, 0, 0];
-/// Room numbers in cream with a dark outline, as on the PoP2 map.
+/// The page is as tall as the game's picture and at least as wide; a
+/// window wider than that makes the page wider, the map growing with it.
+const PAGE_HEIGHT: i32 = 400;
+const PAGE_WIDTH: i32 = 640;
+
+// The PoP2 port's neutral menu colours.
+const GROUND: [u8; 3] = [0x10, 0x10, 0x10];
+const RULE: [u8; 3] = [0x38, 0x38, 0x38];
+const FIELD: [u8; 3] = [0x22, 0x22, 0x22];
+const FIELD_LIT: [u8; 3] = [0x30, 0x30, 0x30];
+const EDGE: [u8; 3] = [0x62, 0x62, 0x62];
+const GOLD: [u8; 3] = [0xf4, 0xd8, 0x73];
+const TEXT: [u8; 3] = [0xee, 0xee, 0xee];
+const DIM: [u8; 3] = [0x77, 0x77, 0x77];
+const WELL: [u8; 3] = [0x12, 0x12, 0x12];
+const BOX_EDGE: [u8; 3] = [0xb9, 0xb9, 0xb9];
+const TIP: [u8; 3] = [0x18, 0x18, 0x18];
+const LIST_LIT: [u8; 3] = [0x45, 0x45, 0x45];
+// The map's marks.
+const CURRENT: [u8; 3] = [0x63, 0xc8, 0xe5];
+const START: [u8; 3] = [127, 223, 170];
+const END: [u8; 3] = [255, 157, 122];
+/// Room numbers in cream with a dark outline.
 const NUMBER: [u8; 3] = [243, 230, 196];
 const NUMBER_OUTLINE: [u8; 4] = [10, 9, 8, 205];
 const NUMBERS_LABEL: &str = "Room numbers";
-const TOOLS_LABEL: &str = "< Tools";
+/// Rows of the level list.
+const OPTION_HEIGHT: i32 = 19;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Button {
-    Tools,
+pub enum Control {
+    Back,
     Previous,
+    Level,
     Next,
     Numbers,
+    Map,
+    Return,
+    Go,
     Resume,
 }
+
+/// The order Tab takes, as on the page.
+const ORDER: [Control; 9] = [
+    Control::Back,
+    Control::Previous,
+    Control::Level,
+    Control::Next,
+    Control::Numbers,
+    Control::Map,
+    Control::Return,
+    Control::Go,
+    Control::Resume,
+];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Action {
@@ -54,27 +87,83 @@ pub enum Action {
     Numbers,
 }
 
+/// A rectangle in page units. It is drawn over `left..=right` and
+/// `top..=bottom`, as the PoP2 port draws its controls, and answers for
+/// the points `left..right` and `top..bottom`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Area {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+impl Area {
+    const fn new(left: i32, top: i32, right: i32, bottom: i32) -> Self {
+        Self {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    fn contains(self, x: f32, y: f32) -> bool {
+        x >= self.left as f32
+            && x < self.right as f32
+            && y >= self.top as f32
+            && y < self.bottom as f32
+    }
+
+    fn middle(self) -> i32 {
+        (self.left + self.right) / 2
+    }
+}
+
 /// Where everything goes in a window of a given size, in output pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Geometry {
-    width: f32,
-    height: f32,
-    /// One pixel of the 640 by 400 picture.
+    /// Output pixels to a page unit.
     unit: f32,
+    /// The page's corner in the window.
+    ox: f32,
+    oy: f32,
+    /// Page units across.
+    page: i32,
     map: FRect,
     /// Output pixels per pixel of a room picture.
     zoom: f32,
 }
 
 impl Geometry {
-    fn bar(&self) -> f32 {
-        (BAR * self.unit).round()
+    fn x(&self, units: i32) -> f32 {
+        (self.ox + units as f32 * self.unit).round()
     }
 
-    /// Lettering takes whole screen pixels per font pixel, so every
-    /// stroke is as thick as the next.
-    fn text(&self) -> f32 {
-        self.unit.floor().max(1.0)
+    fn y(&self, units: i32) -> f32 {
+        (self.oy + units as f32 * self.unit).round()
+    }
+
+    /// The output pixels of an area, its right and bottom edges included.
+    /// Every unit lands on the same grid, so strokes stay even.
+    fn rect(&self, a: Area) -> FRect {
+        let (left, top) = (self.x(a.left), self.y(a.top));
+        FRect::new(
+            left,
+            top,
+            self.x(a.right + 1) - left,
+            self.y(a.bottom + 1) - top,
+        )
+    }
+
+    /// Page units under an output point.
+    fn units(&self, x: f32, y: f32) -> (f32, f32) {
+        ((x - self.ox) / self.unit, (y - self.oy) / self.unit)
+    }
+
+    /// Output pixels for a fine line on the map.
+    fn line(&self) -> f32 {
+        (self.unit * 0.75).round().max(1.0)
     }
 }
 
@@ -82,13 +171,23 @@ pub struct DevMap {
     pub level: u8,
     pictures: Pictures,
     selectable: Vec<u8>,
+    /// The room under the pointer.
     hover: Option<u8>,
-    hover_button: Option<Button>,
+    /// The room Go starts in, chosen with the arrows or the pointer.
     selected: Option<u8>,
+    /// The arrows chose `selected`: it is outlined in white.
+    keyboard: bool,
     /// The level and room of the game in progress.
     live: Option<(u8, u8)>,
+    /// For each level, the room to return to.
+    returns: Vec<Option<u8>>,
     /// Every room shows its number and its edges.
     pub numbers: bool,
+    focus: Control,
+    /// The control under the pointer.
+    hovered: Option<Control>,
+    /// The level list is open, with this level lit.
+    dropdown: Option<u8>,
 }
 
 impl DevMap {
@@ -104,16 +203,41 @@ impl DevMap {
             .filter(|(level, _)| LEVELS.contains(level));
         let level = live.map_or(last, |(level, _)| level);
         let pictures = Pictures::render(data, level)?;
-        Ok(Self {
+        let returns = (0..=*LEVELS.end())
+            .map(|level| session.game.return_room(level))
+            .collect();
+        Ok(Self::new(
             level,
-            selectable: selectable(data, &pictures),
+            selectable(data, &pictures),
             pictures,
-            hover: None,
-            hover_button: None,
-            selected: None,
             live,
+            returns,
             numbers,
-        })
+        ))
+    }
+
+    fn new(
+        level: u8,
+        selectable: Vec<u8>,
+        pictures: Pictures,
+        live: Option<(u8, u8)>,
+        returns: Vec<Option<u8>>,
+        numbers: bool,
+    ) -> Self {
+        Self {
+            level,
+            pictures,
+            selectable,
+            hover: None,
+            selected: None,
+            keyboard: false,
+            live,
+            returns,
+            numbers,
+            focus: Control::Map,
+            hovered: None,
+            dropdown: None,
+        }
     }
 
     pub fn set_level(&mut self, data: &GameData, level: u8) -> Result<(), String> {
@@ -125,6 +249,7 @@ impl DevMap {
         self.level = level;
         self.hover = None;
         self.selected = None;
+        self.keyboard = false;
         Ok(())
     }
 
@@ -134,33 +259,76 @@ impl DevMap {
             .map(|(_, room)| room)
     }
 
+    fn return_room(&self) -> Option<u8> {
+        self.returns
+            .get(usize::from(self.level))
+            .copied()
+            .flatten()
+            .filter(|room| self.selectable.contains(room))
+    }
+
+    /// Where Go starts: the room chosen, else the Prince's, else the start.
+    fn destination(&self) -> Option<u8> {
+        self.selected
+            .or(self.live_room())
+            .or(Some(self.pictures.layout.start))
+            .filter(|room| self.selectable.contains(room))
+    }
+
+    fn area(page: i32, control: Control) -> Area {
+        let middle = page / 2;
+        match control {
+            Control::Back => Area::new(12, 14, 38, 40),
+            Control::Previous => Area::new(middle - 126, 14, middle - 100, 40),
+            Control::Level => Area::new(middle - 92, 14, middle + 92, 40),
+            Control::Next => Area::new(middle + 100, 14, middle + 126, 40),
+            Control::Numbers => Area::new(page - 173, 14, page - 12, 40),
+            Control::Map => Area::new(12, 52, page - 12, 346),
+            Control::Return => Area::new(12, 364, 308, 388),
+            Control::Go => Area::new(page - 196, 364, page - 120, 388),
+            Control::Resume => Area::new(page - 112, 364, page - 12, 388),
+        }
+    }
+
+    /// The level list's row for a level, below the level's box.
+    fn option_area(page: i32, index: i32) -> Area {
+        let field = Self::area(page, Control::Level);
+        let top = field.bottom + index * OPTION_HEIGHT;
+        Area::new(field.left, top, field.right, top + OPTION_HEIGHT)
+    }
+
+    fn levels() -> i32 {
+        i32::from(LEVELS.end() - LEVELS.start()) + 1
+    }
+
     fn geometry(&self, output: (u32, u32)) -> Geometry {
-        let (width, height) = (output.0 as f32, output.1 as f32);
-        let unit = (width / WIDTH as f32).min(height / 400.0);
-        let bar = (BAR * unit).round();
-        let margin = MARGIN * unit;
-        let area = FRect::new(
-            margin,
-            bar + margin,
-            (width - 2.0 * margin).max(1.0),
-            (height - 2.0 * (bar + margin)).max(1.0),
-        );
+        let (width, height) = (output.0.max(1) as f32, output.1.max(1) as f32);
+        let unit = (width / PAGE_WIDTH as f32).min(height / PAGE_HEIGHT as f32);
+        let page = ((width / unit + 0.01).floor() as i32).max(PAGE_WIDTH);
+        let ox = ((width - page as f32 * unit) / 2.0).round().max(0.0);
+        let oy = ((height - PAGE_HEIGHT as f32 * unit) / 2.0)
+            .round()
+            .max(0.0);
+        let mut g = Geometry {
+            unit,
+            ox,
+            oy,
+            page,
+            map: FRect::new(0.0, 0.0, 1.0, 1.0),
+            zoom: 1.0,
+        };
+        let area = g.rect(Self::area(page, Control::Map));
         let p = &self.pictures;
         let zoom = (area.w / p.width as f32).min(area.h / p.height as f32);
         let (w, h) = (p.width as f32 * zoom, p.height as f32 * zoom);
-        let map = FRect::new(
+        g.map = FRect::new(
             (area.x + (area.w - w) / 2.0).round(),
             (area.y + (area.h - h) / 2.0).round(),
-            w.round(),
-            h.round(),
+            w.round().max(1.0),
+            h.round().max(1.0),
         );
-        Geometry {
-            width,
-            height,
-            unit,
-            map,
-            zoom,
-        }
+        g.zoom = zoom;
+        g
     }
 
     /// The part of the map a room answers for. Rooms in a column share
@@ -186,121 +354,152 @@ impl DevMap {
             .find(|&room| self.room_rect(g, room).is_some_and(|r| inside(r, x, y)))
     }
 
-    fn buttons(&self, g: &Geometry, font: &Font) -> [(Button, FRect); 5] {
-        let u = g.unit;
-        let t = g.text();
-        let bar = g.bar();
-        let height = (19.0 * u).round();
-        let top = ((bar - height) / 2.0).round();
-        let title = f32::from(font.width(&self.title())) * t;
-        let arrow = f32::from(font.width("<").max(6)) * t + 18.0 * u;
-        let centre = g.width / 2.0;
-        let resume = f32::from(font.width("Resume")) * t + 24.0 * u;
-        let next = centre + title / 2.0 + 10.0 * u;
-        let numbers = f32::from(font.width(NUMBERS_LABEL)) * t + 30.0 * u;
-        let tools = f32::from(font.width(TOOLS_LABEL)) * t + 18.0 * u;
-        [
-            (Button::Tools, FRect::new(MARGIN * u, top, tools, height)),
-            (
-                Button::Previous,
-                FRect::new(centre - title / 2.0 - 10.0 * u - arrow, top, arrow, height),
-            ),
-            (Button::Next, FRect::new(next, top, arrow, height)),
-            (
-                Button::Numbers,
-                FRect::new(next + arrow + 18.0 * u, top, numbers, height),
-            ),
-            (
-                Button::Resume,
-                FRect::new(
-                    g.width - MARGIN * u - resume,
-                    g.height - bar + top,
-                    resume,
-                    height,
-                ),
-            ),
-        ]
-    }
-
-    fn title(&self) -> String {
-        format!("Level {}", self.level)
-    }
-
-    fn enabled(&self, button: Button) -> bool {
-        match button {
-            Button::Previous => self.level > *LEVELS.start(),
-            Button::Next => self.level < *LEVELS.end(),
-            Button::Tools | Button::Numbers | Button::Resume => true,
+    fn enabled(&self, control: Control) -> bool {
+        match control {
+            Control::Previous => self.level > *LEVELS.start(),
+            Control::Next => self.level < *LEVELS.end(),
+            Control::Return => self.return_room().is_some(),
+            Control::Go => self.destination().is_some(),
+            _ => true,
         }
     }
 
+    fn level_action(&self, delta: i8) -> Option<Action> {
+        let level = self.level.checked_add_signed(delta)?;
+        LEVELS.contains(&level).then_some(Action::Level(level))
+    }
+
+    fn activate(&mut self, control: Control) -> Option<Action> {
+        if !self.enabled(control) {
+            return None;
+        }
+        match control {
+            Control::Back => Some(Action::Tools),
+            Control::Previous => self.level_action(-1),
+            Control::Next => self.level_action(1),
+            Control::Level => {
+                self.dropdown = Some(self.level);
+                None
+            }
+            Control::Numbers => {
+                self.numbers = !self.numbers;
+                Some(Action::Numbers)
+            }
+            Control::Map | Control::Go => self
+                .destination()
+                .map(|room| Action::Teleport(self.level, room)),
+            Control::Return => self
+                .return_room()
+                .map(|room| Action::Teleport(self.level, room)),
+            Control::Resume => Some(Action::Close),
+        }
+    }
+
+    /// The level list's row under a point, in page units.
+    fn option_at(&self, page: i32, x: f32, y: f32) -> Option<u8> {
+        (0..Self::levels())
+            .find(|&i| Self::option_area(page, i).contains(x, y))
+            .map(|i| LEVELS.start() + i as u8)
+    }
+
     /// The pointer moved or clicked, in output pixels.
-    pub fn pointer(
-        &mut self,
-        font: &Font,
-        output: (u32, u32),
-        x: f32,
-        y: f32,
-        click: bool,
-    ) -> Option<Action> {
+    pub fn pointer(&mut self, output: (u32, u32), x: f32, y: f32, click: bool) -> Option<Action> {
         let g = self.geometry(output);
-        self.selected = None;
-        self.hover_button = self
-            .buttons(&g, font)
+        let (ux, uy) = g.units(x, y);
+        if let Some(lit) = self.dropdown {
+            let option = self.option_at(g.page, ux, uy);
+            if click {
+                self.dropdown = None;
+                return option
+                    .filter(|&level| level != self.level)
+                    .map(Action::Level);
+            }
+            self.dropdown = Some(option.unwrap_or(lit));
+            return None;
+        }
+        self.hovered = ORDER
             .into_iter()
-            .find(|&(button, rect)| self.enabled(button) && inside(rect, x, y))
-            .map(|(button, _)| button);
-        self.hover = self
-            .hover_button
-            .is_none()
+            .find(|&c| self.enabled(c) && Self::area(g.page, c).contains(ux, uy));
+        self.hover = (self.hovered == Some(Control::Map))
             .then(|| self.room_at(&g, x, y))
             .flatten();
+        if let Some(control) = self.hovered {
+            self.focus = control;
+            self.keyboard = false;
+        }
         if !click {
             return None;
         }
         if let Some(room) = self.hover {
+            self.selected = Some(room);
             return Some(Action::Teleport(self.level, room));
         }
-        match self.hover_button? {
-            Button::Previous => Some(Action::Level(self.level - 1)),
-            Button::Next => Some(Action::Level(self.level + 1)),
-            Button::Numbers => {
-                self.numbers = !self.numbers;
-                Some(Action::Numbers)
-            }
-            Button::Resume => Some(Action::Close),
-            Button::Tools => Some(Action::Tools),
+        match self.hovered? {
+            Control::Map => None,
+            control => self.activate(control),
         }
     }
 
     pub fn leave(&mut self) {
         self.hover = None;
-        self.hover_button = None;
+        self.hovered = None;
     }
 
-    pub fn key(&mut self, key: Keycode) -> Option<Action> {
+    fn cycle(&mut self, step: isize) {
+        let at = ORDER.iter().position(|&c| c == self.focus).unwrap_or(0) as isize;
+        for i in 1..=ORDER.len() as isize {
+            let next = ORDER[(at + step * i).rem_euclid(ORDER.len() as isize) as usize];
+            if self.enabled(next) {
+                self.focus = next;
+                return;
+            }
+        }
+    }
+
+    pub fn key(&mut self, key: Keycode, shift: bool) -> Option<Action> {
+        self.hovered = None;
+        if let Some(lit) = self.dropdown {
+            let (first, last) = (*LEVELS.start(), *LEVELS.end());
+            match key {
+                Keycode::Escape | Keycode::Tab | Keycode::Backspace => self.dropdown = None,
+                Keycode::Up | Keycode::Left => {
+                    self.dropdown = Some(if lit > first { lit - 1 } else { last });
+                }
+                Keycode::Down | Keycode::Right => {
+                    self.dropdown = Some(if lit < last { lit + 1 } else { first });
+                }
+                Keycode::Return | Keycode::KpEnter | Keycode::Space => {
+                    self.dropdown = None;
+                    return (lit != self.level).then_some(Action::Level(lit));
+                }
+                Keycode::F3 => return Some(Action::Close),
+                _ => (),
+            }
+            return None;
+        }
         let step = match key {
             Keycode::F3 => return Some(Action::Close),
             Keycode::Escape | Keycode::Backspace => return Some(Action::Tools),
-            Keycode::N => {
-                self.numbers = !self.numbers;
-                return Some(Action::Numbers);
+            Keycode::N => return self.activate(Control::Numbers),
+            Keycode::PageUp | Keycode::Comma => return self.level_action(-1),
+            Keycode::PageDown | Keycode::Period => return self.level_action(1),
+            Keycode::Tab => {
+                self.cycle(if shift { -1 } else { 1 });
+                return None;
             }
             Keycode::Return | Keycode::KpEnter | Keycode::Space => {
-                return self
-                    .selected
-                    .or(self.hover)
-                    .map(|room| Action::Teleport(self.level, room));
+                return self.activate(self.focus);
             }
-            Keycode::PageUp | Keycode::Comma => {
-                return self
-                    .enabled(Button::Previous)
-                    .then(|| Action::Level(self.level - 1));
+            Keycode::Left | Keycode::Right if self.focus == Control::Level => {
+                return self.level_action(if key == Keycode::Left { -1 } else { 1 });
             }
-            Keycode::PageDown | Keycode::Period => {
-                return self
-                    .enabled(Button::Next)
-                    .then(|| Action::Level(self.level + 1));
+            Keycode::Up | Keycode::Down if self.focus != Control::Map => {
+                self.cycle(if key == Keycode::Up { -1 } else { 1 });
+                return None;
+            }
+            Keycode::Left | Keycode::Right if self.focus != Control::Map => {
+                self.cycle(if key == Keycode::Left { -1 } else { 1 });
+                return None;
             }
             Keycode::Left => (-1, 0),
             Keycode::Right => (1, 0),
@@ -308,9 +507,9 @@ impl DevMap {
             Keycode::Down => (0, 1),
             _ => return None,
         };
+        // On the map the arrows go from room to room, as they lie.
         let layout = &self.pictures.layout;
-        let from = self
-            .selected
+        let from = if self.keyboard { self.selected } else { None }
             .or(self.hover)
             .or(self.live_room())
             .filter(|room| self.selectable.contains(room));
@@ -324,26 +523,34 @@ impl DevMap {
                 .then_some(layout.start)
                 .or(self.selectable.first().copied()),
         };
+        self.keyboard = true;
         self.hover = None;
         None
     }
 
-    fn status(&self) -> String {
-        let Some(room) = self.selected.or(self.hover) else {
-            return "Choose a room to play from there".into();
-        };
-        let mut text = format!("Room {room}");
+    /// The caption of a room: its number and what it is.
+    fn caption(&self, room: u8) -> String {
         let layout = &self.pictures.layout;
+        let mut text = format!("Room {room}");
         if room == layout.start {
-            text += ", start";
+            text += " - Start";
         }
         if layout.exits.contains(&room) {
-            text += ", end";
-        }
-        if self.live_room() == Some(room) {
-            text += ", the Prince is here";
+            text += " - End";
         }
         text
+    }
+
+    /// The toolbar's tip for the control under the pointer.
+    fn tooltip(&self) -> Option<&'static str> {
+        match self.hovered? {
+            Control::Back => Some("Developer Tools"),
+            Control::Previous => Some("Previous level"),
+            Control::Next => Some("Next level"),
+            Control::Numbers if self.numbers => Some("Hide room numbers"),
+            Control::Numbers => Some("Show room numbers"),
+            _ => None,
+        }
     }
 }
 
@@ -361,36 +568,73 @@ fn inside(r: FRect, x: f32, y: f32) -> bool {
     x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
 }
 
-/// Textures for the map picture and for lettering in the game font.
+/// The points of a line two units thick, as the PoP2 port draws its
+/// arrows.
+fn stroke(points: &[(i32, i32)]) -> Vec<(i32, i32)> {
+    let mut out = Vec::new();
+    for pair in points.windows(2) {
+        let ((x0, y0), (x1, y1)) = (pair[0], pair[1]);
+        let (dx, dy) = ((x1 - x0).abs(), -(y1 - y0).abs());
+        let (sx, sy) = ((x1 - x0).signum(), (y1 - y0).signum());
+        let steep = -dy > dx;
+        let (mut x, mut y, mut error) = (x0, y0, dx + dy);
+        loop {
+            out.push((x, y));
+            out.push(if steep { (x + 1, y) } else { (x, y + 1) });
+            if x == x1 && y == y1 {
+                break;
+            }
+            let twice = 2 * error;
+            if twice >= dy {
+                error += dy;
+                x += sx;
+            }
+            if twice <= dx {
+                error += dx;
+                y += sy;
+            }
+        }
+    }
+    out
+}
+
+/// Textures for the map picture and for lettering in the menu font.
 pub struct Painter<'a> {
     creator: &'a TextureCreator<WindowContext>,
     picture: Option<((u8, u32, u32), Texture<'a>)>,
     labels: HashMap<(String, [u8; 3], bool), (Texture<'a>, u32)>,
     /// Rows of the lettering, measured once from the font.
     ink: (u32, u32),
+    /// Rows from the top of a label to the top of the capitals.
+    cap: i32,
 }
 
-/// Lettering is drawn on a row like the menu bar's, baseline 18.
+/// Lettering is drawn on a strip this tall, on this baseline.
 const ROW: usize = 23;
 const BASELINE: i16 = 18;
 
 impl<'a> Painter<'a> {
     pub fn new(creator: &'a TextureCreator<WindowContext>, font: &Font) -> Self {
-        let mut screen = Screen::new([[0; 3]; 256]);
-        screen.pixels.fill(0);
-        font.draw(&mut screen, 0, BASELINE, "ARgyl1|", 1);
-        let rows: Vec<usize> = (0..ROW)
-            .filter(|&y| screen.pixels[y * WIDTH..(y + 1) * WIDTH].contains(&1))
-            .collect();
-        let ink = match (rows.first(), rows.last()) {
+        let rows = |text: &str| {
+            let mut screen = Screen::new([[0; 3]; 256]);
+            screen.pixels.fill(0);
+            font.draw(&mut screen, 0, BASELINE, text, 1);
+            (0..ROW)
+                .filter(|&y| screen.pixels[y * WIDTH..(y + 1) * WIDTH].contains(&1))
+                .collect::<Vec<_>>()
+        };
+        let all = rows("ARgyl1|");
+        let ink = match (all.first(), all.last()) {
             (Some(&a), Some(&b)) => (a as u32, b as u32 + 1),
             _ => (4, 20),
         };
+        let cap = rows("H").first().map_or(8, |&y| y as i32);
         Self {
             creator,
             picture: None,
             labels: HashMap::new(),
             ink,
+            cap,
         }
     }
 
@@ -399,7 +643,7 @@ impl<'a> Painter<'a> {
         self.picture = None;
     }
 
-    /// Lettering in one colour on a clear row. An outlined label is one
+    /// Lettering in one colour on a clear strip. An outlined label is one
     /// font pixel larger all round, with a dark ring around every stroke.
     fn label(
         &mut self,
@@ -407,10 +651,10 @@ impl<'a> Painter<'a> {
         text: &str,
         colour: [u8; 3],
         outline: bool,
-    ) -> Result<(), String> {
+    ) -> Result<u32, String> {
         let key = (text.to_owned(), colour, outline);
-        if self.labels.contains_key(&key) {
-            return Ok(());
+        if let Some((_, width)) = self.labels.get(&key) {
+            return Ok(*width);
         }
         let border = usize::from(outline);
         let width = font.width(text).clamp(1, WIDTH as i16 - 2) as usize + 2 * border;
@@ -451,7 +695,67 @@ impl<'a> Painter<'a> {
         texture.set_blend_mode(BlendMode::Blend);
         texture.set_scale_mode(ScaleMode::Nearest);
         self.labels.insert(key, (texture, width as u32));
-        Ok(())
+        Ok(width as u32)
+    }
+
+    /// Lettering on the page grid, the top of its capitals at `cap_y`.
+    /// Squeezed to `most` units across when it is wider.
+    #[allow(clippy::too_many_arguments)]
+    fn write(
+        &mut self,
+        canvas: &mut WindowCanvas,
+        g: &Geometry,
+        font: &Font,
+        text: &str,
+        colour: [u8; 3],
+        x: i32,
+        cap_y: i32,
+        most: Option<i32>,
+    ) -> Result<(), String> {
+        let width = self.label(font, text, colour, false)? as i32;
+        let shown = most.map_or(width, |most| width.min(most));
+        let top = cap_y - self.cap;
+        let (left, upper) = (g.x(x), g.y(top));
+        let rect = FRect::new(
+            left,
+            upper,
+            g.x(x + shown) - left,
+            g.y(top + ROW as i32) - upper,
+        );
+        let (texture, _) = &self.labels[&(text.to_owned(), colour, false)];
+        canvas.copy(texture, None, rect).map_err(|e| e.to_string())
+    }
+
+    /// Lettering centred on `middle`, as the PoP2 port centres it.
+    #[allow(clippy::too_many_arguments)]
+    fn centre(
+        &mut self,
+        canvas: &mut WindowCanvas,
+        g: &Geometry,
+        font: &Font,
+        text: &str,
+        colour: [u8; 3],
+        middle: i32,
+        cap_y: i32,
+        most: Option<i32>,
+    ) -> Result<(), String> {
+        let width = i32::from(font.width(text));
+        // Centred on its strokes, as the menus centre their lettering,
+        // not on the blank columns some letters carry.
+        let left = if most.is_some_and(|most| most < width) {
+            middle - most.unwrap_or(width) / 2
+        } else {
+            let (mut first, mut last) = (width, 0);
+            font.ink(text, |gx, _| {
+                first = first.min(gx);
+                last = last.max(gx);
+            });
+            if first > last {
+                (first, last) = (0, width - 1);
+            }
+            middle - (first + last + 1) / 2
+        };
+        self.write(canvas, g, font, text, colour, left, cap_y, most)
     }
 
     /// A room's number in a corner of its picture: no plate, just the
@@ -474,9 +778,9 @@ impl<'a> Painter<'a> {
         while whole > 1.0 && (ink_w + 2.0) * whole + 2.0 * pad > rect.w {
             whole -= 1.0;
         }
-        self.label(font, &text, NUMBER, true)?;
-        let (texture, width) = &self.labels[&(text, NUMBER, true)];
-        let (w, h) = (*width as f32 * whole, (ROW + 2) as f32 * whole);
+        let width = self.label(font, &text, NUMBER, true)?;
+        let (texture, _) = &self.labels[&(text, NUMBER, true)];
+        let (w, h) = (width as f32 * whole, (ROW + 2) as f32 * whole);
         let ink = (self.ink.0 as f32 * whole, (self.ink.1 + 2) as f32 * whole);
         let x = rect.x + rect.w - pad - w;
         let y = if below {
@@ -489,33 +793,8 @@ impl<'a> Painter<'a> {
             .map_err(|e| e.to_string())
     }
 
-    /// Draw text with its row's top left at (x, y), `scale` output pixels
-    /// to a font pixel. Returns the width.
-    #[allow(clippy::too_many_arguments)]
-    fn text(
-        &mut self,
-        canvas: &mut WindowCanvas,
-        font: &Font,
-        text: &str,
-        colour: [u8; 3],
-        x: f32,
-        y: f32,
-        scale: f32,
-    ) -> Result<f32, String> {
-        self.label(font, text, colour, false)?;
-        let (texture, width) = &self.labels[&(text.to_owned(), colour, false)];
-        let w = *width as f32 * scale;
-        canvas
-            .copy(
-                texture,
-                None,
-                FRect::new(x.round(), y.round(), w, ROW as f32 * scale),
-            )
-            .map_err(|e| e.to_string())?;
-        Ok(w)
-    }
-
-    /// A small tag in the corner of a room: lettering on a dark plate.
+    /// Start or End in a corner of its room, on a dark chip, its letters
+    /// a little faded as in the PoP2 port.
     #[allow(clippy::too_many_arguments)]
     fn badge(
         &mut self,
@@ -523,17 +802,66 @@ impl<'a> Painter<'a> {
         font: &Font,
         text: &str,
         colour: [u8; 3],
-        x: f32,
-        y: f32,
+        rect: FRect,
+        pad: f32,
         scale: f32,
-    ) -> Result<f32, String> {
-        let (top, bottom) = (self.ink.0 as f32 * scale, self.ink.1 as f32 * scale);
-        let pad = 2.0 * scale;
-        let width = f32::from(font.width(text)) * scale + 2.0 * pad;
-        let height = bottom - top + 2.0 * pad;
-        fill(canvas, FRect::new(x, y, width, height), [0, 0, 0], 150)?;
-        self.text(canvas, font, text, colour, x + pad, y + pad - top, scale)?;
-        Ok(height)
+        bottom: bool,
+    ) -> Result<(), String> {
+        let (top, low) = (self.ink.0 as f32 * scale, self.ink.1 as f32 * scale);
+        let width = self.label(font, text, colour, false)? as f32 * scale;
+        let (w, h) = (width + 2.0 * pad, low - top + 2.0 * pad);
+        let x = rect.x + pad;
+        let y = if bottom {
+            rect.y + rect.h - pad - h
+        } else {
+            rect.y + pad
+        };
+        fill(canvas, FRect::new(x, y, w, h), [12, 15, 13], 130)?;
+        let (texture, _) = self
+            .labels
+            .get_mut(&(text.to_owned(), colour, false))
+            .ok_or("Missing label")?;
+        texture.set_alpha_mod(158);
+        let at = FRect::new(
+            (x + pad).round(),
+            (y + pad - top).round(),
+            width,
+            ROW as f32 * scale,
+        );
+        let copied = canvas.copy(texture, None, at).map_err(|e| e.to_string());
+        texture.set_alpha_mod(255);
+        copied
+    }
+
+    /// A shape of page units, each filled whole.
+    fn units(
+        canvas: &mut WindowCanvas,
+        g: &Geometry,
+        points: &[(i32, i32)],
+        colour: [u8; 3],
+    ) -> Result<(), String> {
+        for &(x, y) in points {
+            fill(canvas, g.rect(Area::new(x, y, x, y)), colour, 255)?;
+        }
+        Ok(())
+    }
+
+    /// A control's box: lit and edged in gold when it has the focus.
+    fn field(canvas: &mut WindowCanvas, g: &Geometry, area: Area, lit: bool) -> Result<(), String> {
+        let (inside, edge) = if lit {
+            (FIELD_LIT, GOLD)
+        } else {
+            (FIELD, EDGE)
+        };
+        let rect = g.rect(area);
+        fill(canvas, rect, edge, 255)?;
+        let inner = g.rect(Area::new(
+            area.left + 1,
+            area.top + 1,
+            area.right - 1,
+            area.bottom - 1,
+        ));
+        fill(canvas, inner, inside, 255)
     }
 
     pub fn draw(
@@ -545,85 +873,21 @@ impl<'a> Painter<'a> {
         let output = canvas.output_size().map_err(|e| e.to_string())?;
         let g = view.geometry(output);
         canvas.set_blend_mode(BlendMode::Blend);
-        canvas.set_draw_color(BACKGROUND);
+        canvas.set_draw_color(Color::RGB(0, 0, 0));
         canvas.clear();
+        fill(
+            canvas,
+            g.rect(Area::new(0, 0, g.page - 1, PAGE_HEIGHT - 1)),
+            GROUND,
+            255,
+        )?;
         self.picture(canvas, view, &g)?;
-        let u = g.unit;
-        let line = (u * 0.75).round().max(1.0);
-        let scale = (u * 0.67).round().max(1.0);
-        let layout = &view.pictures.layout;
-        for cell in &layout.cells {
-            if !view.selectable.contains(&cell.room)
-                && let Some(rect) = view.room_rect(&g, cell.room)
-            {
-                fill(canvas, rect, [0, 0, 0], 120)?;
-            }
-        }
-        let inset = 2.0 * line + 2.0 * scale;
-        let mut tags: Vec<(u8, &str, [u8; 3])> = vec![(layout.start, "Start", START)];
-        tags.extend(layout.exits.iter().map(|&room| (room, "End", END)));
-        // The numbers belong to the plain map: highlights go over them.
-        if view.numbers {
-            let edge = (u / 4.0).round().max(1.0);
-            let whole = (0.6 * u).round().max(1.0);
-            for room in layout.cells.iter().map(|c| c.room) {
-                let Some(rect) = view.room_rect(&g, room) else {
-                    continue;
-                };
-                // A fine dark line just inside each edge, so neighbours
-                // meet in a double line, and a faint cream one inside it.
-                frame(canvas, rect, edge, [8, 8, 8], 150)?;
-                let inner = FRect::new(
-                    rect.x + edge,
-                    rect.y + edge,
-                    rect.w - 2.0 * edge,
-                    rect.h - 2.0 * edge,
-                );
-                frame(canvas, inner, edge, NUMBER, 38)?;
-                // Below when Start or End in the top left reaches across.
-                let tag = tags
-                    .iter()
-                    .filter(|t| t.0 == room)
-                    .map(|t| font.width(t.1))
-                    .max()
-                    .unwrap_or(-100);
-                let tag_right = rect.x + inset + (f32::from(tag) + 4.0) * scale;
-                let number_left = rect.x + rect.w
-                    - inset
-                    - (f32::from(font.width(&room.to_string())) + 2.0) * whole;
-                let below = tag_right + whole > number_left;
-                self.number(canvas, font, room, rect, inset, whole, below)?;
-            }
-        }
-        // Landmarks first, then the Prince, the pointer and the keyboard.
-        for &(room, _, colour) in &tags {
-            if let Some(rect) = view.room_rect(&g, room) {
-                frame(canvas, rect, line, colour, 170)?;
-            }
-        }
-        if let Some(rect) = view.live_room().and_then(|r| view.room_rect(&g, r)) {
-            frame(canvas, rect, 2.0 * line, CURRENT, 255)?;
-        }
-        for (room, colour) in [(view.hover, HOVER), (view.selected, SELECTED)] {
-            if let Some(rect) = room.and_then(|r| view.room_rect(&g, r)) {
-                fill(canvas, rect, [255, 255, 255], 28)?;
-                frame(canvas, rect, 2.0 * line, colour, 255)?;
-            }
-        }
-        for room in layout.cells.iter().map(|c| c.room) {
-            let Some(rect) = view.room_rect(&g, room) else {
-                continue;
-            };
-            let mut y = rect.y + inset;
-            if view.hover == Some(room) || view.selected == Some(room) {
-                let text = format!("Room {room}");
-                y += self.badge(canvas, font, &text, WHITE, rect.x + inset, y, scale)? + scale;
-            }
-            for &(_, text, colour) in tags.iter().filter(|t| t.0 == room) {
-                y += self.badge(canvas, font, text, colour, rect.x + inset, y, scale)? + scale;
-            }
-        }
-        self.bars(canvas, view, &g, font)
+        self.marks(canvas, view, &g, font)?;
+        self.toolbar(canvas, view, &g, font)?;
+        self.footer(canvas, view, &g, font)?;
+        self.room_tip(canvas, view, &g, font)?;
+        self.tooltip(canvas, view, &g, font)?;
+        self.list(canvas, view, &g, font)
     }
 
     fn picture(
@@ -664,7 +928,9 @@ impl<'a> Painter<'a> {
         Ok(())
     }
 
-    fn bars(
+    /// The rooms' marks: dimmed walls, numbers, Start and End, the
+    /// Prince, the keyboard's choice and the pointer.
+    fn marks(
         &mut self,
         canvas: &mut WindowCanvas,
         view: &DevMap,
@@ -672,89 +938,366 @@ impl<'a> Painter<'a> {
         font: &Font,
     ) -> Result<(), String> {
         let u = g.unit;
-        let t = g.text();
-        let bar = g.bar();
-        let rule = u.round().max(1.0);
-        let footer = g.height - bar;
-        fill(canvas, FRect::new(0.0, 0.0, g.width, bar), WHITE, 255)?;
+        let line = g.line();
+        let scale = (u * 0.67).round().max(1.0);
+        let pad = (1.5 * scale).round().max(1.0);
+        let layout = &view.pictures.layout;
+        for cell in &layout.cells {
+            if !view.selectable.contains(&cell.room)
+                && let Some(rect) = view.room_rect(g, cell.room)
+            {
+                fill(canvas, rect, [0, 0, 0], 120)?;
+            }
+        }
+        let mut tags: Vec<(u8, &str, [u8; 3])> = vec![(layout.start, "Start", START)];
+        tags.extend(layout.exits.iter().map(|&room| (room, "End", END)));
+        // The numbers belong to the plain map: highlights go over them.
+        if view.numbers {
+            let edge = (u / 4.0).round().max(1.0);
+            let whole = (0.6 * u).round().max(1.0);
+            for room in layout.cells.iter().map(|c| c.room) {
+                let Some(rect) = view.room_rect(g, room) else {
+                    continue;
+                };
+                // A fine dark line just inside each edge, so neighbours
+                // meet in a double line, and a faint cream one inside it.
+                frame(canvas, rect, edge, [8, 8, 8], 150)?;
+                let inner = FRect::new(
+                    rect.x + edge,
+                    rect.y + edge,
+                    rect.w - 2.0 * edge,
+                    rect.h - 2.0 * edge,
+                );
+                frame(canvas, inner, edge, NUMBER, 38)?;
+                // Below when Start in the top left reaches across.
+                let start = tags
+                    .iter()
+                    .filter(|t| t.0 == room && t.1 == "Start")
+                    .map(|t| font.width(t.1))
+                    .max()
+                    .unwrap_or(-100);
+                let tag_right = rect.x + 2.0 * pad + f32::from(start) * scale + pad;
+                let number_left = rect.x + rect.w
+                    - 2.0 * pad
+                    - (f32::from(font.width(&room.to_string())) + 2.0) * whole;
+                let below = tag_right + whole > number_left;
+                self.number(canvas, font, room, rect, 2.0 * pad, whole, below)?;
+            }
+        }
+        let live = view.live_room();
+        let chosen = view.selected.filter(|_| view.keyboard);
+        let marked =
+            |room: u8| view.hover == Some(room) || live == Some(room) || chosen == Some(room);
+        // Landmarks are faint and give way to the brighter marks.
+        for &(room, _, colour) in &tags {
+            if !marked(room)
+                && let Some(rect) = view.room_rect(g, room)
+            {
+                frame(canvas, rect, line, colour, 85)?;
+            }
+        }
+        for &(room, text, colour) in &tags {
+            if let Some(rect) = view.room_rect(g, room) {
+                self.badge(canvas, font, text, colour, rect, pad, scale, text == "End")?;
+            }
+        }
+        if let Some(rect) = chosen.and_then(|r| view.room_rect(g, r)) {
+            frame(canvas, rect, line, TEXT, 255)?;
+        }
+        if let Some(rect) = live.and_then(|r| view.room_rect(g, r)) {
+            frame(canvas, rect, line, CURRENT, 255)?;
+        }
+        if let Some(rect) = view.hover.and_then(|r| view.room_rect(g, r)) {
+            fill(canvas, rect, [255, 255, 255], 40)?;
+            frame(canvas, rect, 2.0 * line, GOLD, 255)?;
+        }
+        Ok(())
+    }
+
+    fn toolbar(
+        &mut self,
+        canvas: &mut WindowCanvas,
+        view: &DevMap,
+        g: &Geometry,
+        font: &Font,
+    ) -> Result<(), String> {
+        let page = g.page;
+        fill(canvas, g.rect(Area::new(12, 47, page - 10, 47)), RULE, 255)?;
+        for control in [
+            Control::Back,
+            Control::Previous,
+            Control::Level,
+            Control::Next,
+            Control::Numbers,
+        ] {
+            let area = DevMap::area(page, control);
+            Self::field(canvas, g, area, view.focus == control)?;
+            let (cx, cy) = (area.middle(), (area.top + area.bottom) / 2);
+            let ink = if view.enabled(control) { TEXT } else { DIM };
+            match control {
+                Control::Back => {
+                    let mut arrow = stroke(&[(cx + 7, cy), (cx - 6, cy)]);
+                    arrow.extend(stroke(&[(cx, cy - 6), (cx - 6, cy), (cx, cy + 6)]));
+                    Self::units(canvas, g, &arrow, ink)?;
+                }
+                Control::Previous | Control::Next => {
+                    let d = if control == Control::Next { 1 } else { -1 };
+                    let chevron =
+                        stroke(&[(cx - d * 3, cy - 5), (cx + d * 3, cy), (cx - d * 3, cy + 5)]);
+                    Self::units(canvas, g, &chevron, ink)?;
+                }
+                Control::Level => {
+                    let text = format!("Level {}", view.level);
+                    let most = area.right - area.left - 34;
+                    self.centre(
+                        canvas,
+                        g,
+                        font,
+                        &text,
+                        TEXT,
+                        cx - 6,
+                        area.top + 8,
+                        Some(most),
+                    )?;
+                    // The list's little triangle.
+                    let (r, t) = (area.right, area.top + 10);
+                    let triangle: Vec<(i32, i32)> = (0..5)
+                        .flat_map(|row| ((r - 15 + row)..=(r - 7 - row)).map(move |x| (x, t + row)))
+                        .collect();
+                    Self::units(canvas, g, &triangle, TEXT)?;
+                }
+                Control::Numbers => {
+                    let (x1, y1) = (area.left, area.top);
+                    let check = Area::new(x1 + 8, y1 + 7, x1 + 19, y1 + 18);
+                    fill(canvas, g.rect(check), BOX_EDGE, 255)?;
+                    fill(
+                        canvas,
+                        g.rect(Area::new(
+                            check.left + 1,
+                            check.top + 1,
+                            check.right - 1,
+                            check.bottom - 1,
+                        )),
+                        WELL,
+                        255,
+                    )?;
+                    if view.numbers {
+                        let tick =
+                            stroke(&[(x1 + 10, y1 + 12), (x1 + 13, y1 + 15), (x1 + 17, y1 + 9)]);
+                        Self::units(canvas, g, &tick, GOLD)?;
+                    }
+                    let most = area.right - x1 - 36;
+                    self.write(
+                        canvas,
+                        g,
+                        font,
+                        NUMBERS_LABEL,
+                        TEXT,
+                        x1 + 28,
+                        y1 + 8,
+                        Some(most),
+                    )?;
+                }
+                _ => (),
+            }
+        }
+        Ok(())
+    }
+
+    fn footer(
+        &mut self,
+        canvas: &mut WindowCanvas,
+        view: &DevMap,
+        g: &Geometry,
+        font: &Font,
+    ) -> Result<(), String> {
+        let page = g.page;
         fill(
             canvas,
-            FRect::new(0.0, bar - rule, g.width, rule),
-            BLACK,
+            g.rect(Area::new(12, 356, page - 10, 356)),
+            RULE,
             255,
         )?;
-        fill(canvas, FRect::new(0.0, footer, g.width, bar), WHITE, 255)?;
-        fill(canvas, FRect::new(0.0, footer, g.width, rule), BLACK, 255)?;
-        // The lettering sits on its row as in the menu bar.
-        let row = |top: f32| top + ((bar - ROW as f32 * t) / 2.0).round();
-        self.text(canvas, font, "Game Map", BLACK, 11.0 * u, row(0.0), t)?;
-        let title = view.title();
-        let title_w = f32::from(font.width(&title)) * t;
-        self.text(
+        let back = view
+            .return_room()
+            .map_or("Return to last room".to_string(), |room| {
+                format!("Return to Room {room}")
+            });
+        for (control, label) in [
+            (Control::Return, back.as_str()),
+            (Control::Go, "Go"),
+            (Control::Resume, "Resume"),
+        ] {
+            let area = DevMap::area(page, control);
+            Self::field(
+                canvas,
+                g,
+                area,
+                view.focus == control && view.enabled(control),
+            )?;
+            let ink = if view.enabled(control) { TEXT } else { DIM };
+            let most = area.right - area.left - 12;
+            self.centre(
+                canvas,
+                g,
+                font,
+                label,
+                ink,
+                area.middle(),
+                area.top + 7,
+                Some(most),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The pointer's room: its caption in gold above it, or below when
+    /// it is at the top of the map.
+    fn room_tip(
+        &mut self,
+        canvas: &mut WindowCanvas,
+        view: &DevMap,
+        g: &Geometry,
+        font: &Font,
+    ) -> Result<(), String> {
+        let Some(room) = view.hover else {
+            return Ok(());
+        };
+        let Some(rect) = view.room_rect(g, room) else {
+            return Ok(());
+        };
+        let text = view.caption(room);
+        let u = g.unit;
+        let width = (i32::from(font.width(&text)) + 12) as f32 * u;
+        let height = 18.0 * u;
+        let x = (rect.x + (rect.w - width) / 2.0)
+            .clamp(g.map.x, (g.map.x + g.map.w - width).max(g.map.x))
+            .round();
+        let y = if rect.y - 20.0 * u >= g.map.y {
+            rect.y - 20.0 * u
+        } else {
+            rect.y + rect.h + 3.0 * u
+        }
+        .round();
+        self.tip(canvas, g, font, &text, x, y, width, height)
+    }
+
+    /// A gold tip on a dark plate, its lettering on the page grid.
+    #[allow(clippy::too_many_arguments)]
+    fn tip(
+        &mut self,
+        canvas: &mut WindowCanvas,
+        g: &Geometry,
+        font: &Font,
+        text: &str,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    ) -> Result<(), String> {
+        let rule = g.unit.round().max(1.0);
+        fill(canvas, FRect::new(x, y, width, height), GOLD, 255)?;
+        fill(
             canvas,
-            font,
-            &title,
-            BLACK,
-            g.width / 2.0 - title_w / 2.0,
-            row(0.0),
-            t,
+            FRect::new(x + rule, y + rule, width - 2.0 * rule, height - 2.0 * rule),
+            TIP,
+            255,
         )?;
-        self.text(
+        let label = self.label(font, text, GOLD, false)? as f32 * g.unit;
+        let (texture, _) = &self.labels[&(text.to_owned(), GOLD, false)];
+        let top = y + (4 - self.cap) as f32 * g.unit;
+        let at = FRect::new(
+            (x + 6.0 * g.unit).round(),
+            top.round(),
+            label.round(),
+            (ROW as f32 * g.unit).round(),
+        );
+        canvas.copy(texture, None, at).map_err(|e| e.to_string())
+    }
+
+    fn tooltip(
+        &mut self,
+        canvas: &mut WindowCanvas,
+        view: &DevMap,
+        g: &Geometry,
+        font: &Font,
+    ) -> Result<(), String> {
+        let (Some(text), Some(control)) = (view.tooltip(), view.hovered) else {
+            return Ok(());
+        };
+        if view.dropdown.is_some() {
+            return Ok(());
+        }
+        let area = DevMap::area(g.page, control);
+        let width = i32::from(font.width(text)) + 12;
+        let left = area.left.min(g.page - 10 - width);
+        let top = area.bottom + 3;
+        let x = g.x(left);
+        let y = g.y(top);
+        let (w, h) = (g.x(left + width) - x, g.y(top + 18) - y);
+        self.tip(canvas, g, font, text, x, y, w, h)
+    }
+
+    /// The open level list, over everything.
+    fn list(
+        &mut self,
+        canvas: &mut WindowCanvas,
+        view: &DevMap,
+        g: &Geometry,
+        font: &Font,
+    ) -> Result<(), String> {
+        let Some(lit) = view.dropdown else {
+            return Ok(());
+        };
+        let count = DevMap::levels();
+        let first = DevMap::option_area(g.page, 0);
+        let whole = Area::new(
+            first.left,
+            first.top,
+            first.right,
+            first.top + count * OPTION_HEIGHT,
+        );
+        fill(canvas, g.rect(whole), GOLD, 255)?;
+        fill(
             canvas,
-            font,
-            &view.status(),
-            BLACK,
-            11.0 * u,
-            row(footer),
-            t,
+            g.rect(Area::new(
+                whole.left + 1,
+                whole.top + 1,
+                whole.right - 1,
+                whole.bottom - 1,
+            )),
+            FIELD,
+            255,
         )?;
-        for (button, rect) in view.buttons(g, font) {
-            let label = match button {
-                Button::Tools => TOOLS_LABEL,
-                Button::Previous => "<",
-                Button::Next => ">",
-                Button::Numbers => NUMBERS_LABEL,
-                Button::Resume => "Resume",
-            };
-            let enabled = view.enabled(button);
-            let hot = view.hover_button == Some(button);
-            fill(canvas, rect, BLACK, 255)?;
-            if !hot {
-                let inner = FRect::new(
-                    rect.x + rule,
-                    rect.y + rule,
-                    rect.w - 2.0 * rule,
-                    rect.h - 2.0 * rule,
-                );
-                fill(canvas, inner, WHITE, 255)?;
+        for i in 0..count {
+            let level = LEVELS.start() + i as u8;
+            let row = DevMap::option_area(g.page, i);
+            if level == lit {
+                fill(
+                    canvas,
+                    g.rect(Area::new(
+                        row.left + 1,
+                        row.top + 1,
+                        row.right - 1,
+                        row.bottom - 1,
+                    )),
+                    LIST_LIT,
+                    255,
+                )?;
             }
-            let colour = match (enabled, hot) {
-                (false, _) => [160, 160, 160],
-                (true, true) => WHITE,
-                (true, false) => BLACK,
-            };
-            let w = f32::from(font.width(label)) * t;
-            let top = if button == Button::Resume {
-                footer
-            } else {
-                0.0
-            };
-            let mut x = rect.x + (rect.w - w) / 2.0;
-            if button == Button::Numbers {
-                // A check box like the menus' marks, then the label.
-                let ink = if hot { WHITE } else { BLACK };
-                let side = (10.0 * u).round();
-                let bx = rect.x + (6.0 * u).round();
-                let by = rect.y + ((rect.h - side) / 2.0).round();
-                frame(canvas, FRect::new(bx, by, side, side), rule, ink, 255)?;
-                if view.numbers {
-                    let mark = (side / 2.0).round();
-                    let at = ((side - mark) / 2.0).round();
-                    fill(canvas, FRect::new(bx + at, by + at, mark, mark), ink, 255)?;
-                }
-                x = bx + side + (6.0 * u).round();
-            }
-            self.text(canvas, font, label, colour, x, row(top), t)?;
+            let colour = if level == view.level { GOLD } else { TEXT };
+            let most = row.right - row.left - 20;
+            let text = format!("Level {level}");
+            self.write(
+                canvas,
+                g,
+                font,
+                &text,
+                colour,
+                row.left + 10,
+                row.top + 5,
+                Some(most),
+            )?;
         }
         Ok(())
     }
@@ -800,103 +1343,80 @@ mod tests {
             exits: vec![3],
         };
         let (width, height) = (3 * ROOM_WIDTH, 2 * ROOM_PITCH + 6);
-        DevMap {
+        let pictures = Pictures {
+            number: level,
+            layout,
+            pixels: vec![0; width * height * 3],
+            width,
+            height,
+        };
+        let mut returns = vec![None; 15];
+        returns[usize::from(level)] = Some(3);
+        DevMap::new(
             level,
-            pictures: Pictures {
-                number: level,
-                layout,
-                pixels: vec![0; width * height * 3],
-                width,
-                height,
-            },
-            selectable: vec![1, 2, 3],
-            hover: None,
-            hover_button: None,
-            selected: None,
-            live: Some((level, 2)),
-            numbers: false,
-        }
+            vec![1, 2, 3],
+            pictures,
+            Some((level, 2)),
+            returns,
+            false,
+        )
     }
 
     fn centre(r: FRect) -> (f32, f32) {
         (r.x + r.w / 2.0, r.y + r.h / 2.0)
     }
 
+    fn click(view: &mut DevMap, output: (u32, u32), control: Control) -> Option<Action> {
+        let g = view.geometry(output);
+        let (x, y) = centre(g.rect(DevMap::area(g.page, control)));
+        view.pointer(output, x, y, true)
+    }
+
     #[test]
-    fn the_map_fills_the_space_between_the_bars_and_keeps_its_shape() {
+    fn the_page_fills_the_window_and_the_map_keeps_its_shape() {
         let view = sample(3);
-        for output in [(640, 400), (1920, 1200), (1920, 1080), (2560, 1080)] {
+        for output in [
+            (640, 400),
+            (1920, 1200),
+            (1920, 1080),
+            (2560, 1080),
+            (1024, 768),
+        ] {
             let g = view.geometry(output);
             let (w, h) = (output.0 as f32, output.1 as f32);
-            assert!(g.map.x >= 0.0 && g.map.x + g.map.w <= w + 0.5);
-            assert!(g.map.y >= g.bar() && g.map.y + g.map.h <= h - g.bar() + 0.5);
+            // The page reaches across a wide window and keeps square units.
+            assert!(g.page >= PAGE_WIDTH);
+            assert!(
+                g.x(g.page) <= w + 0.5 && g.y(PAGE_HEIGHT) <= h + 0.5,
+                "{output:?}"
+            );
+            assert!(w - g.x(g.page) < 2.0 * g.unit || h - g.y(PAGE_HEIGHT) < 2.0 * g.unit);
+            let area = g.rect(DevMap::area(g.page, Control::Map));
+            assert!(g.map.x >= area.x - 0.5 && g.map.x + g.map.w <= area.x + area.w + 0.5);
+            assert!(g.map.y >= area.y - 0.5 && g.map.y + g.map.h <= area.y + area.h + 0.5);
             let shape = g.map.w / g.map.h;
             let picture = view.pictures.width as f32 / view.pictures.height as f32;
             assert!((shape - picture).abs() < 0.02, "{output:?}");
-            // It reaches the margins across or between the bars.
-            let margin = MARGIN * g.unit;
-            let across = (g.map.w - (w - 2.0 * margin)).abs() < 1.0;
-            let down = (g.map.h - (h - 2.0 * (g.bar() + margin))).abs() < 1.0;
-            assert!(across || down, "{output:?}");
         }
+        // A 16:9 window gives a wider page rather than a stretched one.
+        assert!(view.geometry((1920, 1080)).page > 640);
     }
 
     #[test]
-    fn clicking_a_room_starts_there_and_walls_do_nothing() {
-        let font = Font::default();
-        let mut view = sample(3);
-        let output = (1920, 1200);
-        let g = view.geometry(output);
-        let (x, y) = centre(view.room_rect(&g, 3).unwrap());
-        assert_eq!(view.pointer(&font, output, x, y, false), None);
-        assert_eq!(view.hover, Some(3));
-        assert_eq!(view.status(), "Room 3, end");
-        assert_eq!(
-            view.pointer(&font, output, x, y, true),
-            Some(Action::Teleport(3, 3))
-        );
-        let (x, y) = centre(view.room_rect(&g, 4).unwrap());
-        assert_eq!(view.pointer(&font, output, x, y, true), None);
-        assert_eq!(view.hover, None);
-        assert_eq!(view.pointer(&font, output, 1.0, 1.0, true), None);
-        view.leave();
-        assert_eq!(view.status(), "Choose a room to play from there");
-    }
-
-    #[test]
-    fn the_bar_buttons_go_back_change_level_and_resume() {
-        let font = Font::default();
-        let output = (1280, 800);
-        for (level, previous, next) in [(1, false, true), (7, true, true), (14, true, false)] {
-            let mut view = sample(level);
-            let g = view.geometry(output);
-            let buttons = view.buttons(&g, &font);
-            let click = |view: &mut DevMap, i: usize| {
-                let (x, y) = centre(buttons[i].1);
-                view.pointer(&font, output, x, y, true)
-            };
-            assert_eq!(click(&mut view, 0), Some(Action::Tools));
-            assert_eq!(
-                click(&mut view, 1),
-                previous.then_some(Action::Level(level - 1))
-            );
-            assert_eq!(
-                click(&mut view, 2),
-                next.then_some(Action::Level(level + 1))
-            );
-            assert_eq!(click(&mut view, 3), Some(Action::Numbers));
-            assert!(view.numbers);
-            assert_eq!(click(&mut view, 3), Some(Action::Numbers));
-            assert!(!view.numbers);
-            assert_eq!(click(&mut view, 4), Some(Action::Close));
-            // The controls do not overlap one another.
-            for (i, (_, a)) in buttons.iter().enumerate() {
-                for (_, b) in &buttons[i + 1..] {
+    fn the_controls_stay_apart_on_every_page() {
+        let view = sample(3);
+        for output in [(640, 400), (2560, 1080)] {
+            let page = view.geometry(output).page;
+            let areas: Vec<Area> = ORDER.iter().map(|&c| DevMap::area(page, c)).collect();
+            for (i, a) in areas.iter().enumerate() {
+                assert!(a.left >= 0 && a.right < page && a.bottom < PAGE_HEIGHT);
+                for b in &areas[i + 1..] {
                     assert!(
-                        a.x + a.w <= b.x
-                            || b.x + b.w <= a.x
-                            || a.y + a.h <= b.y
-                            || b.y + b.h <= a.y
+                        a.right < b.left
+                            || b.right < a.left
+                            || a.bottom < b.top
+                            || b.bottom < a.top,
+                        "{a:?} {b:?}"
                     );
                 }
             }
@@ -904,29 +1424,135 @@ mod tests {
     }
 
     #[test]
+    fn clicking_a_room_starts_there_and_walls_do_nothing() {
+        let mut view = sample(3);
+        let output = (1920, 1200);
+        let g = view.geometry(output);
+        let (x, y) = centre(view.room_rect(&g, 3).unwrap());
+        assert_eq!(view.pointer(output, x, y, false), None);
+        assert_eq!(view.hover, Some(3));
+        assert_eq!(view.caption(3), "Room 3 - End");
+        assert_eq!(
+            view.pointer(output, x, y, true),
+            Some(Action::Teleport(3, 3))
+        );
+        let (x, y) = centre(view.room_rect(&g, 4).unwrap());
+        assert_eq!(view.pointer(output, x, y, true), None);
+        assert_eq!(view.hover, None);
+        assert_eq!(view.pointer(output, 1.0, 1.0, true), None);
+        view.leave();
+        assert_eq!(view.hover, None);
+    }
+
+    #[test]
+    fn the_toolbar_and_the_footer_do_what_they_say() {
+        let output = (1280, 800);
+        for (level, previous, next) in [(1, false, true), (7, true, true), (14, true, false)] {
+            let mut view = sample(level);
+            assert_eq!(click(&mut view, output, Control::Back), Some(Action::Tools));
+            assert_eq!(
+                click(&mut view, output, Control::Previous),
+                previous.then_some(Action::Level(level - 1))
+            );
+            assert_eq!(
+                click(&mut view, output, Control::Next),
+                next.then_some(Action::Level(level + 1))
+            );
+            assert_eq!(
+                click(&mut view, output, Control::Numbers),
+                Some(Action::Numbers)
+            );
+            assert!(view.numbers);
+            assert_eq!(
+                click(&mut view, output, Control::Resume),
+                Some(Action::Close)
+            );
+            // Return goes back to the room the level began again from,
+            // Go to the Prince's room until another is chosen.
+            assert_eq!(
+                click(&mut view, output, Control::Return),
+                Some(Action::Teleport(level, 3))
+            );
+            assert_eq!(
+                click(&mut view, output, Control::Go),
+                Some(Action::Teleport(level, 2))
+            );
+        }
+        let mut view = sample(5);
+        view.returns = vec![None; 15];
+        assert_eq!(click(&mut view, output, Control::Return), None);
+    }
+
+    #[test]
+    fn the_level_list_opens_below_its_box() {
+        let output = (1280, 800);
+        let mut view = sample(5);
+        assert_eq!(click(&mut view, output, Control::Level), None);
+        assert_eq!(view.dropdown, Some(5));
+        let g = view.geometry(output);
+        let (x, y) = centre(g.rect(DevMap::option_area(g.page, 8)));
+        assert_eq!(view.pointer(output, x, y, false), None);
+        assert_eq!(view.dropdown, Some(9));
+        assert_eq!(view.pointer(output, x, y, true), Some(Action::Level(9)));
+        assert_eq!(view.dropdown, None);
+        // By keyboard: Escape closes the list before it leaves the map.
+        view.focus = Control::Level;
+        assert_eq!(view.key(Keycode::Return, false), None);
+        assert_eq!(view.key(Keycode::Down, false), None);
+        assert_eq!(view.key(Keycode::Escape, false), None);
+        assert_eq!(view.dropdown, None);
+        assert_eq!(view.key(Keycode::Return, false), None);
+        assert_eq!(view.key(Keycode::Up, false), None);
+        assert_eq!(view.key(Keycode::Return, false), Some(Action::Level(4)));
+        assert_eq!(view.key(Keycode::Escape, false), Some(Action::Tools));
+    }
+
+    #[test]
     fn keys_walk_the_rooms_and_enter_starts_there() {
         let mut view = sample(5);
-        assert_eq!(view.key(Keycode::Return), None);
-        // The first arrow leaves the Prince's room.
-        assert_eq!(view.key(Keycode::Right), None);
+        // Enter starts in the Prince's room until another is chosen.
+        assert_eq!(
+            view.key(Keycode::Return, false),
+            Some(Action::Teleport(5, 2))
+        );
+        assert_eq!(view.key(Keycode::Right, false), None);
         assert_eq!(view.selected, Some(3));
-        assert_eq!(view.key(Keycode::Right), None);
+        assert_eq!(view.key(Keycode::Right, false), None);
         assert_eq!(view.selected, Some(3));
         // Room 4 below has nowhere to stand.
-        assert_eq!(view.key(Keycode::Down), None);
+        assert_eq!(view.key(Keycode::Down, false), None);
         assert_eq!(view.selected, Some(3));
-        view.key(Keycode::Left);
-        view.key(Keycode::Left);
-        assert_eq!(view.status(), "Room 1, start");
-        assert_eq!(view.key(Keycode::KpEnter), Some(Action::Teleport(5, 1)));
-        assert_eq!(view.key(Keycode::PageUp), Some(Action::Level(4)));
-        assert_eq!(view.key(Keycode::Period), Some(Action::Level(6)));
-        assert_eq!(view.key(Keycode::N), Some(Action::Numbers));
+        view.key(Keycode::Left, false);
+        view.key(Keycode::Left, false);
+        assert_eq!(view.caption(1), "Room 1 - Start");
+        assert_eq!(
+            view.key(Keycode::KpEnter, false),
+            Some(Action::Teleport(5, 1))
+        );
+        assert_eq!(view.key(Keycode::PageUp, false), Some(Action::Level(4)));
+        assert_eq!(view.key(Keycode::Period, false), Some(Action::Level(6)));
+        assert_eq!(view.key(Keycode::N, false), Some(Action::Numbers));
         assert!(view.numbers);
-        assert_eq!(view.key(Keycode::F3), Some(Action::Close));
-        assert_eq!(view.key(Keycode::Escape), Some(Action::Tools));
-        assert_eq!(sample(1).key(Keycode::Comma), None);
-        assert_eq!(sample(14).key(Keycode::PageDown), None);
+        // Tab leaves the map for the footer, then the arrows move along.
+        view.key(Keycode::Tab, false);
+        assert_eq!(view.focus, Control::Return);
+        view.key(Keycode::Right, false);
+        assert_eq!(view.focus, Control::Go);
+        view.key(Keycode::Tab, true);
+        view.key(Keycode::Tab, true);
+        assert_eq!(view.focus, Control::Map);
+        assert_eq!(view.key(Keycode::F3, false), Some(Action::Close));
+        assert_eq!(view.key(Keycode::Escape, false), Some(Action::Tools));
+        assert_eq!(sample(1).key(Keycode::Comma, false), None);
+        assert_eq!(sample(14).key(Keycode::PageDown, false), None);
+    }
+
+    #[test]
+    fn arrows_are_two_units_thick() {
+        let points = stroke(&[(0, 0), (6, 0)]);
+        assert!(points.contains(&(0, 1)) && points.contains(&(6, 1)));
+        let points = stroke(&[(0, 0), (3, 5)]);
+        assert!(points.contains(&(1, 0)) && points.contains(&(3, 5)));
     }
 
     #[test]
