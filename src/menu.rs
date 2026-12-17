@@ -292,8 +292,9 @@ impl GameMenu {
     pub fn new(page: Page) -> Self {
         Self {
             page,
-            // New game sits on the right and is chosen first, as in PoP2.
-            focus: usize::from(page == Page::Confirm),
+            // New game sits on the right, but Cancel is chosen first, as in
+            // the PoP2 port, so a stray Enter never ends a game.
+            focus: 0,
             back_to_menu: false,
             options_back_to_menu: false,
             dropdown: None,
@@ -318,10 +319,6 @@ impl GameMenu {
         self.drag = None;
         self.listening = false;
         self.note.clear();
-        if page == Page::Confirm {
-            // New game sits on the right and is chosen first, as in PoP2.
-            self.focus = 1;
-        }
     }
 
     pub fn show_saves(&mut self, browser: SaveBrowser) {
@@ -1713,6 +1710,14 @@ mod tests {
         assert_eq!((resume.left, resume.right), (map.left, map.right));
         assert!(peaceful.right < god.left);
         assert_eq!(map.left - panel.left, panel.right - map.right);
+    }
+
+    #[test]
+    fn the_new_game_question_starts_on_cancel() {
+        assert_eq!(GameMenu::new(Page::Confirm).focus, 0);
+        let mut menu = GameMenu::new(Page::Menu);
+        menu.show(Page::Confirm);
+        assert_eq!(menu.focus, 0);
     }
 
     #[test]
