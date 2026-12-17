@@ -31,7 +31,7 @@ fn encode(files: &[hfs::File]) -> Result<Vec<u8>, String> {
     let parent = files
         .iter()
         .find(|f| f.name == NAMES[0])
-        .ok_or("Prince of Persia was not found on this disk")?
+        .ok_or("This Macintosh disk does not contain Prince of Persia. Choose the image that holds the game itself: the Prince of Persia application with its Persia(COLOR), Persia(LC) and Persia(BW) files.")?
         .parent;
     let mut out = MAGIC.to_vec();
     for name in NAMES {
@@ -83,11 +83,44 @@ fn replace(dir: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The largest image read whole. The CD Collection is about 29 MB; a hard
+/// disk image of an emulated Mac with the game installed can be larger.
+const IMAGE_LIMIT: usize = 1024 * 1024 * 1024;
+
 pub fn import(image: &Path, dir: &Path) -> Result<(), String> {
-    let files = hfs::files(&read(image, 64 * 1024 * 1024)?)?;
+    let bytes = read_image(image)?;
+    let tail = &bytes[bytes.len().saturating_sub(512)..];
+    let files = hfs::files(&bytes).map_err(|e| hfs::explain(&bytes, tail, &e))?;
     let bytes = encode(&files)?;
-    verify(&bytes)?;
+    verify(&bytes).map_err(|_| {
+        "This copy of Prince of Persia is not the supported Macintosh 1.0 version. It may be another edition, a demo or a changed copy.".to_string()
+    })?;
     replace(dir, &bytes).map_err(|e| format!("{}: {e}", dir.display()))
+}
+
+/// The whole image, or what is wrong with one too large to hold the game.
+fn read_image(path: &Path) -> Result<Vec<u8>, String> {
+    let fail = |e: std::io::Error| format!("{}: {e}", path.display());
+    let mut file = fs::File::open(path).map_err(fail)?;
+    let size = file.metadata().map_err(fail)?.len();
+    if size <= IMAGE_LIMIT as u64 {
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(fail)?;
+        return Ok(bytes);
+    }
+    use std::io::{Seek, SeekFrom};
+    let mut head = vec![0; 1024 * 1024 + 4096];
+    file.read_exact(&mut head).map_err(fail)?;
+    let mut tail = vec![0; 512];
+    file.seek(SeekFrom::End(-512)).map_err(fail)?;
+    file.read_exact(&mut tail).map_err(fail)?;
+    if hfs::has_volume(&head) {
+        return Err(format!(
+            "{} is larger than 1 GB, too large to import. Copy the Prince of Persia folder onto a smaller disk image, then choose that.",
+            path.display()
+        ));
+    }
+    Err(hfs::explain(&head, &tail, "the image is too large"))
 }
 
 pub fn load(dir: &Path) -> Result<Vec<u8>, String> {

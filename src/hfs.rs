@@ -35,10 +35,7 @@ fn blocks(bytes: &[u8], size: usize, start: usize, count: usize) -> Result<&[u8]
     Ok(&bytes[start * size..end * size])
 }
 
-fn volume(image: &[u8]) -> Result<&[u8], String> {
-    if !image.starts_with(b"ER") {
-        return Ok(image);
-    }
+fn partition(image: &[u8]) -> Result<&[u8], String> {
     let size = word(image, 2)?;
     if size < SECTOR || !size.is_power_of_two() {
         return Err("Invalid Apple partition block size".into());
@@ -58,6 +55,98 @@ fn volume(image: &[u8]) -> Result<&[u8], String> {
         }
     }
     Err("No classic HFS partition found".into())
+}
+
+/// How far into an image the volume may start. A DiskCopy 4.2 or
+/// MacBinary header puts it a little later; the search costs little.
+const SEARCH: usize = 1024 * 1024;
+
+/// Where a classic HFS volume may start: in an Apple partition, or where
+/// its master directory block lies 1,024 bytes in, as in a raw disk or
+/// after a wrapper's header. The likeliest comes first.
+fn volumes(image: &[u8]) -> Result<Vec<&[u8]>, String> {
+    if image.starts_with(b"ER") {
+        return Ok(vec![partition(image)?]);
+    }
+    let mut found = Vec::new();
+    let end = image.len().min(SEARCH + 2 * SECTOR);
+    let mut from = 2 * SECTOR;
+    while let Some(at) = image
+        .get(from..end)
+        .and_then(|area| area.windows(2).position(|pair| pair == b"BD"))
+    {
+        let header = from + at;
+        if long(image, header + 20)
+            .is_ok_and(|size| size != 0 && (size as usize).is_multiple_of(SECTOR))
+        {
+            found.push(&image[header - 2 * SECTOR..]);
+        }
+        from = header + 1;
+    }
+    Ok(found)
+}
+
+/// Whether an image starting with `head` seems to hold a classic HFS volume.
+pub fn has_volume(head: &[u8]) -> bool {
+    volumes(head).is_ok_and(|found| !found.is_empty())
+}
+
+/// Leading bytes of archives and encodings that hold a disk image rather
+/// than being one: zip, 7-Zip, RAR, gzip, xz, cabinet and StuffIt.
+const ARCHIVES: [&[u8]; 9] = [
+    b"PK\x03\x04",
+    b"PK\x05\x06",
+    b"7z\xbc\xaf\x27\x1c",
+    b"Rar!\x1a\x07",
+    b"\x1f\x8b\x08",
+    b"\xfd7zXZ\x00",
+    b"MSCF",
+    b"SIT!",
+    b"StuffIt",
+];
+
+/// A raw (2,352-byte) CD sector starts with this synchronisation pattern.
+const CD_SYNC: &[u8] = b"\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x00";
+
+const HFS_PLUS: &str = "This image uses Mac OS Extended (HFS+). The game reads the original Mac OS Standard (HFS) disks: choose an image of the original disk or CD rather than a copy of its files.";
+
+/// What to tell the player about an image the reader could not use, from
+/// the first megabyte or so of it (`head`), its last 512 bytes (`tail`)
+/// and the reader's own `error`.
+pub fn explain(head: &[u8], tail: &[u8], error: &str) -> String {
+    let archive = ARCHIVES.iter().any(|sign| head.starts_with(sign))
+        || (head.starts_with(b"BZh") && head.get(3).is_some_and(u8::is_ascii_digit))
+        || head
+            .get(..head.len().min(1024))
+            .is_some_and(|start| contains(start, b"(This file must be converted with BinHex"));
+    let hfs_plus = (2 * SECTOR..head.len().saturating_sub(4))
+        .step_by(SECTOR)
+        .any(|at| matches!(&head[at..at + 4], b"H+\0\x04" | b"HX\0\x05"));
+    let iso = [0x8001, 0x9001]
+        .iter()
+        .any(|&at| matches!(head.get(at..at + 5), Some(b"CD001" | b"BEA01")));
+    let text = if archive {
+        "This file is an archive. Extract the disk image from it first (an archive tool such as 7-Zip opens most archives), then choose the extracted image."
+    } else if tail.starts_with(b"koly") {
+        "This DMG image is compressed. Convert it to an uncompressed image first (HFSExplorer or dmg2img can do this), then choose the converted file."
+    } else if head.starts_with(CD_SYNC) {
+        "This is a raw CD dump. Save the CD as an ISO image with 2,048-byte sectors instead; most CD imaging tools offer this."
+    } else if hfs_plus || error == HFS_PLUS {
+        HFS_PLUS
+    } else if has_volume(head) {
+        return format!(
+            "The image seems to be damaged: its Macintosh volume could not be read ({error}). If you can, make the image again from the original disk."
+        );
+    } else if iso {
+        "This disc has no Macintosh part. It looks like a PC CD: the game needs the Macintosh version of Prince of Persia, from a Macintosh disk image or the hybrid Prince of Persia CD Collection."
+    } else {
+        "This is not a Macintosh disk image. Choose an image of the Macintosh Prince of Persia disk (.hfs) or of the Prince of Persia CD Collection (.iso)."
+    };
+    text.into()
+}
+
+fn contains(bytes: &[u8], part: &[u8]) -> bool {
+    bytes.windows(part.len()).any(|window| window == part)
 }
 
 struct Allocation<'a> {
@@ -114,11 +203,27 @@ impl Allocation<'_> {
 }
 
 pub fn files(image: &[u8]) -> Result<Vec<File>, String> {
-    let volume = volume(image)?;
+    let mut first = None;
+    for volume in volumes(image)? {
+        match volume_files(volume) {
+            Ok(files) => return Ok(files),
+            Err(error) => {
+                first.get_or_insert(error);
+            }
+        }
+    }
+    Err(first.unwrap_or_else(|| "No classic HFS volume found".into()))
+}
+
+fn volume_files(volume: &[u8]) -> Result<Vec<File>, String> {
     let header = span(volume, 2 * SECTOR, 162)?;
     let size = long(header, 20)? as usize;
     if !header.starts_with(b"BD") || size == 0 || !size.is_multiple_of(SECTOR) {
         return Err("Invalid classic HFS volume header".into());
+    }
+    // An HFS+ volume can sit inside a classic one that only says so.
+    if header[124..126] == *b"H+" {
+        return Err(HFS_PLUS.into());
     }
     let start = word(header, 28)? * SECTOR;
     let area = volume.get(start..).ok_or("Missing HFS allocation area")?;
@@ -250,6 +355,49 @@ mod tests {
         }
         put32(&mut cd, SECTOR + 12, 8);
         assert!(files(&cd).is_err());
+    }
+
+    #[test]
+    fn finds_the_volume_after_a_disk_copy_or_mac_binary_header() {
+        for header in [84, 128] {
+            let mut image = vec![0xa5; header];
+            image.extend(disk());
+            let entries = files(&image).unwrap();
+            assert_eq!(entries[0].name, "Map", "after a {header}-byte header");
+            assert_eq!(entries[0].resource, b"abc");
+        }
+    }
+
+    #[test]
+    fn explains_files_that_are_not_classic_hfs_disks() {
+        let explain_all = |image: &[u8]| {
+            let Err(error) = files(image) else {
+                panic!("read as a disk")
+            };
+            explain(image, &image[image.len().saturating_sub(512)..], &error)
+        };
+        let mut zip = b"PK\x03\x04".to_vec();
+        zip.extend([3; 4096]);
+        assert!(explain_all(&zip).contains("archive"));
+        let mut dmg = vec![7; 4096];
+        dmg[4096 - 512..4096 - 508].copy_from_slice(b"koly");
+        assert!(explain_all(&dmg).contains("compressed"));
+        let mut raw = CD_SYNC.to_vec();
+        raw.resize(2352 * 20, 0);
+        assert!(explain_all(&raw).contains("raw CD"));
+        let mut plus = vec![0; 8192];
+        plus[1024..1028].copy_from_slice(b"H+\0\x04");
+        assert!(explain_all(&plus).contains("HFS+"));
+        let mut wrapped = disk();
+        wrapped[HEADER + 124..HEADER + 126].copy_from_slice(b"H+");
+        assert!(explain_all(&wrapped).contains("HFS+"));
+        let mut pc = vec![0; 0x9000];
+        pc[0x8001..0x8006].copy_from_slice(b"CD001");
+        assert!(explain_all(&pc).contains("no Macintosh part"));
+        assert!(explain_all(&[1; 4096]).contains("not a Macintosh disk image"));
+        let mut damaged = disk();
+        put32(&mut damaged, CATALOG + 24, u32::MAX);
+        assert!(explain_all(&damaged).contains("damaged"));
     }
 
     #[test]
