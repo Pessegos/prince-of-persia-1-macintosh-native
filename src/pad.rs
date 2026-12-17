@@ -2,7 +2,7 @@
 //! stand for the game's keys, so nothing behaves differently from the
 //! keyboard. In the menus the bottom face button chooses and the right one
 //! goes back, as on a console.
-use crate::bindings::{Buttons, PAD_ACTS, Pad};
+use crate::bindings::{Buttons, PAD_ACTS, Pad, Style};
 use pop1mac::control::Input;
 use sdl3::{
     GamepadSubsystem,
@@ -10,13 +10,17 @@ use sdl3::{
     joystick::JoystickId,
     keyboard::{Keycode, Scancode},
 };
+use std::time::{Duration, Instant};
 
 /// The key a button stands for in the menus, the map and the game's own
-/// dialogs. Menu (Start) opens and closes the game menu, as F1 does.
+/// dialogs. Menu (Start) opens and closes the game menu, as F1 does, and
+/// the shoulder buttons turn pages, as in the PoP2 port.
 pub fn menu_key(button: Button) -> Option<(Keycode, Scancode)> {
     Some(match button {
         Button::South => (Keycode::Return, Scancode::Return),
         Button::East => (Keycode::Escape, Scancode::Escape),
+        Button::LeftShoulder => (Keycode::PageUp, Scancode::PageUp),
+        Button::RightShoulder => (Keycode::PageDown, Scancode::PageDown),
         Button::DPadUp => (Keycode::Up, Scancode::Up),
         Button::DPadDown => (Keycode::Down, Scancode::Down),
         Button::DPadLeft => (Keycode::Left, Scancode::Left),
@@ -91,6 +95,42 @@ pub fn name_button(button: Button, name: &mut String, limit: usize) -> Option<Na
     Some(Naming::Edit)
 }
 
+/// A direction held in a menu moves again after a pause, then quickly, as
+/// in the PoP2 port.
+const REPEAT_DELAY: Duration = Duration::from_millis(350);
+const REPEAT_EVERY: Duration = Duration::from_millis(80);
+
+/// The direction held in a menu and when it moves again.
+#[derive(Default)]
+pub struct Repeat(Option<(Button, Instant)>);
+
+impl Repeat {
+    /// A press in a menu: a direction will repeat while it is held.
+    pub fn start(&mut self, button: Button, now: Instant) {
+        self.0 = D_PAD
+            .contains(&button)
+            .then_some((button, now + REPEAT_DELAY));
+    }
+
+    pub fn stop(&mut self) {
+        self.0 = None;
+    }
+
+    /// The direction to move again now, if it is still `held`.
+    pub fn due(&mut self, now: Instant, held: impl Fn(Button) -> bool) -> Option<Button> {
+        let (button, at) = self.0?;
+        if !held(button) {
+            self.0 = None;
+            return None;
+        }
+        if now < at {
+            return None;
+        }
+        self.0 = Some((button, now + REPEAT_EVERY));
+        Some(button)
+    }
+}
+
 // A stick held still near a threshold must not flicker, and up needs a
 // firmer push than sideways so running does not turn into a jump.
 const SIDE: (i16, i16) = (16_000, 11_000);
@@ -100,6 +140,21 @@ const TRIGGER: (i16, i16) = (16_000, 11_000);
 
 fn lean(held: bool, value: i16, (press, release): (i16, i16)) -> bool {
     value > if held { release } else { press }
+}
+
+/// Whether a stick leans the way of a D-pad direction.
+fn leans(stick: Input, button: Button) -> bool {
+    match button {
+        Button::DPadLeft => stick.left,
+        Button::DPadRight => stick.right,
+        Button::DPadUp => stick.up,
+        Button::DPadDown => stick.down,
+        _ => false,
+    }
+}
+
+fn leans_pad(stick: Input, chosen: Pad) -> bool {
+    matches!(chosen, Pad::Button(button) if leans(stick, button))
 }
 
 const D_PAD: [Button; 4] = [
@@ -143,6 +198,8 @@ pub struct Pads {
     subsystem: GamepadSubsystem,
     open: Vec<Gamepad>,
     stick: Input,
+    /// The left stick as the menus see it, from its movements.
+    aim: Input,
     /// The left and right triggers, pulled past their threshold.
     triggers: [bool; 2],
     /// The controller last used, which pauses the game if unplugged.
@@ -155,9 +212,48 @@ impl Pads {
             subsystem,
             open: Vec::new(),
             stick: Input::default(),
+            aim: Input::default(),
             triggers: [false; 2],
             used: None,
         }
+    }
+
+    /// Whose letters the controller's buttons carry.
+    pub fn style(&self) -> Style {
+        self.open.first().map_or(Style::Xbox, |pad| {
+            Style::of(pad.r#type(), &pad.name().unwrap_or_default())
+        })
+    }
+
+    /// The D-pad direction the left stick has just been pushed to, for the
+    /// menus. The stick moves the Prince through `held` instead.
+    pub fn aim(&mut self, axis: Axis, value: i16) -> Option<Button> {
+        let aim = &mut self.aim;
+        let (towards, away, forward, back) = match axis {
+            Axis::LeftX => (
+                &mut aim.right,
+                &mut aim.left,
+                Button::DPadRight,
+                Button::DPadLeft,
+            ),
+            Axis::LeftY => (&mut aim.down, &mut aim.up, Button::DPadDown, Button::DPadUp),
+            _ => return None,
+        };
+        let was = (*towards, *away);
+        *towards = lean(*towards, value, SIDE);
+        *away = lean(*away, value.saturating_neg(), SIDE);
+        if *towards && !was.0 {
+            Some(forward)
+        } else if *away && !was.1 {
+            Some(back)
+        } else {
+            None
+        }
+    }
+
+    /// Whether a D-pad direction is held, on the pad or with the stick.
+    pub fn holds(&self, button: Button) -> bool {
+        self.open.iter().any(|pad| pad.button(button)) || leans(self.aim, button)
     }
 
     /// The name of a controller still connected, for the Controls page.
@@ -193,6 +289,7 @@ impl Pads {
     pub fn remove(&mut self, id: JoystickId) -> bool {
         self.open.retain(|pad| pad.id().ok() != Some(id));
         self.stick = Input::default();
+        self.aim = Input::default();
         self.triggers = [false; 2];
         let was_used = self.used == Some(id);
         if was_used {
@@ -201,11 +298,14 @@ impl Pads {
         was_used
     }
 
-    /// Every button and trigger held down now, on any controller.
+    /// Every button and trigger held down now, on any controller, with
+    /// the stick as the D-pad.
     pub fn pressed(&self) -> Vec<Pad> {
         let every = D_PAD.into_iter().map(Pad::Button).chain(Pad::every());
         every
-            .filter(|&chosen| self.open.iter().any(|pad| down(pad, chosen)))
+            .filter(|&chosen| {
+                self.open.iter().any(|pad| down(pad, chosen)) || leans_pad(self.stick, chosen)
+            })
             .collect()
     }
 
@@ -213,10 +313,8 @@ impl Pads {
     /// the left stick move, the other buttons do what the player chose.
     /// Buttons in `spent` were pressed for a menu or a scene: they count
     /// again only once let go.
+    /// A stick pushed in a menu counts as its D-pad direction there.
     pub fn held(&mut self, mut input: Input, buttons: &Buttons, spent: &mut Vec<Pad>) -> Input {
-        let_go(spent, |&chosen| {
-            self.open.iter().any(|pad| down(pad, chosen))
-        });
         let (mut x, mut y) = (0i16, 0i16);
         let strongest = |a: i16, b: i16| {
             if b.unsigned_abs() > a.unsigned_abs() {
@@ -228,26 +326,26 @@ impl Pads {
         for pad in &self.open {
             x = strongest(x, pad.axis(Axis::LeftX));
             y = strongest(y, pad.axis(Axis::LeftY));
-            let pressed = |chosen: Pad| !spent.contains(&chosen) && down(pad, chosen);
-            input.left |= pressed(Pad::Button(Button::DPadLeft));
-            input.right |= pressed(Pad::Button(Button::DPadRight));
-            input.up |= pressed(Pad::Button(Button::DPadUp));
-            input.down |= pressed(Pad::Button(Button::DPadDown));
-            for act in PAD_ACTS {
-                if (0..2).any(|slot| buttons.get(act, slot).is_some_and(pressed)) {
-                    act.hold(&mut input);
-                }
-            }
         }
         let stick = &mut self.stick;
         stick.left = lean(stick.left, x.saturating_neg(), SIDE);
         stick.right = lean(stick.right, x, SIDE);
         stick.up = lean(stick.up, y.saturating_neg(), UP);
         stick.down = lean(stick.down, y, DOWN);
-        input.left |= stick.left;
-        input.right |= stick.right;
-        input.up |= stick.up;
-        input.down |= stick.down;
+        let stick = self.stick;
+        let holds =
+            |chosen: Pad| self.open.iter().any(|pad| down(pad, chosen)) || leans_pad(stick, chosen);
+        let_go(spent, |&chosen| holds(chosen));
+        let pressed = |chosen: Pad| !spent.contains(&chosen) && holds(chosen);
+        input.left |= pressed(Pad::Button(Button::DPadLeft));
+        input.right |= pressed(Pad::Button(Button::DPadRight));
+        input.up |= pressed(Pad::Button(Button::DPadUp));
+        input.down |= pressed(Pad::Button(Button::DPadDown));
+        for act in PAD_ACTS {
+            if (0..2).any(|slot| buttons.get(act, slot).is_some_and(pressed)) {
+                act.hold(&mut input);
+            }
+        }
         input
     }
 }
@@ -329,6 +427,39 @@ mod tests {
             Some(Naming::Cancel)
         );
         assert_eq!(name_button(Button::North, &mut name, 4), None);
+    }
+
+    #[test]
+    fn a_direction_held_in_a_menu_repeats_after_a_pause() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut repeat = Repeat::default();
+        repeat.start(Button::DPadDown, start);
+        let held = |button| button == Button::DPadDown;
+        assert_eq!(repeat.due(at(300), held), None);
+        assert_eq!(repeat.due(at(350), held), Some(Button::DPadDown));
+        assert_eq!(repeat.due(at(400), held), None);
+        assert_eq!(repeat.due(at(430), held), Some(Button::DPadDown));
+        assert_eq!(repeat.due(at(1000), |_| false), None);
+        assert_eq!(repeat.due(at(1000), held), None, "a release ends it");
+        repeat.start(Button::South, start);
+        assert_eq!(
+            repeat.due(at(1000), |_| true),
+            None,
+            "only directions repeat"
+        );
+    }
+
+    #[test]
+    fn the_shoulder_buttons_turn_pages() {
+        assert_eq!(
+            menu_key(Button::LeftShoulder),
+            Some((Keycode::PageUp, Scancode::PageUp))
+        );
+        assert_eq!(
+            menu_key(Button::RightShoulder),
+            Some((Keycode::PageDown, Scancode::PageDown))
+        );
     }
 
     #[test]

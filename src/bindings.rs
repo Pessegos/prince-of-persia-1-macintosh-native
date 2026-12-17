@@ -3,7 +3,10 @@
 //! key only stands for one of them, so remapping never changes how an
 //! action behaves.
 use pop1mac::{control::Input, preferences::Preferences};
-use sdl3::{gamepad::Button, keyboard::Scancode};
+use sdl3::{
+    gamepad::{Button, GamepadType},
+    keyboard::Scancode,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
@@ -314,6 +317,39 @@ pub enum Pad {
     RightTrigger,
 }
 
+/// Whose letters a controller's buttons carry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Style {
+    #[default]
+    Xbox,
+    PlayStation,
+    Nintendo,
+}
+
+impl Style {
+    /// From the kind SDL recognised, or else the controller's name.
+    pub fn of(kind: GamepadType, name: &str) -> Self {
+        use GamepadType::*;
+        match kind {
+            PS3 | PS4 | PS5 => return Style::PlayStation,
+            NintendoSwitchPro
+            | NintendoSwitchJoyconLeft
+            | NintendoSwitchJoyconRight
+            | NintendoSwitchJoyconPair => return Style::Nintendo,
+            _ => (),
+        }
+        let name = name.to_lowercase();
+        let named = |words: &[&str]| words.iter().any(|word| name.contains(word));
+        if named(&["playstation", "dualshock", "dualsense", "ps4", "ps5"]) {
+            Style::PlayStation
+        } else if named(&["nintendo", "switch", "joy-con"]) {
+            Style::Nintendo
+        } else {
+            Style::Xbox
+        }
+    }
+}
+
 const PAD_NAMES: [(Pad, &str, &str); 20] = [
     (Pad::Button(Button::South), "a", "A"),
     (Pad::Button(Button::East), "b", "B"),
@@ -343,8 +379,45 @@ impl Pad {
         PAD_NAMES.iter().map(|entry| entry.0)
     }
 
-    /// Its name on the Controls page, in the Xbox layout's letters.
-    pub fn label(self) -> &'static str {
+    /// Its name as printed on the controller, as the PoP2 port shows it:
+    /// SDL counts buttons by place, and the letters differ by make.
+    pub fn label(self, style: Style) -> &'static str {
+        let own = match (style, self) {
+            (Style::PlayStation, Pad::Button(button)) => match button {
+                Button::South => "Cross",
+                Button::East => "Circle",
+                Button::West => "Square",
+                Button::North => "Triangle",
+                Button::Back => "Share",
+                Button::Start => "Options",
+                Button::LeftStick => "L3",
+                Button::RightStick => "R3",
+                Button::LeftShoulder => "L1",
+                Button::RightShoulder => "R1",
+                Button::Misc1 => "Mute",
+                _ => "",
+            },
+            (Style::PlayStation, Pad::LeftTrigger) => "L2",
+            (Style::PlayStation, Pad::RightTrigger) => "R2",
+            (Style::Nintendo, Pad::Button(button)) => match button {
+                Button::South => "B",
+                Button::East => "A",
+                Button::West => "Y",
+                Button::North => "X",
+                Button::Back => "Minus",
+                Button::Start => "Plus",
+                Button::LeftShoulder => "L",
+                Button::RightShoulder => "R",
+                Button::Misc1 => "Capture",
+                _ => "",
+            },
+            (Style::Nintendo, Pad::LeftTrigger) => "ZL",
+            (Style::Nintendo, Pad::RightTrigger) => "ZR",
+            (Style::Xbox, _) => "",
+        };
+        if !own.is_empty() {
+            return own;
+        }
         PAD_NAMES
             .iter()
             .find(|entry| entry.0 == self)
@@ -549,7 +622,30 @@ mod tests {
         assert_eq!(key_name(Scancode::RShift), "Shift");
         assert_eq!(key_name(Scancode::Kp7), "Num 7");
         assert_eq!(key_name(Scancode::W), "W");
-        assert_eq!(Pad::Button(Button::South).label(), "A");
-        assert_eq!(Pad::RightTrigger.label(), "RT");
+        assert_eq!(Pad::Button(Button::South).label(Style::Xbox), "A");
+        assert_eq!(Pad::RightTrigger.label(Style::Xbox), "RT");
+    }
+
+    #[test]
+    fn buttons_carry_the_letters_of_their_make() {
+        let south = Pad::Button(Button::South);
+        assert_eq!(south.label(Style::PlayStation), "Cross");
+        assert_eq!(south.label(Style::Nintendo), "B");
+        assert_eq!(Pad::LeftTrigger.label(Style::Nintendo), "ZL");
+        assert_eq!(
+            Pad::Button(Button::Touchpad).label(Style::PlayStation),
+            "Touchpad"
+        );
+        assert_eq!(Pad::Button(Button::LeftStick).label(Style::Nintendo), "LS");
+        assert_eq!(Style::of(GamepadType::PS5, ""), Style::PlayStation);
+        assert_eq!(
+            Style::of(GamepadType::Standard, "8BitDo Pro 2 (Switch)"),
+            Style::Nintendo
+        );
+        assert_eq!(
+            Style::of(GamepadType::XboxOne, "Xbox Wireless"),
+            Style::Xbox
+        );
+        assert_eq!(Style::of(GamepadType::Unknown, "Generic pad"), Style::Xbox);
     }
 }

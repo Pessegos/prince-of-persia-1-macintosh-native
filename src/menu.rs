@@ -2,7 +2,7 @@
 //! PoP2 port: the same rows, keys and neutral grey and gold, drawn at the
 //! game's own size in its own lettering.
 use crate::{
-    bindings::{self, ACTS, Act, Buttons, Keys, PAD_ACTS, Pad},
+    bindings::{self, ACTS, Act, Buttons, Keys, PAD_ACTS, Pad, Style},
     gallery::{self, Gallery},
     saves::{self, SaveBrowser},
     ui::{self, Align, Canvas, Rect},
@@ -11,7 +11,10 @@ use pop1mac::{
     session::{Mode, Session},
     timing::Speed,
 };
-use sdl3::keyboard::{Keycode, Scancode};
+use sdl3::{
+    gamepad::Button,
+    keyboard::{Keycode, Scancode},
+};
 use std::path::PathBuf;
 
 /// The port's state that the pages show beside the game's.
@@ -27,6 +30,8 @@ pub struct Host {
     pub buttons: Buttons,
     /// The controller last connected, for the Controller buttons page.
     pub pad_name: Option<String>,
+    /// Whose letters its buttons carry.
+    pub pad_style: Style,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -890,7 +895,7 @@ impl GameMenu {
             self.note.clear();
             true
         } else {
-            self.note = format!("{} cannot be chosen", pad.label());
+            self.note = format!("{} cannot be chosen", pad.label(host.pad_style));
             false
         }
     }
@@ -1560,7 +1565,9 @@ impl GameMenu {
                     )
                 } else {
                     (
-                        host.buttons.get(act, slot).map(|p| p.label().to_string()),
+                        host.buttons
+                            .get(act, slot)
+                            .map(|p| p.label(host.pad_style).to_string()),
                         Buttons::locked(act, slot),
                     )
                 };
@@ -1649,12 +1656,10 @@ pub fn notice(canvas: &mut Canvas<'_>, text: &str) {
 }
 
 /// How to write a name with a controller, under the Hall of Fame's dialog.
-pub fn name_hint(canvas: &mut Canvas<'_>) {
-    notice_at(
-        canvas,
-        "Up/Down letter   Right next   Left erase   A OK   B Cancel",
-        276,
-    );
+pub fn name_hint(canvas: &mut Canvas<'_>, style: Style) {
+    let [ok, cancel] = [Button::South, Button::East].map(|b| Pad::Button(b).label(style));
+    let text = format!("Up/Down letter   Right next   Left erase   {ok} OK   {cancel} Cancel");
+    notice_at(canvas, &text, 276);
 }
 
 fn notice_at(canvas: &mut Canvas<'_>, text: &str, top: i32) {

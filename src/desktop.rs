@@ -513,6 +513,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     // Prince hanging from a ledge keeps his grip through the menu.
     let mut spent_keys: Vec<Scancode> = Vec::new();
     let mut spent_pads: Vec<Pad> = Vec::new();
+    let mut repeat = pad::Repeat::default();
     if let Some(stream) = &stream {
         prime_audio(stream)?;
         stream.resume()?;
@@ -698,6 +699,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                         && let Some(name) = pads.add(which)
                     {
                         host.pad_name = Some(name.clone());
+                        host.pad_style = pads.style();
                         // Controllers already plugged in are announced at launch.
                         if host.controller && opened.elapsed() > Duration::from_secs(2) {
                             notice = Some(Notice::new(format!("{name} connected")));
@@ -708,6 +710,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     if let Some(pads) = pads.as_mut() {
                         let used = pads.remove(which);
                         host.pad_name = pads.name();
+                        host.pad_style = pads.style();
                         if used && host.controller {
                             notice = Some(Notice::new("Controller disconnected".into()));
                             unplugged = true;
@@ -720,8 +723,17 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     let Some(pads) = pads.as_mut() else {
                         continue;
                     };
-                    let Some(pad) = pads.trigger(axis, value) else {
-                        continue;
+                    // The left stick moves through the menus too, as the
+                    // D-pad does, and then stays out of the game until let go.
+                    let aimed = pads.aim(axis, value);
+                    let steering = typing || menu.is_some() || map.is_some() || session.prompt();
+                    let pad = match (pads.trigger(axis, value), aimed) {
+                        (Some(trigger), _) => trigger,
+                        (None, Some(button)) if steering => {
+                            pad::spend(&mut spent_pads, Pad::Button(button));
+                            Pad::Button(button)
+                        }
+                        _ => continue,
                     };
                     pads.used = Some(which);
                     press = Some(Press::Pad(pad));
@@ -911,6 +923,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     let Press::Pad(Pad::Button(button)) = press else {
                         continue;
                     };
+                    repeat.start(button, Instant::now());
                     if session.name.is_empty()
                         && button != Button::East
                         && let Some(last) = prefs.get(LAST_NAME)
@@ -946,21 +959,15 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     // Buttons stand for keys in the menus, the map and the
                     // game's own dialogs.
                     let key = match pad {
-                        Pad::Button(button) => pad::menu_key(button),
+                        Pad::Button(button) => {
+                            repeat.start(button, Instant::now());
+                            pad::menu_key(button)
+                        }
                         _ => None,
                     }
                     .or((act == Some(Act::Menu)).then_some((Keycode::F1, Scancode::F1)));
-                    if let Some((keycode, scancode)) = key {
-                        events.push_event(Event::KeyDown {
-                            timestamp: 0,
-                            window_id: canvas.window().id(),
-                            keycode: Some(keycode),
-                            scancode: Some(scancode),
-                            keymod: Mod::NOMOD,
-                            repeat: false,
-                            which: 0,
-                            raw: 0,
-                        })?;
+                    if let Some(key) = key {
+                        push_key(&events, canvas.window().id(), key)?;
                     }
                     continue;
                 } else if act == Some(Act::Menu) {
@@ -1298,6 +1305,22 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 }
             }
         }
+        // A direction held on a controller moves through a menu again and
+        // again, as a held key does.
+        let steering = typing || menu.is_some() || map.is_some() || session.prompt();
+        match &pads {
+            Some(pads) if steering && host.controller && focus => {
+                if let Some(button) = repeat.due(Instant::now(), |b| pads.holds(b)) {
+                    if typing {
+                        pad::name_button(button, &mut session.name, NAME_LIMIT);
+                        dirty = true;
+                    } else if let Some(key) = pad::menu_key(button) {
+                        push_key(&events, canvas.window().id(), key)?;
+                    }
+                }
+            }
+            _ => repeat.stop(),
+        }
         let needed = !focus || typing || menu.is_some() || session.prompt() || map.is_some();
         if let Some(shown) = pointer.update(needed, Instant::now()) {
             mouse.show_cursor(shown);
@@ -1346,7 +1369,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 menu::notice(&mut page, &notice.text);
             }
             if typing && host.controller && host.pad_name.is_some() {
-                menu::name_hint(&mut page);
+                menu::name_hint(&mut page, host.pad_style);
             }
             let overlays = page.take_overlays();
             present(&mut canvas, &pixels, &overlays)?;
@@ -1417,6 +1440,24 @@ fn screenshot(dir: &Path, prefs: &Preferences, picture: &[u8], scale: usize) -> 
 fn saved(path: &Path) -> Notice {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     Notice::new(format!("Saved {name}"))
+}
+
+/// Hand a key to the menus as if it were typed, for a controller button.
+fn push_key(
+    events: &sdl3::EventSubsystem,
+    window_id: u32,
+    (keycode, scancode): (Keycode, Scancode),
+) -> std::result::Result<(), sdl3::Error> {
+    events.push_event(Event::KeyDown {
+        timestamp: 0,
+        window_id,
+        keycode: Some(keycode),
+        scancode: Some(scancode),
+        keymod: Mod::NOMOD,
+        repeat: false,
+        which: 0,
+        raw: 0,
+    })
 }
 
 /// The longest name the Hall of Fame keeps.
