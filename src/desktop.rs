@@ -239,14 +239,24 @@ enum Press {
     Pad(Pad),
 }
 
-fn keys(pump: &sdl3::EventPump, mut input: Input, bound: &Keys) -> Input {
+/// The keys held for the game. Keys in `spent` were pressed in a menu: they
+/// count again only once let go.
+fn keys(
+    pump: &sdl3::EventPump,
+    mut input: Input,
+    bound: &Keys,
+    spent: &mut Vec<Scancode>,
+) -> Input {
     let keyboard = pump.keyboard_state();
+    pad::let_go(spent, |&code| keyboard.is_scancode_pressed(code));
     let held = |a, b| keyboard.is_scancode_pressed(a) || keyboard.is_scancode_pressed(b);
     if held(Scancode::LGui, Scancode::RGui) {
         return Input::default();
     }
     for code in keyboard.pressed_scancodes() {
-        latch(&mut input, code, bound);
+        if !spent.contains(&code) {
+            latch(&mut input, code, bound);
+        }
     }
     input
 }
@@ -387,7 +397,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             stream.pause()?;
         }
         pump.pump_events();
-        let _ = keys(&pump, Input::default(), &Keys::default());
+        let _ = keys(&pump, Input::default(), &Keys::default(), &mut Vec::new());
         if !dir.join(assets::FILE_NAME).exists() {
             println!("Video, audio and keyboard ready.");
             return Ok(());
@@ -466,6 +476,12 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     let mut typing = false;
     let mut text_input = false;
     let mut pending = Input::default();
+    // Keys and buttons pressed for a menu, a dialog or a scene stay out of
+    // the game until they are let go, so the button that chose Resume does
+    // not also jump, as in the PoP2 port. Those held from before go on: a
+    // Prince hanging from a ledge keeps his grip through the menu.
+    let mut spent_keys: Vec<Scancode> = Vec::new();
+    let mut spent_pads: Vec<Pad> = Vec::new();
     if let Some(stream) = &stream {
         prime_audio(stream)?;
         stream.resume()?;
@@ -477,6 +493,38 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     let mut has_audio = false;
     loop {
         while let Some(event) = pump.poll_event() {
+            // The keyboard is the Mac's in the game's own dialogs and scenes;
+            // controllers are the port's, so they follow the PoP2 port there too.
+            let port_ui = menu.is_some() || map.is_some();
+            let pads_aside = port_ui
+                || !focus
+                || session.prompt()
+                || session.paused
+                || session.mode != Mode::Playing;
+            match &event {
+                Event::KeyDown {
+                    scancode: Some(code),
+                    repeat: false,
+                    ..
+                } if port_ui => pad::spend(&mut spent_keys, *code),
+                Event::GamepadButtonDown { button, .. } if pads_aside => {
+                    pad::spend(&mut spent_pads, Pad::Button(*button));
+                }
+                Event::GamepadAxisMotion { axis, value, .. } if pads_aside => {
+                    if let Some(trigger) = pad::pulled(*axis, *value) {
+                        pad::spend(&mut spent_pads, trigger);
+                    }
+                }
+                Event::Window {
+                    win_event: WindowEvent::FocusGained,
+                    ..
+                } => {
+                    for held in pads.as_ref().map(Pads::pressed).unwrap_or_default() {
+                        pad::spend(&mut spent_pads, held);
+                    }
+                }
+                _ => (),
+            }
             // F1 and F2 leave the map for the game menu or the screenshots.
             if matches!(
                 event,
@@ -864,7 +912,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 } else if act == Some(Act::Pause) {
                     action = Some(Command::Pause);
                 } else if matches!(press, Press::Key(Scancode::Tab, _)) && !session.in_trial() {
-                    let input = keys(&pump, pending, &host.keys);
+                    let input = keys(&pump, pending, &host.keys, &mut spent_keys);
                     if session.single_step(&data, input)?
                         && let Some(stream) = &stream
                     {
@@ -1150,11 +1198,11 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
         if !stopped {
             for _ in 0..count {
                 dirty |= flash.take().is_some();
-                let mut input = keys(&pump, pending, &host.keys);
+                let mut input = keys(&pump, pending, &host.keys, &mut spent_keys);
                 if host.controller
                     && let Some(pads) = pads.as_mut()
                 {
-                    input = pads.held(input, &host.buttons);
+                    input = pads.held(input, &host.buttons, &mut spent_pads);
                 }
                 if session.tick(&data, input)? {
                     pending = Input::default();

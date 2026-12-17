@@ -338,6 +338,11 @@ const PAD_NAMES: [(Pad, &str, &str); 20] = [
 ];
 
 impl Pad {
+    /// Every button and trigger that can be chosen.
+    pub fn every() -> impl Iterator<Item = Pad> {
+        PAD_NAMES.iter().map(|entry| entry.0)
+    }
+
     /// Its name on the Controls page, in the Xbox layout's letters.
     pub fn label(self) -> &'static str {
         PAD_NAMES

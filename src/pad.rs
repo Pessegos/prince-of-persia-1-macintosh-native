@@ -52,6 +52,43 @@ fn lean(held: bool, value: i16, (press, release): (i16, i16)) -> bool {
     value > if held { release } else { press }
 }
 
+const D_PAD: [Button; 4] = [
+    Button::DPadLeft,
+    Button::DPadRight,
+    Button::DPadUp,
+    Button::DPadDown,
+];
+
+/// Whether a controller holds a button down or a trigger pulled.
+fn down(pad: &Gamepad, chosen: Pad) -> bool {
+    match chosen {
+        Pad::Button(button) => pad.button(button),
+        Pad::LeftTrigger => pad.axis(Axis::TriggerLeft) > TRIGGER.0,
+        Pad::RightTrigger => pad.axis(Axis::TriggerRight) > TRIGGER.0,
+    }
+}
+
+/// The trigger a movement pulls past its threshold, if any.
+pub fn pulled(axis: Axis, value: i16) -> Option<Pad> {
+    match axis {
+        Axis::TriggerLeft if value > TRIGGER.0 => Some(Pad::LeftTrigger),
+        Axis::TriggerRight if value > TRIGGER.0 => Some(Pad::RightTrigger),
+        _ => None,
+    }
+}
+
+/// Forget the inputs in `spent` that are no longer held.
+pub fn let_go<T: PartialEq>(spent: &mut Vec<T>, held: impl Fn(&T) -> bool) {
+    spent.retain(held);
+}
+
+/// Note an input that must not reach the game until it is let go.
+pub fn spend<T: PartialEq>(spent: &mut Vec<T>, input: T) {
+    if !spent.contains(&input) {
+        spent.push(input);
+    }
+}
+
 pub struct Pads {
     subsystem: GamepadSubsystem,
     open: Vec<Gamepad>,
@@ -114,9 +151,22 @@ impl Pads {
         was_used
     }
 
+    /// Every button and trigger held down now, on any controller.
+    pub fn pressed(&self) -> Vec<Pad> {
+        let every = D_PAD.into_iter().map(Pad::Button).chain(Pad::every());
+        every
+            .filter(|&chosen| self.open.iter().any(|pad| down(pad, chosen)))
+            .collect()
+    }
+
     /// Add what the controllers hold to the keyboard's input: the D-pad and
     /// the left stick move, the other buttons do what the player chose.
-    pub fn held(&mut self, mut input: Input, buttons: &Buttons) -> Input {
+    /// Buttons in `spent` were pressed for a menu or a scene: they count
+    /// again only once let go.
+    pub fn held(&mut self, mut input: Input, buttons: &Buttons, spent: &mut Vec<Pad>) -> Input {
+        let_go(spent, |&chosen| {
+            self.open.iter().any(|pad| down(pad, chosen))
+        });
         let (mut x, mut y) = (0i16, 0i16);
         let strongest = |a: i16, b: i16| {
             if b.unsigned_abs() > a.unsigned_abs() {
@@ -128,15 +178,11 @@ impl Pads {
         for pad in &self.open {
             x = strongest(x, pad.axis(Axis::LeftX));
             y = strongest(y, pad.axis(Axis::LeftY));
-            input.left |= pad.button(Button::DPadLeft);
-            input.right |= pad.button(Button::DPadRight);
-            input.up |= pad.button(Button::DPadUp);
-            input.down |= pad.button(Button::DPadDown);
-            let pressed = |chosen: Pad| match chosen {
-                Pad::Button(button) => pad.button(button),
-                Pad::LeftTrigger => pad.axis(Axis::TriggerLeft) > TRIGGER.0,
-                Pad::RightTrigger => pad.axis(Axis::TriggerRight) > TRIGGER.0,
-            };
+            let pressed = |chosen: Pad| !spent.contains(&chosen) && down(pad, chosen);
+            input.left |= pressed(Pad::Button(Button::DPadLeft));
+            input.right |= pressed(Pad::Button(Button::DPadRight));
+            input.up |= pressed(Pad::Button(Button::DPadUp));
+            input.down |= pressed(Pad::Button(Button::DPadDown));
             for act in PAD_ACTS {
                 if (0..2).any(|slot| buttons.get(act, slot).is_some_and(pressed)) {
                     act.hold(&mut input);
@@ -192,6 +238,27 @@ mod tests {
         );
         latch(Pad::Button(Button::West), &buttons, &mut input);
         assert!(input.draw);
+    }
+
+    #[test]
+    fn a_spent_input_counts_again_once_let_go() {
+        let mut spent = Vec::new();
+        spend(&mut spent, Pad::Button(Button::South));
+        spend(&mut spent, Pad::Button(Button::South));
+        spend(&mut spent, Pad::RightTrigger);
+        assert_eq!(spent.len(), 2);
+        // A is still down, the trigger was let go.
+        let_go(&mut spent, |&pad| pad == Pad::Button(Button::South));
+        assert_eq!(spent, [Pad::Button(Button::South)]);
+        let_go(&mut spent, |_| false);
+        assert!(spent.is_empty());
+    }
+
+    #[test]
+    fn only_a_trigger_pulled_past_its_threshold_is_spent() {
+        assert_eq!(pulled(Axis::TriggerLeft, 20_000), Some(Pad::LeftTrigger));
+        assert_eq!(pulled(Axis::TriggerRight, 5_000), None);
+        assert_eq!(pulled(Axis::LeftX, 32_000), None);
     }
 
     #[test]
