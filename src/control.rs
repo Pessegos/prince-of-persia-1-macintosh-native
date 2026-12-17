@@ -34,6 +34,13 @@ pub struct Extras {
     /// as Up after the first pose does in the PoP2 port. The Mac and DOS
     /// still take a standing jump until the fourth pose.
     pub early_run_jump: bool,
+    /// A press made before the Prince can use it waits for him even if the
+    /// keys are let go, as in the PoP2 port: Shift with an arrow is still a
+    /// careful step at the next standing pose, and a tapped Up still takes
+    /// the running jump at the take-off or climbs once the grip allows it.
+    /// The Mac needs the keys held at that moment, so a careful step queued
+    /// during a brake or another step became a run when Shift was let go.
+    pub queued_presses: bool,
 }
 
 impl Extras {
@@ -42,6 +49,7 @@ impl Extras {
         quiet_sheathe: true,
         free_sword: true,
         early_run_jump: true,
+        queued_presses: true,
     };
 
     /// A new player's choices: all but the early running jump.
@@ -224,6 +232,12 @@ struct Keys {
     shift: Key,
 }
 
+impl Keys {
+    fn sideways(&self) -> bool {
+        self.forward == Key::Pending || self.back == Key::Pending
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Controls {
     keys: Keys,
@@ -234,6 +248,9 @@ pub struct Controls {
     drawn: bool,
     /// The sword is going away and Down presses only put it away.
     sheathing: bool,
+    /// Shift was down while a left or right press waited, so that press is
+    /// a careful step even if Shift is let go first.
+    careful: bool,
     stepped: bool,
     sheathed_in: Option<u8>,
     catch_delay: u8,
@@ -301,12 +318,16 @@ impl Controls {
             input.up = false;
             input.down = false;
         }
+        // Decided before the update, so a press that was used or cleared
+        // never lends its Shift to the next one.
+        self.careful &= self.keys.sideways();
         self.keys.forward.update(input.left);
         self.keys.back.update(input.right);
         self.keys.up.update(input.up);
         self.keys.down.update(input.down);
         self.keys.shift.update(input.shift);
         self.draw.update(input.draw);
+        self.careful |= input.shift && self.keys.sideways();
         input
     }
 
@@ -372,6 +393,15 @@ impl Controls {
             }
             67..=69 if held.left || self.keys.forward == Key::Pending => self.jump(),
             4..=14 => self.running(s, held),
+            // Landing from a running jump. The extra waits for a tapped Up
+            // in the run, but as in the PoP2 port a press made in the air
+            // does not take off again the moment the Prince lands.
+            44 if s.extras.queued_presses => {
+                if self.keys.up == Key::Pending {
+                    self.keys.up = Key::Used;
+                }
+                None
+            }
             87..=99 => self.hanging(s, held),
             109 => {
                 if self.keys.shift == Key::Pending
@@ -441,7 +471,9 @@ impl Controls {
             self.sheathed_in = None;
             return Some(55);
         }
-        if self.keys.forward == Key::Pending && !held.shift {
+        let queued = s.extras.queued_presses;
+        let careful = held.shift || (queued && self.careful);
+        if self.keys.forward == Key::Pending && !careful {
             if self.keys.up == Key::Pending {
                 return self.jump();
             }
@@ -469,13 +501,12 @@ impl Controls {
         if self.keys.down == Key::Pending {
             return self.duck(s);
         }
-        if held.left {
-            if !held.shift {
-                return self.run(s);
-            }
-            if self.keys.forward == Key::Pending {
-                return Some(self.step(s));
-            }
+        // The Mac steps only while the arrow is still held.
+        if self.keys.forward == Key::Pending && careful && (held.left || queued) {
+            return Some(self.step(s));
+        }
+        if held.left && !held.shift {
+            return self.run(s);
         }
         None
     }
@@ -542,7 +573,8 @@ impl Controls {
             };
             return Some(6);
         }
-        if held.up {
+        let queued_up = s.extras.queued_presses && self.keys.up == Key::Pending;
+        if held.up || queued_up {
             let fresh = self.keys.up == Key::Pending || s.extras.held_jumps;
             if !fresh || s.frame < 7 {
                 return None;
@@ -668,7 +700,8 @@ impl Controls {
 
     fn hanging(&mut self, s: &State<'_>, held: Input) -> Option<u8> {
         let ledge = s.relative(0, 1);
-        if self.catch_delay == 0 && held.up {
+        let up = held.up || (s.extras.queued_presses && self.keys.up == Key::Pending);
+        if self.catch_delay == 0 && up {
             self.keys = Keys {
                 shift: Key::Used,
                 up: Key::Used,
@@ -1059,6 +1092,197 @@ mod tests {
         }
         state.frame = 11;
         assert_eq!(controls.decide(&state, Input::default()), Some(13));
+    }
+
+    /// The brake (sequence 13) ends with poses 49-52, and 50 already
+    /// takes commands.
+    fn braking(level: &Level, extras: Extras) -> (Controls, State<'_>) {
+        let mut state = State {
+            extras,
+            ..standing(level)
+        };
+        let mut controls = Controls::default();
+        assert_eq!(controls.decide(&state, RIGHT), Some(1));
+        state.action = 1;
+        state.frame = 11;
+        assert_eq!(controls.decide(&state, Input::default()), Some(13));
+        state.frame = 53;
+        assert_eq!(controls.decide(&state, Input::default()), None);
+        state.frame = 54;
+        (controls, state)
+    }
+
+    #[test]
+    fn shift_and_an_arrow_tapped_in_a_brake_step_only_with_the_extra() {
+        let level = level(&[]);
+        for extras in [Extras::default(), Extras::ALL] {
+            let (mut controls, mut state) = braking(&level, extras);
+            assert_eq!(controls.decide(&state, CAREFUL), None);
+            state.frame = 49;
+            assert_eq!(controls.decide(&state, Input::default()), None);
+            state.frame = 50;
+            let choice = controls.decide(&state, Input::default());
+            if extras.queued_presses {
+                assert!(matches!(choice, Some(29..=44)), "{choice:?}");
+            } else {
+                assert_eq!(choice, Some(1));
+            }
+        }
+    }
+
+    #[test]
+    fn an_arrow_tapped_with_shift_held_steps_only_with_the_extra() {
+        let level = level(&[]);
+        let shift = Input {
+            shift: true,
+            ..Input::default()
+        };
+        for extras in [Extras::default(), Extras::ALL] {
+            let (mut controls, mut state) = braking(&level, extras);
+            assert_eq!(controls.decide(&state, CAREFUL), None);
+            state.frame = 50;
+            let choice = controls.decide(&state, shift);
+            if extras.queued_presses {
+                assert!(matches!(choice, Some(29..=44)), "{choice:?}");
+                continue;
+            }
+            // The Mac waits while Shift is held, then runs.
+            for frame in [51, 52, 15] {
+                state.frame = frame;
+                assert_eq!(controls.decide(&state, shift), None);
+            }
+            assert_eq!(controls.decide(&state, Input::default()), Some(1));
+        }
+    }
+
+    #[test]
+    fn a_queued_arrow_without_shift_still_runs_and_used_presses_lend_no_shift() {
+        let level = level(&[]);
+        let (mut controls, mut state) = braking(&level, Extras::ALL);
+        assert_eq!(controls.decide(&state, RIGHT), None);
+        state.frame = 50;
+        assert_eq!(controls.decide(&state, Input::default()), Some(1));
+
+        // A careful step uses its Shift. The next tap alone is a run.
+        let mut state = State {
+            extras: Extras::ALL,
+            ..standing(&level)
+        };
+        let mut controls = Controls::default();
+        assert!(matches!(controls.decide(&state, CAREFUL), Some(29..=44)));
+        state.frame = 121;
+        controls.decide(&state, Input::default());
+        assert_eq!(controls.decide(&state, RIGHT), None);
+        state.frame = 15;
+        assert_eq!(controls.decide(&state, Input::default()), Some(1));
+    }
+
+    #[test]
+    fn a_second_careful_tap_during_a_step_is_the_next_step() {
+        let level = level(&[]);
+        let shift = Input {
+            shift: true,
+            ..Input::default()
+        };
+        for extras in [Extras::default(), Extras::ALL] {
+            let mut state = State {
+                extras,
+                ..standing(&level)
+            };
+            let mut controls = Controls::default();
+            assert!(matches!(controls.decide(&state, CAREFUL), Some(29..=44)));
+            state.frame = 121;
+            assert_eq!(controls.decide(&state, shift), None);
+            assert_eq!(controls.decide(&state, CAREFUL), None);
+            state.frame = 132;
+            assert_eq!(controls.decide(&state, shift), None);
+            state.frame = 15;
+            let choice = controls.decide(&state, shift);
+            if extras.queued_presses {
+                assert!(matches!(choice, Some(29..=44)), "{choice:?}");
+            } else {
+                assert_eq!(choice, None);
+                assert_eq!(controls.decide(&state, Input::default()), Some(1));
+            }
+        }
+    }
+
+    #[test]
+    fn a_tapped_up_waits_for_the_running_take_off_only_with_the_extra() {
+        let level = level(&[(14, 0)]);
+        for extras in [Extras::default(), Extras::ALL] {
+            let mut state = State {
+                extras,
+                ..standing(&level)
+            };
+            let mut controls = Controls::default();
+            assert_eq!(controls.decide(&state, RIGHT), Some(1));
+            state.action = 1;
+            state.frame = 7;
+            state.x = 91;
+            assert_eq!(controls.decide(&state, DIAGONAL), None);
+            state.frame = 9;
+            assert_eq!(controls.decide(&state, RIGHT), None);
+            state.frame = 11;
+            state.x = 103;
+            let choice = controls.decide(&state, RIGHT);
+            assert_eq!(choice, extras.queued_presses.then_some(4));
+        }
+    }
+
+    #[test]
+    fn up_tapped_in_the_air_does_not_jump_again_on_landing() {
+        let level = level(&[]);
+        let mut state = State {
+            extras: Extras::ALL,
+            ..standing(&level)
+        };
+        let mut controls = Controls::default();
+        assert_eq!(controls.decide(&state, RIGHT), Some(1));
+        state.action = 1;
+        state.frame = 7;
+        assert_eq!(controls.decide(&state, DIAGONAL), Some(4));
+        state.frame = 37;
+        assert_eq!(controls.decide(&state, RIGHT), None);
+        assert_eq!(controls.decide(&state, DIAGONAL), None);
+        state.frame = 44;
+        assert_eq!(controls.decide(&state, RIGHT), None);
+        state.frame = 7;
+        assert_eq!(controls.decide(&state, RIGHT), None);
+        // Up held through the landing still repeats the jump.
+        state.frame = 37;
+        assert_eq!(controls.decide(&state, DIAGONAL), None);
+        state.frame = 44;
+        assert_eq!(controls.decide(&state, DIAGONAL), None);
+        state.frame = 7;
+        assert_eq!(controls.decide(&state, DIAGONAL), Some(4));
+    }
+
+    #[test]
+    fn a_tapped_up_climbs_once_the_grip_allows_only_with_the_extra() {
+        let level = level(&[(0, 1), (10, 0)]);
+        let grip = Input {
+            shift: true,
+            ..Input::default()
+        };
+        for extras in [Extras::default(), Extras::ALL] {
+            let mut state = State {
+                extras,
+                ..standing(&level)
+            };
+            state.frame = 87;
+            let mut controls = Controls::default();
+            controls.caught();
+            assert_eq!(controls.decide(&state, Input { up: true, ..grip }), None);
+            let mut climbed = None;
+            for step in 0..12 {
+                if let Some(seq) = controls.decide(&state, grip) {
+                    climbed = Some((step, seq));
+                    break;
+                }
+            }
+            assert_eq!(climbed, extras.queued_presses.then_some((10, 10)));
+        }
     }
 
     #[test]
