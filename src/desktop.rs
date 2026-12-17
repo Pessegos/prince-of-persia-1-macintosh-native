@@ -19,7 +19,6 @@ use sdl3::{
     messagebox::{MessageBoxFlag, show_simple_message_box},
     mouse::MouseButton,
     pixels::PixelFormat,
-    render::ScaleMode,
     sys::render::SDL_RendererLogicalPresentation,
 };
 use std::{
@@ -296,7 +295,12 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     let mut builder = video.window(TITLE, WIDTH as u32 * scale, HEIGHT as u32 * scale);
     // Hidden until it is full screen if need be and painted black, so the
     // bare window frame never shows while the game loads.
-    builder.position_centered().resizable().hidden();
+    // Every pixel of a Retina or Wayland screen, as the PoP2 port asks for.
+    builder
+        .position_centered()
+        .resizable()
+        .high_pixel_density()
+        .hidden();
     let mut window = builder.build()?;
     keep_aspect(&window);
     set_icon(&window);
@@ -325,6 +329,11 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     let mut unplugged = false;
     let mut pointer = Pointer::new();
     let mut canvas = window.into_canvas();
+    // Frames meet the screen's refresh, so a moving Prince never tears.
+    // SAFETY: the renderer is alive; a driver without vsync just declines.
+    unsafe {
+        sdl3::sys::render::SDL_SetRenderVSync(canvas.raw(), 1);
+    }
     canvas.set_logical_size(
         WIDTH as u32,
         HEIGHT as u32,
@@ -333,7 +342,15 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     let creator = canvas.texture_creator();
     let mut texture =
         creator.create_texture_streaming(PixelFormat::RGB24, WIDTH as u32, HEIGHT as u32)?;
-    texture.set_scale_mode(ScaleMode::Nearest);
+    // At a scale that is not whole, every game pixel still comes out the
+    // same size, with only its edges blended, as in the PoP2 port.
+    // SAFETY: the texture is alive and belongs to this renderer.
+    unsafe {
+        sdl3::sys::render::SDL_SetTextureScaleMode(
+            texture.raw(),
+            sdl3::sys::surface::SDL_ScaleMode::PIXELART,
+        );
+    }
     let mut pixels = vec![0; WIDTH * HEIGHT * 3];
     // The picture as the game drew it, before menus and notices.
     let mut clean = pixels.clone();
