@@ -1746,6 +1746,28 @@ pub fn name_hint(canvas: &mut Canvas<'_>, style: Style) {
     notice_at(canvas, &text, 276);
 }
 
+/// A capture's toast, as the PoP2 port shows it: yellow words with a
+/// shadow on a half-dark plate at the foot of the room, on the left, over
+/// any photo there.
+pub fn toast(canvas: &mut Canvas<'_>, text: &str) {
+    let height = i32::from(canvas.font.height());
+    let width = canvas.text_width(text);
+    let room = i32::from(pop1mac::screen::VIEW.bottom);
+    let plate_height = height + 8;
+    let plate_top = room - 2 - plate_height;
+    let x = 8;
+    let plate = Rect::new(x - 4, plate_top, x + width + 4, room - 3);
+    for y in plate.top..=plate.bottom {
+        for column in plate.left..=plate.right {
+            canvas.blend(column, y, ui::BLACK, 128);
+        }
+    }
+    let y = plate_top + (plate_height - height) / 2 + canvas.cap();
+    canvas.text(text, x + 1, y + 1, ui::BLACK, Align::Left, None);
+    canvas.text(text, x, y, ui::TOAST, Align::Left, None);
+    canvas.lift(plate);
+}
+
 fn notice_at(canvas: &mut Canvas<'_>, text: &str, top: i32) {
     let width = canvas.text_width(text) + 24;
     let left = (pop1mac::screen::WIDTH as i32 - width) / 2;
@@ -1818,6 +1840,37 @@ mod tests {
         assert_eq!(menu.back(), None);
         assert_eq!((menu.page, menu.focus), (Page::Menu, 5));
         assert_eq!(menu.back(), Some(Close));
+    }
+
+    #[test]
+    fn a_capture_toast_sits_at_the_foot_of_the_room_on_the_left() {
+        let font = pop1mac::lettering::ours();
+        let (w, h) = (pop1mac::screen::WIDTH, pop1mac::screen::HEIGHT);
+        let mut pixels = vec![200; w * h * 3];
+        let mut canvas = Canvas::new(&mut pixels, &font, &font);
+        // A photo low on the left, as on a page with pictures.
+        let photo = ui::Photo::new(2, 2, vec![50; 12]);
+        canvas.photo(Rect::new(0, 300, 99, 383), &photo);
+        let text = "Saved screenshot as Prince of Persia 3.png";
+        toast(&mut canvas, text);
+        let overlays = canvas.take_overlays();
+        let plate = overlays.last().unwrap();
+        assert!(plate.lifted, "the toast stays over the photo");
+        let height = i32::from(font.height());
+        assert_eq!(
+            plate.rect,
+            Rect::new(
+                4,
+                384 - 2 - height - 8,
+                8 + canvas.text_width(text) + 4,
+                381
+            )
+        );
+        drop(canvas);
+        // Half dark under the words, and the page as it was above.
+        let at = |x: usize, y: usize| pixels[(y * w + x) * 3];
+        assert_eq!(at(150, 380), 100);
+        assert_eq!(at(150, 300), 200);
     }
 
     #[test]

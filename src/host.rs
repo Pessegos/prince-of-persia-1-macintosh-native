@@ -200,6 +200,9 @@ pub fn file_url(path: &Path) -> String {
 /// never part of a clean screenshot.
 pub struct Notice {
     pub text: String,
+    /// A capture's toast at the foot of the room, as the PoP2 port shows
+    /// it, rather than a panel at the top.
+    pub toast: bool,
     until: Instant,
 }
 
@@ -207,7 +210,17 @@ impl Notice {
     pub fn new(text: String) -> Self {
         Self {
             text,
+            toast: false,
             until: Instant::now() + Duration::from_millis(2500),
+        }
+    }
+
+    /// A capture's toast, shown for four seconds as in the PoP2 port.
+    pub fn toast(text: String) -> Self {
+        Self {
+            text,
+            toast: true,
+            until: Instant::now() + Duration::from_secs(4),
         }
     }
 

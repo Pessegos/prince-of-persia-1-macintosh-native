@@ -1001,7 +1001,21 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                         // Shift+F8 does the opposite of the page's "With menus".
                         let (scale, with_menus) = shot_settings(&prefs);
                         let picture = if with_menus != shift { &pixels } else { &clean };
-                        notice = Some(screenshot(dir, &prefs, picture, scale));
+                        let saved = save_screenshot(&shots_folder(dir, &prefs), picture, scale);
+                        if let Err(error) = &saved {
+                            log(dir, error);
+                        }
+                        // As in the PoP2 port, the screenshots page shows the
+                        // new one itself; elsewhere a toast names it.
+                        match menu.as_mut().and_then(|open| open.gallery.as_mut()) {
+                            Some(gallery) => match &saved {
+                                Ok(name) => {
+                                    gallery.refresh(None, Some(name), &format!("Saved {name}"))
+                                }
+                                Err(error) => gallery.fail(error),
+                            },
+                            None => notice = Some(Notice::toast(shot_toast(&saved))),
+                        }
                     } else if key == Keycode::F2 && !typing && !naming {
                         if menu.as_ref().is_some_and(GameMenu::showing_gallery) {
                             action = Some(Command::Close);
@@ -1608,7 +1622,11 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 open.render(&mut page, &view);
             }
             if let Some(notice) = &notice {
-                menu::notice(&mut page, &notice.text);
+                if notice.toast {
+                    menu::toast(&mut page, &notice.text);
+                } else {
+                    menu::notice(&mut page, &notice.text);
+                }
             }
             // The D-pad writes the Hall of Fame's name and a save's alike.
             if (typing || naming) && host.controller && host.pad_name.is_some() {
@@ -1668,17 +1686,13 @@ fn shot_settings(prefs: &Preferences) -> (usize, bool) {
     (scale, prefs.get("screenshot menus") == Some("on"))
 }
 
-/// Save a picture and say where it went.
-fn screenshot(dir: &Path, prefs: &Preferences, picture: &[u8], scale: usize) -> Notice {
-    Notice::new(
-        match save_screenshot(&shots_folder(dir, prefs), picture, scale) {
-            Ok(name) => format!("Saved {name}"),
-            Err(error) => {
-                log(dir, &error);
-                "The screenshot could not be saved".into()
-            }
-        },
-    )
+/// What the toast says of a screenshot, in the PoP2 port's words.
+fn shot_toast(saved: &std::result::Result<String, String>) -> String {
+    match saved {
+        // The lettering has no underscore; a name keeps spaces instead.
+        Ok(name) => format!("Saved screenshot as {}", name.replace('_', " ")),
+        Err(_) => "Could not save PNG. Check the screenshot folder.".into(),
+    }
 }
 
 /// Say which save the game went to.
@@ -2048,6 +2062,18 @@ mod tests {
         let mut keys = Input::default();
         latch(&mut keys, Scancode::RCtrl, &bound);
         assert!(keys.shift && keys.draw);
+    }
+
+    #[test]
+    fn a_screenshot_toast_names_the_file_as_the_pop2_port_does() {
+        assert_eq!(
+            shot_toast(&Ok("Prince of Persia 3.png".into())),
+            "Saved screenshot as Prince of Persia 3.png"
+        );
+        assert_eq!(
+            shot_toast(&Err("denied".into())),
+            "Could not save PNG. Check the screenshot folder."
+        );
     }
 
     #[test]

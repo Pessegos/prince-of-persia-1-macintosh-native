@@ -32,6 +32,8 @@ pub const ACTIVE: Rgb = hex(0x77c9dc);
 pub const ACTIVE_FILL: Rgb = hex(0x253033);
 pub const ACTIVE_FIELD: Rgb = hex(0x202a2d);
 pub const BLACK: Rgb = [0; 3];
+/// The PoP2 port's yellow for words over the game, such as a toast.
+pub const TOAST: Rgb = [253, 255, 168];
 pub const WHITE: Rgb = [255; 3];
 
 /// The veil over the game behind a page, black at this opacity.
@@ -340,6 +342,12 @@ impl<'a> Canvas<'a> {
             photo: Photo::new(width, height, rgb),
             lifted: true,
         });
+    }
+
+    /// Rows from the top of a strike of the menu lettering to the top of
+    /// its capitals, where `text` places them.
+    pub fn cap(&self) -> i32 {
+        self.cap
     }
 
     /// The photos to draw sharp over the page.
