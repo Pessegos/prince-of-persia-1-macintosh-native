@@ -797,6 +797,8 @@ impl Gallery {
         }
         if self.confirm {
             self.render_confirm(canvas);
+        } else {
+            hint(canvas, spread);
         }
     }
 
@@ -863,6 +865,26 @@ impl Gallery {
     }
 }
 
+/// How to take a screenshot, as the PoP2 port's page says it: in the
+/// toast's yellow under the page, at its right edge, in the status strip,
+/// which a menu leaves blank.
+const HINT: &str = "Take Screenshots with F8";
+
+fn hint(canvas: &mut Canvas<'_>, spread: i32) {
+    let strip = i32::from(pop1mac::screen::VIEW.bottom);
+    let height = i32::from(canvas.font.height());
+    let right = WIDTH as i32 + spread - 8;
+    let left = right - canvas.text_width(HINT);
+    // The strip's own black under the words, over an enemy's health there.
+    canvas.fill(
+        Rect::new(left - 4, strip, right + 4, HEIGHT as i32 - 1),
+        ui::BLACK,
+    );
+    let y = strip + (HEIGHT as i32 - strip - height) / 2 + canvas.cap();
+    canvas.text(HINT, left + 1, y + 1, ui::BLACK, Align::Left, None);
+    canvas.text(HINT, left, y, ui::TOAST, Align::Left, None);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -918,6 +940,42 @@ mod tests {
         // Keys move by the columns shown.
         gallery.key(Keycode::Down, false);
         assert_eq!(gallery.selected, 3);
+    }
+
+    #[test]
+    fn the_strip_says_how_to_take_a_screenshot_as_in_the_pop2_port() {
+        let dir = tempfile::tempdir().unwrap();
+        png(dir.path(), "Shot.png");
+        let mut gallery = Gallery::new(dir.path().to_path_buf(), 2, false, true);
+        let font = pop1mac::lettering::ours();
+        let strip = |gallery: &Gallery, units: usize, spread: i32| {
+            let mut pixels = vec![0; units * HEIGHT * 3];
+            let mut canvas =
+                Canvas::wide(&mut pixels, units, 0, WIDTH as i32 + spread, &font, &font);
+            gallery.render(&mut canvas);
+            drop(canvas);
+            let strip = usize::from(pop1mac::screen::VIEW.bottom.unsigned_abs());
+            let yellow: Vec<usize> = pixels[strip * units * 3..]
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .enumerate()
+                .filter(|(_, rgb)| **rgb == ui::TOAST)
+                .map(|(i, _)| i % units)
+                .collect();
+            (yellow.iter().min().copied(), yellow.iter().max().copied())
+        };
+        let width = font.width(HINT) as usize;
+        let (left, right) = strip(&gallery, WIDTH, 0);
+        assert!(right.unwrap() <= WIDTH - 8 && left.unwrap() >= WIDTH - 8 - width);
+        // A wide page keeps it at its own right edge.
+        gallery.set_spread(ui::WIDE_SPREAD);
+        let (_, right) = strip(&gallery, 711, ui::WIDE_SPREAD);
+        assert!(right.unwrap() > WIDTH && right.unwrap() <= 711 - 8);
+        // Asking before deleting covers it.
+        gallery.set_spread(0);
+        gallery.confirm = true;
+        assert_eq!(strip(&gallery, WIDTH, 0), (None, None));
     }
 
     #[test]

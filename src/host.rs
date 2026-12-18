@@ -69,20 +69,35 @@ pub fn screenshot_dir(dir: &Path) -> PathBuf {
     dirs::picture_dir().map_or_else(|| dir.join("Screenshots"), |p| p.join("Prince of Persia"))
 }
 
-/// One more than the highest number already used, so the newest picture
-/// always sorts last.
-pub fn next_screenshot<'a>(existing: impl IntoIterator<Item = &'a str>) -> String {
-    let last = existing
-        .into_iter()
-        .filter_map(|name| {
-            name.strip_prefix("Prince of Persia ")?
-                .strip_suffix(".png")?
-                .parse::<u32>()
-                .ok()
+/// A screenshot's name as the PoP2 port gives its own: "PoP1_" and when
+/// it was taken (`stamp`), with "_1", "_2" after it when that second already
+/// has one.
+pub fn screenshot_name<'a>(stamp: &str, existing: impl IntoIterator<Item = &'a str>) -> String {
+    let taken: std::collections::HashSet<&str> = existing.into_iter().collect();
+    (0..)
+        .map(|i| match i {
+            0 => format!("PoP1_{stamp}.png"),
+            i => format!("PoP1_{stamp}_{i}.png"),
         })
-        .max()
-        .unwrap_or(0);
-    format!("Prince of Persia {}.png", last + 1)
+        .find(|name| !taken.contains(name.as_str()))
+        .unwrap_or_default()
+}
+
+/// A moment as a screenshot's name gives it, "2026-12-18_18.15.37", in the
+/// computer's own time zone.
+pub fn stamp(time: std::time::SystemTime) -> String {
+    let nanos = time
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as i64);
+    let mut dt = sdl3::sys::time::SDL_DateTime::default();
+    // SAFETY: SDL_TimeToDateTime only writes the structure it is given.
+    if !unsafe { sdl3::sys::time::SDL_TimeToDateTime(nanos, &mut dt, true) } {
+        return "screenshot".into();
+    }
+    format!(
+        "{:04}-{:02}-{:02}_{:02}.{:02}.{:02}",
+        dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second
+    )
 }
 
 /// The 640 x 400 picture `scale` times larger, each pixel a square.
@@ -117,7 +132,10 @@ pub fn save_screenshot(
         .map_err(|e| format!("{}: {e}", folder.display()))?
         .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
         .collect();
-    let name = next_screenshot(names.iter().map(String::as_str));
+    let name = screenshot_name(
+        &stamp(std::time::SystemTime::now()),
+        names.iter().map(String::as_str),
+    );
     let path = folder.join(&name);
     let c_path =
         std::ffi::CString::new(path.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
@@ -285,16 +303,25 @@ mod tests {
     }
 
     #[test]
-    fn screenshots_are_numbered_after_the_newest() {
-        assert_eq!(next_screenshot([]), "Prince of Persia 1.png");
+    fn screenshots_are_named_by_when_they_were_taken_as_in_the_pop2_port() {
+        let at = "2026-12-18_18.15.37";
+        assert_eq!(screenshot_name(at, []), "PoP1_2026-12-18_18.15.37.png");
         assert_eq!(
-            next_screenshot([
-                "Prince of Persia 2.png",
-                "Prince of Persia 10.png",
-                "Prince of Persia x.png",
-                "notes.txt",
-            ]),
-            "Prince of Persia 11.png"
+            screenshot_name(
+                at,
+                [
+                    "PoP1_2026-12-18_18.15.37.png",
+                    "PoP1_2026-12-18_18.15.37_1.png",
+                    "notes.txt",
+                ]
+            ),
+            "PoP1_2026-12-18_18.15.37_2.png"
+        );
+        let stamp = stamp(std::time::SystemTime::now());
+        assert_eq!(stamp.len(), at.len());
+        assert_eq!(
+            (&stamp[4..5], &stamp[10..11], &stamp[13..14]),
+            ("-", "_", ".")
         );
     }
 

@@ -2158,8 +2158,8 @@ mod tests {
     #[test]
     fn a_screenshot_toast_names_the_file_as_the_pop2_port_does() {
         assert_eq!(
-            shot_toast(&Ok("Prince of Persia 3.png".into())),
-            "Saved screenshot as Prince of Persia 3.png"
+            shot_toast(&Ok("PoP1_2026-12-18_18.15.37.png".into())),
+            "Saved screenshot as PoP1 2026-12-18 18.15.37.png"
         );
         assert_eq!(
             shot_toast(&Err("denied".into())),

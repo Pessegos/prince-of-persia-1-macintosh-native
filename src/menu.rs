@@ -1890,7 +1890,7 @@ mod tests {
         // A photo low on the left, as on a page with pictures.
         let photo = ui::Photo::new(2, 2, vec![50; 12]);
         canvas.photo(Rect::new(0, 300, 99, 383), &photo);
-        let text = "Saved screenshot as Prince of Persia 3.png";
+        let text = "Saved screenshot as PoP1 2026-12-18 18.15.37.png";
         toast(&mut canvas, text);
         let overlays = canvas.take_overlays();
         let plate = overlays.last().unwrap();
