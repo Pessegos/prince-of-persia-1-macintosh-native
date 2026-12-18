@@ -13,6 +13,7 @@ use pop1mac::{
 };
 use sdl3::keyboard::Keycode;
 use std::{
+    cell::Cell,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -235,6 +236,9 @@ const PREVIEW: Rect = Rect::new(
 /// The chosen save's full name and the quill that renames it, beside the
 /// tabs and over the preview.
 const NAME: Rect = Rect::new(318, 44, 603, 72);
+/// How far down a long name's second line is.
+const NAME_LINE: i32 = 14;
+const RENAME_TIP: &str = "Rename save";
 const DIALOG: Rect = Rect::centred(400, 166);
 const FIELD: Rect = Rect::new(
     DIALOG.left + 24,
@@ -252,6 +256,8 @@ pub struct SaveBrowser {
     focus: Focus,
     /// The pointer rests on the name, which shows how to rename it.
     over_name: bool,
+    /// The lines the chosen save's name took when last drawn.
+    name_rows: Cell<usize>,
     dialog: Option<Dialog>,
     dialog_focus: usize,
     status: String,
@@ -284,6 +290,7 @@ impl SaveBrowser {
             scroll: 0,
             focus: Focus::List,
             over_name: false,
+            name_rows: Cell::new(1),
             dialog: None,
             dialog_focus: 1,
             status: String::new(),
@@ -711,7 +718,7 @@ impl SaveBrowser {
             }
             return Reply::None;
         }
-        self.over_name = self.can_rename() && NAME.contains(x, y);
+        self.over_name = self.can_rename() && self.name_area().contains(x, y);
         if self.over_name {
             if click {
                 self.focus = Focus::Rename;
@@ -781,7 +788,6 @@ impl SaveBrowser {
                 None,
             );
         }
-        self.render_name(canvas);
         canvas.line((36, 83), (PANEL.right - 20, 83), ui::RULE);
         if self.slots.is_empty() {
             canvas.text(
@@ -933,61 +939,74 @@ impl SaveBrowser {
                 canvas.text_middle(label, x, y, ui::MUTED, rect.width() - 12);
             }
         }
+        self.render_name(canvas);
         if let Some(dialog) = &self.dialog {
             self.render_dialog(canvas, dialog);
         }
     }
 
-    /// The chosen save's full name with the quill that renames it, lit
-    /// while chosen; the pointer over it shows what a click does.
+    /// The chosen save's full name, on two lines when it is long, with the
+    /// quill that renames it, as the PoP2 port shows them: lit while
+    /// chosen, and while the pointer is on it a tip says what a click does.
+    /// Drawn last, so the tip stays over the preview.
     fn render_name(&self, canvas: &mut Canvas<'_>) {
         let Some(slot) = self.slot() else {
+            self.name_rows.set(1);
             return;
         };
         let usable = self.can_rename();
         let modal = self.dialog.is_some();
-        let lit = usable && !modal && (self.focus == Focus::Rename || self.over_name);
-        if lit {
-            canvas.rectangle(
-                NAME,
-                ui::ACTIVE_FIELD,
-                if self.focus == Focus::Rename {
-                    ui::ACCENT
-                } else {
-                    ui::ROW_EDGE
-                },
-            );
-        }
         let left = if usable {
-            quill(canvas, NAME.left + 8, NAME.top + 5);
             NAME.left + 30
         } else {
             NAME.left + 8
         };
-        let colour = if lit { ui::ACTIVE } else { ui::ACCENT };
         let room = NAME.right - 8 - left;
-        let end = canvas.text(
-            &slot.name,
-            left,
-            NAME.top + 8,
-            colour,
-            Align::Left,
-            Some(room),
-        );
+        let lines = name_lines(canvas, &slot.name, room);
+        self.name_rows.set(lines.len());
+        let area = self.name_area();
+        let lit = usable && !modal && self.focus == Focus::Rename;
         if lit {
-            canvas.line((left, NAME.top + 21), (end - 1, NAME.top + 21), ui::ACTIVE);
+            canvas.fill(area, ui::ACTIVE_FIELD);
+        }
+        if usable && let Some(quill) = rename_quill() {
+            // Level with the middle of the name, one line or two.
+            let height = quill.height_at(quill_width(&quill) as f32);
+            let top = (area.top + area.bottom + 1) as f32 / 2.0 - height / 2.0;
+            canvas.cut_out(
+                NAME.left + 8,
+                top.round() as i32,
+                quill_width(&quill),
+                &quill,
+            );
+        }
+        let colour = if lit { ui::ACTIVE } else { ui::ACCENT };
+        for (i, line) in lines.iter().enumerate() {
+            let y = NAME.top + 8 + i as i32 * NAME_LINE;
+            let end = canvas.text(line, left, y, colour, Align::Left, Some(room));
+            if lit {
+                canvas.line((left, y + 13), (end - 1, y + 13), ui::ACTIVE);
+            }
         }
         if usable && self.over_name && !modal {
+            let width = canvas.text_width(RENAME_TIP) + 16;
             let tip = Rect::new(
-                NAME.right - 110,
-                NAME.bottom + 4,
+                NAME.right - width,
+                area.bottom + 2,
                 NAME.right,
-                NAME.bottom + 24,
+                area.bottom + 19,
             );
-            canvas.rectangle(tip, ui::SELECTED, ui::ROW_EDGE);
+            canvas.fill(tip, ui::SELECTED);
             let (x, y) = tip.middle();
-            canvas.text_middle("Rename save", x, y, ui::TEXT, tip.width() - 8);
+            canvas.text_middle(RENAME_TIP, x, y, ui::TEXT, width);
+            canvas.lift(tip);
         }
+    }
+
+    /// The name with its quill: one line high, or two for a long name.
+    fn name_area(&self) -> Rect {
+        let extra = (self.name_rows.get().clamp(1, 2) as i32 - 1) * NAME_LINE;
+        Rect::new(NAME.left, NAME.top, NAME.right, NAME.bottom + extra)
     }
 
     fn render_dialog(&self, canvas: &mut Canvas<'_>, dialog: &Dialog) {
@@ -1071,39 +1090,68 @@ impl SaveBrowser {
     }
 }
 
-/// The quill beside a save's name, in light and shade with a gold nib.
-const QUILL: [&str; 16] = [
-    ".............DD.",
-    "...........DDWWD",
-    "..........DWWWWD",
-    ".........DWWWGD.",
-    "........DWWWGWD.",
-    ".......DWWWGWD..",
-    "......DWWWGWD...",
-    ".....DWWWGWD....",
-    ".....DWWGWD.....",
-    "....DWWGWD......",
-    "....DWGWD.......",
-    "....DGDD........",
-    "...DD...........",
-    "..NN............",
-    ".N..............",
-    "N...............",
-];
+/// The PoP2 port's rename quill, as it draws it from its own file.
+static QUILL_PNG: &[u8] = include_bytes!("../icons/save_quill.png");
 
-fn quill(canvas: &mut Canvas<'_>, left: i32, top: i32) {
-    for (y, line) in QUILL.iter().enumerate() {
-        for (x, key) in line.bytes().enumerate() {
-            let colour = match key {
-                b'W' => [238, 235, 230],
-                b'G' => [176, 174, 172],
-                b'D' => [64, 64, 62],
-                b'N' => ui::ACCENT,
-                _ => continue,
-            };
-            canvas.point(left + x as i32, top + y as i32, colour);
-        }
+/// The quill as the PoP2 port takes it from its file, or None if it could
+/// not be read.
+fn rename_quill() -> Option<Photo> {
+    thread_local! {
+        static QUILL: Option<Photo> = load_quill();
     }
+    QUILL.with(Clone::clone)
+}
+
+fn load_quill() -> Option<Photo> {
+    use sdl3::{iostream::IOStream, pixels::PixelFormat, surface::Surface};
+    let mut stream = IOStream::from_bytes(QUILL_PNG).ok()?;
+    let surface = Surface::load_png_io(&mut stream)
+        .ok()?
+        .convert_format(PixelFormat::RGBA32)
+        .ok()?;
+    let (width, height) = (surface.width() as usize, surface.height() as usize);
+    let pitch = surface.pitch() as usize;
+    let rgba: Vec<u8> = surface.with_lock(|pixels| {
+        pixels
+            .chunks(pitch)
+            .take(height)
+            .flat_map(|row| &row[..width * 4])
+            .copied()
+            .collect()
+    });
+    Photo::cut_out(width, height, &rgba)
+}
+
+/// The quill fits 16 by 20, as in the PoP2 port.
+fn quill_width(quill: &Photo) -> i32 {
+    (16.0f32)
+        .min(20.0 * quill.width as f32 / quill.height as f32)
+        .round() as i32
+}
+
+/// A save's name as lines `room` wide: one, or for a name too long for
+/// it two, broken where the two come out most alike, at a space if there
+/// is one, as the PoP2 port breaks it.
+fn name_lines(canvas: &Canvas<'_>, name: &str, room: i32) -> Vec<String> {
+    if canvas.text_width(name) <= room {
+        return vec![name.to_string()];
+    }
+    let breaks: Vec<usize> = name.char_indices().skip(1).map(|(i, _)| i).collect();
+    let spaces: Vec<usize> = breaks
+        .iter()
+        .copied()
+        .filter(|&i| name[i..].starts_with(char::is_whitespace))
+        .collect();
+    let candidates = if spaces.is_empty() { breaks } else { spaces };
+    let split = |i: usize| (name[..i].trim_end(), name[i..].trim_start());
+    let Some(best) = candidates.into_iter().min_by_key(|&i| {
+        let (a, b) = split(i);
+        canvas.text_width(a).max(canvas.text_width(b))
+    }) else {
+        return vec![name.to_string()];
+    };
+    let (a, b) = split(best);
+    vec![a.to_string(), b.to_string()]
 }
 
 #[cfg(test)]
@@ -1175,6 +1223,58 @@ mod tests {
             })
             .collect();
         SaveBrowser::new(save_mode, true, slots, None, "Level 2".into(), true)
+    }
+
+    #[test]
+    fn the_quill_is_the_pop2_ports_own_cut_out() {
+        let quill = rename_quill().expect("the quill reads");
+        // As the PoP2 port takes it: half-clear pixels cut, the border gone,
+        // fitted to 16 by 20.
+        assert_eq!((quill.width, quill.height), (735, 846));
+        assert_eq!(quill_width(&quill), 16);
+        assert_eq!(quill.height_at(16.0).round(), 18.0);
+    }
+
+    #[test]
+    fn a_long_name_takes_two_lines_and_the_tip_stays_whole_over_the_preview() {
+        let font = pop1mac::lettering::ours();
+        let mut pixels = vec![0; WIDTH * pop1mac::screen::HEIGHT * 3];
+        let mut canvas = Canvas::new(&mut pixels, &font, &font);
+        let mut page = browser(2, false);
+        let long = "The long climb to the vizier's tower at dawn";
+        page.slots[1].name = long.into();
+        page.slots[1].preview = Some(Photo::new(4, 2, vec![90; 24]));
+        page.selected = 1;
+        let room = NAME.right - 8 - (NAME.left + 30);
+        let lines = name_lines(&canvas, long, room);
+        assert_eq!(lines, ["The long climb to the", "vizier's tower at dawn"]);
+        assert!(lines.iter().all(|line| canvas.text_width(line) <= room));
+        page.render(&mut canvas);
+        assert_eq!(page.name_rows.get(), 2);
+        canvas.take_overlays();
+        // The second line is part of the name too.
+        page.pointer(NAME.left + 60, NAME.bottom + 8, false);
+        assert!(page.over_name);
+        page.render(&mut canvas);
+        let overlays = canvas.take_overlays();
+        // The preview's picture fills its frame.
+        let preview = overlays
+            .iter()
+            .position(|o| !o.lifted && o.rect.top == PREVIEW.top + 1)
+            .unwrap();
+        let tip = overlays.last().unwrap();
+        assert!(tip.lifted && overlays.len() - 1 > preview);
+        assert!(tip.rect.top < PREVIEW.top && tip.rect.bottom > PREVIEW.top);
+        assert_eq!(
+            tip.rect.width(),
+            canvas.text_width(RENAME_TIP) + 16,
+            "the tip is as wide as its words"
+        );
+        assert_eq!(tip.rect.right, NAME.right);
+        // A short name keeps one line, and its tip stays clear of the preview.
+        page.selected = 0;
+        page.render(&mut canvas);
+        assert_eq!(page.name_rows.get(), 1);
     }
 
     #[test]

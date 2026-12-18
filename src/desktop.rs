@@ -417,21 +417,85 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
         let scale = (out_w as f32 / WIDTH as f32).min(out_h as f32 / HEIGHT as f32);
         for overlay in overlays {
             let photo = &overlay.photo;
-            let key = photo.rgb.as_ptr();
-            if !sharp.iter().any(|(k, _)| *k == key) {
+            let rect = overlay.rect;
+            let (w, h) = (rect.right - rect.left + 1, rect.bottom - rect.top + 1);
+            let dst =
+                sdl3::render::FRect::new(rect.left as f32, rect.top as f32, w as f32, h as f32);
+            if overlay.lifted {
+                // Part of this page: made again each time, never kept.
                 let mut made = creator.create_texture_static(
                     PixelFormat::RGB24,
                     photo.width as u32,
                     photo.height as u32,
                 )?;
                 made.update(None, &photo.rgb, photo.width * 3)?;
+                // SAFETY: the texture is alive and belongs to this renderer.
+                unsafe {
+                    sdl3::sys::render::SDL_SetTextureScaleMode(
+                        made.raw(),
+                        sdl3::sys::surface::SDL_ScaleMode::PIXELART,
+                    );
+                }
+                canvas.copy(&made, None, dst)?;
+                continue;
+            }
+            let key = photo.rgb.as_ptr();
+            if !sharp.iter().any(|(k, _)| *k == key) {
+                let made = match &photo.mask {
+                    Some(mask) => {
+                        let mut made = creator.create_texture_static(
+                            PixelFormat::RGBA32,
+                            photo.width as u32,
+                            photo.height as u32,
+                        )?;
+                        let rgba: Vec<u8> = photo
+                            .rgb
+                            .as_chunks::<3>()
+                            .0
+                            .iter()
+                            .zip(mask.iter())
+                            .flat_map(|(&[r, g, b], &a)| [r, g, b, a])
+                            .collect();
+                        made.update(None, &rgba, photo.width * 4)?;
+                        made.set_blend_mode(sdl3::render::BlendMode::Blend);
+                        made
+                    }
+                    None => {
+                        let mut made = creator.create_texture_static(
+                            PixelFormat::RGB24,
+                            photo.width as u32,
+                            photo.height as u32,
+                        )?;
+                        made.update(None, &photo.rgb, photo.width * 3)?;
+                        made
+                    }
+                };
                 sharp.push((key, made));
             }
             let Some((_, made)) = sharp.iter_mut().find(|(k, _)| *k == key) else {
                 continue;
             };
-            let rect = overlay.rect;
-            let (w, h) = (rect.right - rect.left + 1, rect.bottom - rect.top + 1);
+            if photo.mask.is_some() {
+                // A cut-out comes out at the window's own pixels, each the
+                // nearest of its own, as the PoP2 port resizes its quill.
+                let across = (w as f32 * scale).round().max(1.0);
+                let down = photo.height_at(w as f32 * scale).round().max(1.0);
+                // SAFETY: the texture is alive and belongs to this renderer.
+                unsafe {
+                    sdl3::sys::render::SDL_SetTextureScaleMode(
+                        made.raw(),
+                        sdl3::sys::surface::SDL_ScaleMode::NEAREST,
+                    );
+                }
+                let dst = sdl3::render::FRect::new(
+                    rect.left as f32,
+                    rect.top as f32,
+                    across / scale,
+                    down / scale,
+                );
+                canvas.copy(made, None, dst)?;
+                continue;
+            }
             // Shrinking averages; growing keeps the pixels square.
             let mode = if w as f32 * scale < photo.width as f32 {
                 sdl3::sys::surface::SDL_ScaleMode::LINEAR
@@ -442,8 +506,6 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             unsafe {
                 sdl3::sys::render::SDL_SetTextureScaleMode(made.raw(), mode);
             }
-            let dst =
-                sdl3::render::FRect::new(rect.left as f32, rect.top as f32, w as f32, h as f32);
             canvas.copy(made, None, dst)?;
         }
         if !canvas.present() {

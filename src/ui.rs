@@ -103,6 +103,10 @@ pub struct Photo {
     pub width: usize,
     pub height: usize,
     pub rgb: Rc<[u8]>,
+    /// For a cut-out such as the rename quill, which pixels are solid: one
+    /// byte each, 255 or 0. A cut-out is shown sampled straight from its
+    /// own pixels, as the PoP2 port shows its quill, never averaged.
+    pub mask: Option<Rc<[u8]>>,
     /// Reduced copies already made, by size.
     reductions: Rc<RefCell<Vec<Reduction>>>,
 }
@@ -117,8 +121,57 @@ impl Photo {
             width,
             height,
             rgb: rgb.into(),
+            mask: None,
             reductions: Rc::default(),
         }
+    }
+
+    /// A cut-out of an RGBA picture, as the PoP2 port takes its rename
+    /// quill: a pixel at least half solid is solid, any other clear, and
+    /// the clear border is left out. None when nothing is solid.
+    pub fn cut_out(width: usize, height: usize, rgba: &[u8]) -> Option<Self> {
+        debug_assert_eq!(rgba.len(), width * height * 4);
+        let solid = |x: usize, y: usize| rgba[(y * width + x) * 4 + 3] >= 128;
+        let (mut left, mut top, mut right, mut bottom) = (width, height, 0, 0);
+        for y in 0..height {
+            for x in 0..width {
+                if solid(x, y) {
+                    (left, right) = (left.min(x), right.max(x));
+                    (top, bottom) = (top.min(y), bottom.max(y));
+                }
+            }
+        }
+        if left > right {
+            return None;
+        }
+        let (mut rgb, mut mask) = (Vec::new(), Vec::new());
+        for y in top..=bottom {
+            for x in left..=right {
+                let at = (y * width + x) * 4;
+                rgb.extend_from_slice(&rgba[at..at + 3]);
+                mask.push(if solid(x, y) { 255 } else { 0 });
+            }
+        }
+        Some(Self {
+            width: right - left + 1,
+            height: bottom - top + 1,
+            rgb: rgb.into(),
+            mask: Some(mask.into()),
+            reductions: Rc::default(),
+        })
+    }
+
+    /// How tall the picture is at `width`, in its own shape.
+    pub fn height_at(&self, width: f32) -> f32 {
+        width * self.height as f32 / self.width.max(1) as f32
+    }
+
+    /// Which of the picture's pixels falls on pixel x, y of a copy
+    /// `width` by `height`: the nearest, as the PoP2 port resizes.
+    fn nearest(&self, x: usize, y: usize, width: usize, height: usize) -> usize {
+        let sx = ((x as f32 + 0.5) * self.width as f32 / width as f32) as usize;
+        let sy = ((y as f32 + 0.5) * self.height as f32 / height as f32) as usize;
+        sy.min(self.height - 1) * self.width + sx.min(self.width - 1)
     }
 
     /// `reduced`, kept for the next time the page is drawn.
@@ -177,6 +230,9 @@ impl Photo {
 pub struct Overlay {
     pub rect: Rect,
     pub photo: Photo,
+    /// A part of the page itself brought over the photos below it, made
+    /// afresh each time the page is drawn.
+    pub lifted: bool,
 }
 
 pub struct Canvas<'a> {
@@ -222,6 +278,67 @@ impl<'a> Canvas<'a> {
         self.overlays.push(Overlay {
             rect,
             photo: photo.clone(),
+            lifted: false,
+        });
+    }
+
+    /// Show a cut-out `width` wide in its own shape with its top left at
+    /// x, y: sampled on the page, and sharp over it in the window.
+    pub fn cut_out(&mut self, x: i32, y: i32, width: i32, photo: &Photo) {
+        let Some(mask) = &photo.mask else {
+            return;
+        };
+        let w = width.max(1) as usize;
+        let h = (photo.height_at(w as f32).round() as usize).max(1);
+        for row in 0..h {
+            for column in 0..w {
+                let at = photo.nearest(column, row, w, h);
+                if mask[at] != 0 {
+                    let colour = [
+                        photo.rgb[at * 3],
+                        photo.rgb[at * 3 + 1],
+                        photo.rgb[at * 3 + 2],
+                    ];
+                    self.point(x + column as i32, y + row as i32, colour);
+                }
+            }
+        }
+        self.overlays.push(Overlay {
+            rect: Rect::new(x, y, x + w as i32 - 1, y + h as i32 - 1),
+            photo: photo.clone(),
+            lifted: false,
+        });
+    }
+
+    /// Bring what the page shows in `rect` over the photos already on it,
+    /// so a tip or a notice drawn over a photo stays in sight.
+    pub fn lift(&mut self, rect: Rect) {
+        let rect = Rect::new(
+            rect.left.max(0),
+            rect.top.max(0),
+            rect.right.min(WIDTH as i32 - 1),
+            rect.bottom.min(HEIGHT as i32 - 1),
+        );
+        let covered = self.overlays.iter().any(|o| {
+            o.rect.left <= rect.right
+                && o.rect.right >= rect.left
+                && o.rect.top <= rect.bottom
+                && o.rect.bottom >= rect.top
+        });
+        if !covered || rect.left > rect.right || rect.top > rect.bottom {
+            return;
+        }
+        let width = (rect.right - rect.left + 1) as usize;
+        let mut rgb = Vec::with_capacity(width * (rect.bottom - rect.top + 1) as usize * 3);
+        for y in rect.top..=rect.bottom {
+            let at = (y as usize * WIDTH + rect.left as usize) * 3;
+            rgb.extend_from_slice(&self.pixels[at..at + width * 3]);
+        }
+        let height = rgb.len() / (width * 3);
+        self.overlays.push(Overlay {
+            rect,
+            photo: Photo::new(width, height, rgb),
+            lifted: true,
         });
     }
 
@@ -608,6 +725,38 @@ mod tests {
         let mut canvas = Canvas::new(&mut pixels, &font, &font);
         let end_x = canvas.text(name, 10, 20, TEXT, Align::Left, Some(room));
         assert_eq!(end_x, 10 + width(&end));
+    }
+
+    #[test]
+    fn a_cut_out_keeps_its_solid_pixels_and_a_lifted_part_goes_over_photos() {
+        // A 2 by 2 square in a clear picture; one pixel only half solid.
+        let mut rgba = vec![0; 4 * 3 * 4];
+        for (x, y, a) in [(1, 1, 255), (2, 1, 128), (1, 2, 255), (2, 2, 127)] {
+            let at = (y * 4 + x) * 4;
+            rgba[at..at + 4].copy_from_slice(&[200, 100, 50, a]);
+        }
+        let cut = Photo::cut_out(4, 3, &rgba).unwrap();
+        assert_eq!((cut.width, cut.height), (2, 2));
+        assert_eq!(cut.mask.as_deref(), Some(&[255, 255, 255, 0][..]));
+        assert!(Photo::cut_out(1, 1, &[9, 9, 9, 127]).is_none());
+        let font = pop1mac::lettering::ours();
+        let mut pixels = vec![0; WIDTH * HEIGHT * 3];
+        let mut canvas = Canvas::new(&mut pixels, &font, &font);
+        // Nothing to go over yet.
+        canvas.lift(Rect::new(0, 0, 9, 9));
+        canvas.cut_out(10, 20, 4, &cut);
+        canvas.lift(Rect::new(12, 22, 30, 30));
+        canvas.lift(Rect::new(100, 100, 110, 110));
+        let overlays = canvas.take_overlays();
+        assert_eq!(overlays.len(), 2);
+        assert_eq!(overlays[0].rect, Rect::new(10, 20, 13, 23));
+        assert!(!overlays[0].lifted && overlays[1].lifted);
+        assert_eq!((overlays[1].photo.width, overlays[1].photo.height), (19, 9));
+        drop(canvas);
+        let at = |x: usize, y: usize| &pixels[(y * WIDTH + x) * 3..][..3];
+        assert_eq!(at(10, 20), [200, 100, 50]);
+        // The clear corner leaves the page as it was.
+        assert_eq!(at(13, 23), [0, 0, 0]);
     }
 
     #[test]
