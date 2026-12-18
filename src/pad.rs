@@ -56,6 +56,14 @@ pub enum Naming {
 /// The letters a controller writes, in the order Up goes through them.
 const LETTERS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 .-'";
 
+/// The buttons that write a name, and so act again while held.
+pub fn writes(button: Button) -> bool {
+    matches!(
+        button,
+        Button::DPadUp | Button::DPadDown | Button::DPadLeft | Button::DPadRight | Button::West
+    )
+}
+
 /// Write a name with the D-pad, one letter at a time as on an arcade
 /// machine: Up and Down change the last letter, Right adds one, Left or X
 /// takes one away. A or Menu chooses OK and B Cancel.

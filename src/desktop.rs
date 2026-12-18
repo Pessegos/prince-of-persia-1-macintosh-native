@@ -1479,6 +1479,13 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     if typing {
                         pad::name_button(button, &mut session.name, NAME_LIMIT);
                         dirty = true;
+                    } else if let Some(open) = menu.as_mut().filter(|open| open.naming()) {
+                        // Only the D-pad writes again; a held A or B does
+                        // not answer twice.
+                        if pad::writes(button) {
+                            open.pad_name(button);
+                            dirty = true;
+                        }
                     } else if let Some(key) = pad::menu_key(button) {
                         push_key(&events, canvas.window().id(), key)?;
                     }
@@ -1539,7 +1546,8 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             if let Some(notice) = &notice {
                 menu::notice(&mut page, &notice.text);
             }
-            if typing && host.controller && host.pad_name.is_some() {
+            // The D-pad writes the Hall of Fame's name and a save's alike.
+            if (typing || naming) && host.controller && host.pad_name.is_some() {
                 menu::name_hint(&mut page, host.pad_style);
             }
             let overlays = page.take_overlays();
