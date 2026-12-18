@@ -43,6 +43,9 @@ pub struct Session {
     /// The scenes this game has shown, for the Cutscene Viewer. The
     /// window keeps them across games.
     pub chapters: Chapters,
+    /// The status strip leaves out the game's own words, as the PoP2 port's
+    /// does while a menu covers the game or the window says something there.
+    pub quiet_strip: bool,
     defeat_time: u32,
     cinema: Cinema,
     demo: Demo,
@@ -84,6 +87,7 @@ impl Session {
             scores,
             name: String::new(),
             chapters: Chapters::default(),
+            quiet_strip: false,
             defeat_time: 0,
             cinema,
             demo: Demo::default(),
@@ -533,7 +537,9 @@ impl Session {
                     trial.render(data, &self.game, screen);
                 } else {
                     screen.render(data, &self.game);
-                    self.hud.render(screen, data, &self.game, self.paused);
+                    if !self.quiet_strip {
+                        self.hud.render(screen, data, &self.game, self.paused);
+                    }
                 }
                 self.colours.apply(&mut screen.palette);
             }
@@ -1020,6 +1026,35 @@ mod tests {
             }
         }
         assert_eq!(session.mode, Mode::Cinema(Scene::Opening));
+    }
+
+    #[test]
+    fn a_quiet_strip_leaves_out_the_games_words_and_keeps_the_rest() {
+        let mut data = fixture(&[102, 103, 104, 105]);
+        // One row; every letter but ']' is the missing one, inked.
+        let strike = [
+            0x9000u16, 93, 93, 16, 0, 0, 16, 1, 9, 1, 0, 0, 1, 0xffff, 0, 8, 16, 8, 8,
+        ];
+        data.font = crate::font::Font::decode(strike.map(u16::to_be_bytes).as_flattened()).unwrap();
+        let mut s = Session::new(&data, HighScores::default()).unwrap();
+        s.skip(&data).unwrap();
+        let picture = |s: &Session| {
+            let mut screen = Screen::new(data.palette);
+            s.render(&data, &mut screen);
+            screen.pixels
+        };
+        // A new level's name, then the pause.
+        let named = picture(&s);
+        s.paused = true;
+        let paused = picture(&s);
+        assert_ne!(paused, named);
+        s.quiet_strip = true;
+        let quiet = picture(&s);
+        s.paused = false;
+        assert_eq!(picture(&s), quiet, "neither is written");
+        assert_ne!(quiet, named);
+        let room = usize::from(crate::screen::VIEW.bottom.unsigned_abs()) * crate::screen::WIDTH;
+        assert_eq!(quiet[..room], named[..room], "the room is as it was");
     }
 
     #[test]

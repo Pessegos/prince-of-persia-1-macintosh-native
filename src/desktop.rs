@@ -1637,6 +1637,10 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 // already on screen before displaying the next pose.
                 screen.palette[2] = screen.palette[colour];
             } else {
+                // Under a menu the strip says nothing of the game's, nor
+                // beside a notice of the window's there, as in the PoP2 port.
+                session.quiet_strip =
+                    menu.is_some() || notice.as_ref().is_some_and(|notice| !notice.toast);
                 session.render(&data, &mut screen);
             }
             screen.rgb(&mut clean);
@@ -1687,8 +1691,10 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             if let Some(notice) = &notice {
                 if notice.toast {
                     menu::toast(&mut page, &notice.text);
-                } else {
-                    menu::notice(&mut page, &notice.text);
+                } else if menu.is_none() || replay.is_some() {
+                    // In the strip, in the game's own words' place and
+                    // colour; a menu hides it, as in the PoP2 port.
+                    menu::strip_notice(&mut page, &notice.text, data.palette[0]);
                 }
             }
             // The D-pad writes the Hall of Fame's name and a save's alike.

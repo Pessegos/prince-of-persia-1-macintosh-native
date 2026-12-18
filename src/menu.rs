@@ -1759,11 +1759,6 @@ impl GameMenu {
     }
 }
 
-/// A short message near the top of the picture, such as a saved screenshot.
-pub fn notice(canvas: &mut Canvas<'_>, text: &str) {
-    notice_at(canvas, text, 8);
-}
-
 /// How to write a name with a controller, under the Hall of Fame's dialog.
 pub fn name_hint(canvas: &mut Canvas<'_>, style: Style) {
     let [ok, cancel] = [Button::South, Button::East].map(|b| Pad::Button(b).label(style));
@@ -1791,6 +1786,25 @@ pub fn toast(canvas: &mut Canvas<'_>, text: &str) {
     canvas.text(text, x + 1, y + 1, ui::BLACK, Align::Left, None);
     canvas.text(text, x, y, ui::TOAST, Align::Left, None);
     canvas.lift(plate);
+}
+
+/// A notice of the window's, such as the sound or a controller, as the
+/// PoP2 port shows it: in the status strip in place of the game's own
+/// words, in their lettering and colour, with a shadow that keeps it clear
+/// over a scene.
+pub fn strip_notice(canvas: &mut Canvas<'_>, text: &str, colour: ui::Rgb) {
+    let font = canvas.title;
+    let left = (pop1mac::screen::WIDTH as i32 - i32::from(font.width(text))) / 2;
+    // As the game writes its time: QuickDraw's baseline at the strip's foot.
+    let top = pop1mac::screen::HEIGHT as i32 - 1 - i32::from(font.ascent());
+    let mut ink = Vec::new();
+    font.ink(text, |x, y| ink.push((left + x, top + y)));
+    for &(x, y) in &ink {
+        canvas.point(x + 1, y + 1, ui::BLACK);
+    }
+    for &(x, y) in &ink {
+        canvas.point(x, y, colour);
+    }
 }
 
 fn notice_at(canvas: &mut Canvas<'_>, text: &str, top: i32) {
