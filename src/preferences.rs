@@ -7,6 +7,17 @@ use std::{
 
 pub const FILE_NAME: &str = "Preferences.txt";
 
+/// The PoP2 port keeps its recordings 12 dB below full scale, room for its
+/// channels to sound together. The Mac's single channel plays at that level
+/// too, so both ports sound alike at the same volumes.
+const OUTPUT: f32 = 0.25;
+
+/// A volume's gain, by the PoP2 port's square law: even steps to the ear
+/// (50% is -12 dB).
+fn level_gain(percent: u8) -> f32 {
+    (f32::from(percent.min(100)) / 100.0).powi(2)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Preferences {
     pub fullscreen: bool,
@@ -14,7 +25,7 @@ pub struct Preferences {
     pub challenge: bool,
     pub muted: bool,
     pub controller: bool,
-    /// Master, music and sound volumes in percent of the recorded level.
+    /// Master, music and sound volumes in percent, heard as `gain` says.
     pub volumes: [u8; 3],
     /// The F3 map shows every room's number.
     pub room_numbers: bool,
@@ -129,7 +140,7 @@ impl Preferences {
             return 0.0;
         }
         let part = self.volumes[if music { 1 } else { 2 }];
-        f32::from(self.volumes[0]) * f32::from(part) / 10_000.0
+        OUTPUT * level_gain(self.volumes[0]) * level_gain(part)
     }
 
     /// A missing file means the defaults.
@@ -210,9 +221,22 @@ mod tests {
             volumes: [50, 40, 100],
             ..Preferences::default()
         };
-        assert!((prefs.gain(true) - 0.2).abs() < 1e-6);
-        assert!((prefs.gain(false) - 0.5).abs() < 1e-6);
+        assert!((prefs.gain(true) - 0.25 * 0.25 * 0.16).abs() < 1e-6);
+        assert!((prefs.gain(false) - 0.25 * 0.25).abs() < 1e-6);
         prefs.muted = true;
         assert_eq!(prefs.gain(false), 0.0);
+    }
+
+    #[test]
+    fn full_volume_plays_at_the_pop2_ports_level() {
+        let prefs = Preferences::default();
+        assert_eq!(prefs.gain(true), 0.25);
+        assert_eq!(prefs.gain(false), 0.25);
+        // Half the master volume is a quarter of the amplitude, -12 dB.
+        let half = Preferences {
+            volumes: [50, 100, 100],
+            ..Preferences::default()
+        };
+        assert!((20.0 * (half.gain(false) / prefs.gain(false)).log10() + 12.04).abs() < 0.01);
     }
 }

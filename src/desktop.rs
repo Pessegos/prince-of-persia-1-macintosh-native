@@ -1358,9 +1358,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 if smoke {
                     has_audio |= samples.iter().any(|&v| v != 0.0);
                 }
-                if gain != 1.0 {
-                    samples.iter_mut().for_each(|v| *v *= gain);
-                }
+                samples.iter_mut().for_each(|v| *v *= gain);
                 if let Some(stream) = &stream {
                     backlog.queue(stream, &samples)?;
                 }
