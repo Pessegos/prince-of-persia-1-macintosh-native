@@ -1,5 +1,7 @@
 //! Drawing for the port's own pages, in true colour over the game's picture
 //! at its own 640 by 400 size, in the neutral grey and gold of the PoP2 port.
+//! In a window wider than the game, as in the PoP2 port, some pages are drawn
+//! wider over a picture as wide as the window.
 use pop1mac::{
     font::Font,
     screen::{HEIGHT, VIEW, WIDTH},
@@ -76,6 +78,32 @@ impl Rect {
     pub fn middle(self) -> (i32, i32) {
         ((self.left + self.right) / 2, (self.top + self.bottom) / 2)
     }
+
+    /// The same rectangle `dx` to the right.
+    pub const fn moved(self, dx: i32) -> Self {
+        Self::new(self.left + dx, self.top, self.right + dx, self.bottom)
+    }
+}
+
+/// Units past the classic page's 640 from which a window gets the wide
+/// pages: the window shape where the PoP2 port's start (136 units past its
+/// 510 by 384), about 1.68 to 1.
+pub const WIDE_FROM: i32 = 33;
+/// How much wider a 16:9 window's page is.
+pub const WIDE_SPREAD: i32 = 71;
+
+/// (spread, shift) of a wide page in a picture `units` wide and 400 tall,
+/// as the PoP2 port lays its pages out: (0, 0) keeps the classic page. A
+/// window wide enough gets a page `spread` units wider than the classic one,
+/// up to `limit`; a wider window centres that page, `shift` units in from
+/// each side, instead of stretching it.
+pub fn wide_layout(units: i32, limit: i32) -> (i32, i32) {
+    let extra = units - WIDTH as i32;
+    if extra < WIDE_FROM {
+        return (0, 0);
+    }
+    let spread = extra.min(limit);
+    (spread, (extra - spread) / 2)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -239,6 +267,12 @@ pub struct Overlay {
 
 pub struct Canvas<'a> {
     pixels: &'a mut [u8],
+    /// Pixels across the picture: the game's 640, or a wide window's.
+    stride: usize,
+    /// Where the page's left edge falls in the picture.
+    origin: i32,
+    /// How wide the page is: the classic 640, or a wide page's.
+    width: i32,
     /// Photos to draw sharp over the finished page.
     overlays: Vec<Overlay>,
     /// The lettering of rows, values and buttons.
@@ -259,14 +293,43 @@ fn cap_top(font: &Font) -> i32 {
 
 impl<'a> Canvas<'a> {
     pub fn new(pixels: &'a mut [u8], font: &'a Font, title: &'a Font) -> Self {
+        Self::wide(pixels, WIDTH, 0, WIDTH as i32, font, title)
+    }
+
+    /// A page `width` wide with its left edge `origin` pixels into a
+    /// picture `stride` pixels across.
+    pub fn wide(
+        pixels: &'a mut [u8],
+        stride: usize,
+        origin: i32,
+        width: i32,
+        font: &'a Font,
+        title: &'a Font,
+    ) -> Self {
+        debug_assert_eq!(pixels.len(), stride * HEIGHT * 3);
         Self {
             pixels,
+            stride,
+            origin,
+            width,
             overlays: Vec::new(),
             font,
             title,
             cap: cap_top(font),
             title_cap: cap_top(title),
         }
+    }
+
+    /// How much wider than the classic page this one is.
+    pub fn spread(&self) -> i32 {
+        self.width - WIDTH as i32
+    }
+
+    /// The offset of pixel x, y of the page in the picture, if it is in it.
+    fn at(&self, x: i32, y: i32) -> Option<usize> {
+        let x = x + self.origin;
+        ((0..self.stride as i32).contains(&x) && (0..HEIGHT as i32).contains(&y))
+            .then(|| (y as usize * self.stride + x as usize) * 3)
     }
 
     /// Show `photo` inside `rect`: reduced on the page itself, and sharp
@@ -316,9 +379,9 @@ impl<'a> Canvas<'a> {
     /// so a tip or a notice drawn over a photo stays in sight.
     pub fn lift(&mut self, rect: Rect) {
         let rect = Rect::new(
-            rect.left.max(0),
+            rect.left.max(-self.origin),
             rect.top.max(0),
-            rect.right.min(WIDTH as i32 - 1),
+            rect.right.min(self.stride as i32 - self.origin - 1),
             rect.bottom.min(HEIGHT as i32 - 1),
         );
         let covered = self.overlays.iter().any(|o| {
@@ -333,7 +396,7 @@ impl<'a> Canvas<'a> {
         let width = (rect.right - rect.left + 1) as usize;
         let mut rgb = Vec::with_capacity(width * (rect.bottom - rect.top + 1) as usize * 3);
         for y in rect.top..=rect.bottom {
-            let at = (y as usize * WIDTH + rect.left as usize) * 3;
+            let at = (y as usize * self.stride + (rect.left + self.origin) as usize) * 3;
             rgb.extend_from_slice(&self.pixels[at..at + width * 3]);
         }
         let height = rgb.len() / (width * 3);
@@ -350,9 +413,13 @@ impl<'a> Canvas<'a> {
         self.cap
     }
 
-    /// The photos to draw sharp over the page.
+    /// The photos to draw sharp over the page, placed in the picture.
     pub fn take_overlays(&mut self) -> Vec<Overlay> {
-        std::mem::take(&mut self.overlays)
+        let mut overlays = std::mem::take(&mut self.overlays);
+        for overlay in &mut overlays {
+            overlay.rect = overlay.rect.moved(self.origin);
+        }
+        overlays
     }
 
     pub fn dim(&mut self, alpha: u8) {
@@ -364,16 +431,14 @@ impl<'a> Canvas<'a> {
     }
 
     pub fn point(&mut self, x: i32, y: i32, colour: Rgb) {
-        if (0..WIDTH as i32).contains(&x) && (0..HEIGHT as i32).contains(&y) {
-            let at = (y as usize * WIDTH + x as usize) * 3;
+        if let Some(at) = self.at(x, y) {
             self.pixels[at..at + 3].copy_from_slice(&colour);
         }
     }
 
     /// Blend `colour` into a pixel at `alpha` out of 255.
     pub fn blend(&mut self, x: i32, y: i32, colour: Rgb, alpha: u8) {
-        if (0..WIDTH as i32).contains(&x) && (0..HEIGHT as i32).contains(&y) {
-            let at = (y as usize * WIDTH + x as usize) * 3;
+        if let Some(at) = self.at(x, y) {
             let was = [self.pixels[at], self.pixels[at + 1], self.pixels[at + 2]];
             let mixed = mix(was, colour, f32::from(alpha) / 255.0);
             self.pixels[at..at + 3].copy_from_slice(&mixed);
@@ -390,11 +455,11 @@ impl<'a> Canvas<'a> {
     }
 
     pub fn fill(&mut self, rect: Rect, colour: Rgb) {
-        let left = rect.left.max(0);
-        let right = rect.right.min(WIDTH as i32 - 1);
+        let left = (rect.left + self.origin).max(0);
+        let right = (rect.right + self.origin).min(self.stride as i32 - 1);
         for y in rect.top.max(0)..=rect.bottom.min(HEIGHT as i32 - 1) {
             for x in left..=right {
-                let at = (y as usize * WIDTH + x as usize) * 3;
+                let at = (y as usize * self.stride + x as usize) * 3;
                 self.pixels[at..at + 3].copy_from_slice(&colour);
             }
         }
@@ -703,6 +768,30 @@ pub fn peach(canvas: &mut Canvas<'_>, left: i32, top: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wide_page_grows_as_the_pop2_ports_then_stands_in_the_middle() {
+        assert_eq!(wide_layout(640, WIDE_SPREAD), (0, 0));
+        assert_eq!(wide_layout(672, WIDE_SPREAD), (0, 0));
+        assert_eq!(wide_layout(673, WIDE_SPREAD), (WIDE_FROM, 0));
+        assert_eq!(wide_layout(711, WIDE_SPREAD), (71, 0));
+        assert_eq!(wide_layout(955, WIDE_SPREAD), (71, 122));
+        // The page draws at its own place in the window's picture, and its
+        // photos are placed there too.
+        let font = pop1mac::lettering::ours();
+        let mut pixels = vec![0; 700 * HEIGHT * 3];
+        let mut canvas = Canvas::wide(&mut pixels, 700, 30, 640, &font, &font);
+        assert_eq!(canvas.spread(), 0);
+        canvas.point(0, 1, WHITE);
+        canvas.fill(Rect::new(-40, 2, 700, 2), ACCENT);
+        canvas.photo(Rect::new(10, 10, 19, 19), &Photo::new(1, 1, vec![1; 3]));
+        assert_eq!(canvas.take_overlays()[0].rect, Rect::new(40, 10, 49, 19));
+        drop(canvas);
+        assert_eq!(&pixels[(700 + 30) * 3..][..3], &WHITE);
+        // Filling clips at the picture's edges.
+        assert_eq!(&pixels[2 * 700 * 3..][..3], &ACCENT);
+        assert_eq!(&pixels[(3 * 700 - 1) * 3..][..3], &ACCENT);
+    }
 
     #[test]
     fn panels_sit_in_the_middle_of_the_room() {

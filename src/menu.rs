@@ -362,6 +362,31 @@ impl GameMenu {
         self.page == Page::Cutscenes && self.viewer.as_mut().is_some_and(|v| v.animate(now))
     }
 
+    /// How a window `units` wide (by 400) lays this page out, as the PoP2
+    /// port does: (spread, shift) for a wide saves, screenshots or
+    /// cutscenes page, None for the classic page.
+    pub fn wide(&self, units: i32) -> Option<(i32, i32)> {
+        let (spread, shift) = match self.page {
+            Page::Saves if self.saves.is_some() => ui::wide_layout(units, saves::WIDE_LIMIT),
+            Page::Shots if self.gallery.is_some() => ui::wide_layout(units, ui::WIDE_SPREAD),
+            Page::Cutscenes if self.viewer.is_some() => viewer::wide_layout(units),
+            _ => (0, 0),
+        };
+        (spread > 0).then_some((spread, shift))
+    }
+
+    /// Lay the page out for a window `units` wide, as `wide` says, before
+    /// it is drawn or answers keys.
+    pub fn lay_out(&mut self, units: i32) -> Option<(i32, i32)> {
+        let wide = self.wide(units);
+        if self.page == Page::Shots
+            && let Some(shots) = &mut self.gallery
+        {
+            shots.set_spread(wide.map_or(0, |(spread, _)| spread));
+        }
+        wide
+    }
+
     /// Whether the screenshots page is showing.
     pub fn showing_gallery(&self) -> bool {
         self.page == Page::Shots

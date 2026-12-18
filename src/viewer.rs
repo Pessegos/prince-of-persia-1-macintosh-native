@@ -11,11 +11,12 @@ use pop1mac::{
     data::GameData,
     mixer::Mixer,
     preferences::Preferences,
-    screen::Screen,
+    screen::{Screen, WIDTH},
     timing::Speed,
 };
 use sdl3::{event::Event, gamepad::Button, keyboard::Keycode, mouse::MouseButton};
 use std::{
+    cell::Cell,
     path::Path,
     time::{Duration, Instant},
 };
@@ -35,6 +36,8 @@ const CARD_WIDTH: i32 = 132;
 const CARD_HEIGHT: i32 = 104;
 const COLUMN_PITCH: i32 = 145;
 const ROW_PITCH: i32 = 111;
+/// The classic page's rows; a wide page's cards may need fewer.
+const ROWS: i32 = 3;
 /// Inside a card: the cover, 16 by 9 as in the PoP2 port, and below it a
 /// band for two lines of its title.
 const COVER_WIDTH: usize = 128;
@@ -100,6 +103,16 @@ pub struct Viewer {
     now: Instant,
     frames: Vec<i32>,
     back: &'static str,
+    /// How much wider than the classic page it was last drawn.
+    spread: Cell<i32>,
+}
+
+/// How a window `units` wide (by 400) lays the page out, as the PoP2 port's
+/// viewer: (spread, shift). The page fills any window wider than the game's,
+/// never centred.
+pub fn wide_layout(units: i32) -> (i32, i32) {
+    let extra = units - WIDTH as i32;
+    (if extra >= 2 { extra } else { 0 }, 0)
 }
 
 fn kept(prefs: &Preferences, key: &str) -> Chapters {
@@ -184,13 +197,6 @@ fn shine(cover: &Photo, glow: f32) -> Photo {
     Photo::new(cover.width, cover.height, rgb)
 }
 
-fn card_rect(index: usize) -> Rect {
-    let (column, row) = ((index % COLUMNS) as i32, (index / COLUMNS) as i32);
-    let left = LEFT + column * COLUMN_PITCH;
-    let top = TOP + row * ROW_PITCH;
-    Rect::new(left, top, left + CARD_WIDTH - 1, top + CARD_HEIGHT - 1)
-}
-
 fn cover_rect(card: Rect) -> Rect {
     Rect::new(
         card.left + 2,
@@ -249,7 +255,39 @@ impl Viewer {
             reveal,
             now,
             back: if back_to_menu { "Back" } else { "Close" },
+            spread: Cell::new(0),
         }
+    }
+
+    /// Cards across: as many as the page has room for, as the PoP2 port's
+    /// viewer lays out a wider window, and never fewer than the classic four.
+    fn columns(&self) -> usize {
+        let available = WIDTH as i32 + self.spread.get() - 2 * LEFT;
+        let fit = ((available + COLUMN_PITCH - CARD_WIDTH) / COLUMN_PITCH).max(1) as usize;
+        fit.clamp(COLUMNS, self.cards.len().max(COLUMNS))
+    }
+
+    fn card_rect(&self, index: usize) -> Rect {
+        let columns = self.columns();
+        let spread = self.spread.get();
+        // A wide page spreads its columns over all of its width.
+        let pitch = if spread == 0 || columns < 2 {
+            COLUMN_PITCH as f32
+        } else {
+            let available = WIDTH as i32 + spread - 2 * LEFT;
+            (available - CARD_WIDTH) as f32 / (columns - 1) as f32
+        };
+        // Fewer rows than the classic three stand in the middle of their room.
+        let rows = self.cards.len().div_ceil(columns) as i32;
+        let first = TOP + (ROWS - rows).max(0) * ROW_PITCH / 2;
+        let (column, row) = (index % columns, (index / columns) as i32);
+        let left = LEFT + (column as f32 * pitch).round() as i32;
+        let top = first + row * ROW_PITCH;
+        Rect::new(left, top, left + CARD_WIDTH - 1, top + CARD_HEIGHT - 1)
+    }
+
+    fn back_rect(&self) -> Rect {
+        BACK.moved(self.spread.get())
     }
 
     /// Move a reveal on to `now`. True when the page shows something new.
@@ -297,7 +335,8 @@ impl Viewer {
 
     pub fn key(&mut self, key: Keycode) -> Reply {
         let count = self.cards.len();
-        let column = self.selected % COLUMNS;
+        let columns = self.columns();
+        let column = self.selected % columns;
         match key {
             Keycode::Escape | Keycode::Backspace => return Reply::Back,
             Keycode::Return | Keycode::KpEnter | Keycode::Space => {
@@ -314,14 +353,14 @@ impl Viewer {
                 }
             }
             Keycode::Left if column > 0 => self.selected -= 1,
-            Keycode::Right if column + 1 < COLUMNS && self.selected + 1 < count => {
+            Keycode::Right if column + 1 < columns && self.selected + 1 < count => {
                 self.selected += 1;
             }
-            Keycode::Right if column + 1 == COLUMNS => self.on_back = self.selected < COLUMNS,
-            Keycode::Up if self.selected >= COLUMNS => self.selected -= COLUMNS,
+            Keycode::Right if column + 1 == columns => self.on_back = self.selected < columns,
+            Keycode::Up if self.selected >= columns => self.selected -= columns,
             Keycode::Up => self.on_back = true,
-            Keycode::Down if self.selected + COLUMNS < count => self.selected += COLUMNS,
-            Keycode::Down if self.selected / COLUMNS < (count - 1) / COLUMNS => {
+            Keycode::Down if self.selected + columns < count => self.selected += columns,
+            Keycode::Down if self.selected / columns < (count - 1) / columns => {
                 self.selected = count - 1;
             }
             Keycode::Home | Keycode::PageUp => self.selected = 0,
@@ -332,14 +371,14 @@ impl Viewer {
     }
 
     pub fn pointer(&mut self, x: i32, y: i32, click: bool) -> Reply {
-        if BACK.contains(x, y) {
+        if self.back_rect().contains(x, y) {
             self.hover = None;
             if click {
                 return Reply::Back;
             }
             return Reply::None;
         }
-        self.hover = (0..self.cards.len()).find(|&i| card_rect(i).contains(x, y));
+        self.hover = (0..self.cards.len()).find(|&i| self.card_rect(i).contains(x, y));
         if let (true, Some(index)) = (click, self.hover) {
             self.selected = index;
             self.on_back = false;
@@ -349,16 +388,24 @@ impl Viewer {
     }
 
     pub fn render(&self, canvas: &mut Canvas<'_>) {
-        canvas.panel(PANEL);
+        // The page lays itself out for its width, as the PoP2 port's does,
+        // and answers the pointer as it was last drawn.
+        self.spread.set(canvas.spread());
+        canvas.panel(Rect::new(
+            PANEL.left,
+            PANEL.top,
+            PANEL.right + self.spread.get(),
+            PANEL.bottom,
+        ));
         canvas.heading("Cutscene Viewer", 36, 20, ui::ACCENT, Align::Left);
-        canvas.button(BACK, self.back, self.on_back);
+        canvas.button(self.back_rect(), self.back, self.on_back);
         for (index, card) in self.cards.iter().enumerate() {
             self.render_card(canvas, index, card);
         }
     }
 
     fn render_card(&self, canvas: &mut Canvas<'_>, index: usize, card: &Card) {
-        let rect = card_rect(index);
+        let rect = self.card_rect(index);
         let chosen = index == self.selected && !self.on_back;
         let opening = self.reveal.as_ref().and_then(|reveal| {
             reveal
@@ -585,7 +632,7 @@ mod tests {
         viewer.key(Keycode::Down);
         assert_eq!(viewer.selected, 4);
         assert!(matches!(viewer.key(Keycode::Return), Reply::None));
-        let (x, y) = card_rect(1).middle();
+        let (x, y) = viewer.card_rect(1).middle();
         assert!(matches!(
             viewer.pointer(x, y, true),
             Reply::Command(Command::Play(Chapter::Ultimatum))
@@ -605,6 +652,28 @@ mod tests {
         assert!(matches!(viewer.key(Keycode::Escape), Reply::Back));
         let (x, y) = BACK.middle();
         assert!(matches!(viewer.pointer(x, y, true), Reply::Back));
+    }
+
+    #[test]
+    fn a_wide_window_fills_with_more_columns_as_in_the_pop2_port() {
+        let mut viewer = page("title", "");
+        assert_eq!(wide_layout(WIDTH as i32), (0, 0));
+        assert_eq!(viewer.columns(), 4);
+        // 16:9 keeps four columns spread over the page.
+        viewer.spread.set(wide_layout(711).0);
+        assert_eq!(viewer.columns(), 4);
+        assert_eq!(viewer.card_rect(3).right, 711 - LEFT - 1);
+        // 21:9 has room for six: eleven cards in two rows, in the middle.
+        viewer.spread.set(wide_layout(955).0);
+        assert_eq!(viewer.columns(), 6);
+        assert_eq!(viewer.card_rect(6).left, LEFT);
+        assert!(viewer.card_rect(0).top > TOP);
+        assert_eq!(viewer.back_rect().right, 955 - 37);
+        viewer.key(Keycode::Down);
+        assert_eq!(viewer.selected, 6);
+        viewer.key(Keycode::Right);
+        viewer.key(Keycode::Up);
+        assert_eq!(viewer.selected, 1);
     }
 
     #[test]

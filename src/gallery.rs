@@ -89,11 +89,12 @@ fn numeric_date(date: &str) -> String {
 /// The buttons along the bottom between the panel's margins. Short labels
 /// share one width; a longer one gets what its lettering needs, so no
 /// label is ever squeezed or cut.
-fn button_rects(labels: [i32; 5]) -> [Rect; 5] {
+fn button_rects(labels: [i32; 5], spread: i32) -> [Rect; 5] {
     const LEFT: i32 = 36;
     const RIGHT: i32 = 602;
     const GAP: i32 = 9;
-    let room = RIGHT - LEFT - GAP * 4;
+    // A wide page's row reaches its right edge.
+    let room = RIGHT + spread - LEFT - GAP * 4;
     // The most blank columns each side of a label, inside the outline,
     // that leave every label whole: a wide menu font gets fewer.
     let need = (4..=10)
@@ -178,6 +179,12 @@ const ROWS: usize = 3;
 const CELL: i32 = 104;
 const ROW_HEIGHT: i32 = 80;
 const THUMB: (i32, i32) = (96, 60);
+/// A third column's cells on a wide page, as the PoP2 port's wide page
+/// shows more columns: just wide enough for a date such as "28/11 23:58".
+const WIDE_CELL: i32 = 98;
+/// From how much wider (a 16:9 window) the page has its third column; the
+/// preview gives the little room the column still needs.
+const THIRD_COLUMN_FROM: i32 = ui::WIDE_SPREAD;
 const PREVIEW: Rect = Rect::new(262, 94, 603, 307);
 const DIALOG: Rect = Rect::centred(400, 166);
 
@@ -199,6 +206,8 @@ pub struct Gallery {
     back: &'static str,
     /// The buttons along the bottom, as wide as their labels need.
     buttons: Cell<[Rect; 5]>,
+    /// How much wider than the classic page it was last drawn.
+    spread: Cell<i32>,
 }
 
 impl Gallery {
@@ -216,7 +225,8 @@ impl Gallery {
             status: String::new(),
             error: false,
             back: if back_to_menu { "Back" } else { "Close" },
-            buttons: Cell::new(button_rects([0; 5])),
+            buttons: Cell::new(button_rects([0; 5], 0)),
+            spread: Cell::new(0),
         };
         if gallery.shots.is_empty() {
             gallery.focus = Focus::Button(BUTTONS.len() - 1);
@@ -258,12 +268,63 @@ impl Gallery {
     }
 
     fn rows(&self) -> usize {
-        self.shots.len().div_ceil(COLUMNS)
+        self.shots.len().div_ceil(self.columns())
+    }
+
+    /// Pictures across: a page wide enough, as the PoP2 port's, has a
+    /// column more.
+    fn columns(&self) -> usize {
+        if self.spread.get() >= THIRD_COLUMN_FROM {
+            COLUMNS + 1
+        } else {
+            COLUMNS
+        }
+    }
+
+    fn cell_width(&self) -> i32 {
+        if self.columns() > COLUMNS {
+            WIDE_CELL
+        } else {
+            CELL
+        }
+    }
+
+    fn grid_width(&self) -> i32 {
+        self.columns() as i32 * self.cell_width()
+    }
+
+    /// Lay the page out `spread` units wider than the classic one, and read
+    /// the pictures a column more shows.
+    pub fn set_spread(&mut self, spread: i32) {
+        if spread != self.spread.get() {
+            self.spread.set(spread);
+            self.settle();
+        }
+    }
+
+    /// A picture's frame in its cell, no larger than on the classic page.
+    fn thumb(&self) -> (i32, i32) {
+        let width = (self.cell_width() - 8).min(THUMB.0);
+        (width, width * THUMB.1 / THUMB.0)
+    }
+
+    /// The picture at the right edge, as large as on the classic page, or
+    /// a little narrower beside a third column.
+    fn preview(&self) -> Rect {
+        let right = PREVIEW.right + self.spread.get();
+        let beside =
+            GRID_LEFT + self.grid_width() + (PREVIEW.left - GRID_LEFT - COLUMNS as i32 * CELL);
+        let left = beside.max(right - PREVIEW.width());
+        Rect::new(left, PREVIEW.top, right, PREVIEW.bottom)
+    }
+
+    fn dialog(&self) -> Rect {
+        DIALOG.moved(self.spread.get() / 2)
     }
 
     /// Keep the chosen picture in sight and read the pictures on the page.
     fn settle(&mut self) {
-        let row = self.selected / COLUMNS;
+        let row = self.selected / self.columns();
         if row < self.scroll {
             self.scroll = row;
         } else if row >= self.scroll + ROWS {
@@ -275,8 +336,9 @@ impl Gallery {
 
     /// Read the pictures shown and let the others go.
     fn read_shown(&mut self) {
-        let first = self.scroll * COLUMNS;
-        let shown = first..first + ROWS * COLUMNS;
+        let columns = self.columns();
+        let first = self.scroll * columns;
+        let shown = first..first + ROWS * columns;
         let selected = self.selected;
         for (i, shot) in self.shots.iter_mut().enumerate() {
             if shown.contains(&i) || i == selected {
@@ -398,6 +460,7 @@ impl Gallery {
             return Reply::None;
         }
         let last = self.shots.len().saturating_sub(1);
+        let columns = self.columns();
         let header = |gallery: &Self| Focus::Size(gallery.scale - 1);
         match key {
             Keycode::Escape => return Reply::Back,
@@ -418,8 +481,8 @@ impl Gallery {
                 };
             }
             Keycode::Up => match self.focus {
-                Focus::Grid if self.selected < COLUMNS => self.focus = header(self),
-                Focus::Grid => self.selected -= COLUMNS,
+                Focus::Grid if self.selected < columns => self.focus = header(self),
+                Focus::Grid => self.selected -= columns,
                 Focus::Button(_) if !self.shots.is_empty() => self.focus = Focus::Grid,
                 Focus::Button(_) => self.focus = header(self),
                 Focus::Refresh => (),
@@ -429,8 +492,8 @@ impl Gallery {
                 Focus::Refresh => self.focus = header(self),
                 Focus::Size(_) | Focus::Menus if !self.shots.is_empty() => self.focus = Focus::Grid,
                 Focus::Size(_) | Focus::Menus => self.focus = Focus::Button(BUTTONS.len() - 1),
-                Focus::Grid if self.selected + COLUMNS <= last => self.selected += COLUMNS,
-                Focus::Grid if self.selected / COLUMNS + 1 < self.rows() => self.selected = last,
+                Focus::Grid if self.selected + columns <= last => self.selected += columns,
+                Focus::Grid if self.selected / columns + 1 < self.rows() => self.selected = last,
                 Focus::Grid => self.focus = Focus::Button(BUTTONS.len() - 1),
                 Focus::Button(_) => (),
             },
@@ -456,8 +519,8 @@ impl Gallery {
             }
             Keycode::Home if self.focus == Focus::Grid => self.selected = 0,
             Keycode::End if self.focus == Focus::Grid => self.selected = last,
-            Keycode::PageUp => self.selected = self.selected.saturating_sub(ROWS * COLUMNS),
-            Keycode::PageDown => self.selected = (self.selected + ROWS * COLUMNS).min(last),
+            Keycode::PageUp => self.selected = self.selected.saturating_sub(ROWS * columns),
+            Keycode::PageDown => self.selected = (self.selected + ROWS * columns).min(last),
             _ => (),
         }
         self.settle();
@@ -465,26 +528,29 @@ impl Gallery {
     }
 
     fn cell(&self, index: usize) -> Option<Rect> {
-        let row = (index / COLUMNS)
+        let columns = self.columns();
+        let row = (index / columns)
             .checked_sub(self.scroll)
             .filter(|&r| r < ROWS)?;
-        let left = GRID_LEFT + (index % COLUMNS) as i32 * CELL;
+        let left = GRID_LEFT + (index % columns) as i32 * self.cell_width();
         let top = GRID_TOP + row as i32 * ROW_HEIGHT;
-        Some(Rect::new(left, top, left + THUMB.0 + 1, top + THUMB.1 + 1))
+        let (width, height) = self.thumb();
+        Some(Rect::new(left, top, left + width + 1, top + height + 1))
     }
 
-    fn dialog_buttons() -> [Rect; 2] {
-        let (top, bottom) = (DIALOG.top + 120, DIALOG.top + 150);
-        let middle = (DIALOG.left + DIALOG.right) / 2;
+    fn dialog_buttons(&self) -> [Rect; 2] {
+        let dialog = self.dialog();
+        let (top, bottom) = (dialog.top + 120, dialog.top + 150);
+        let middle = (dialog.left + dialog.right) / 2;
         [
-            Rect::new(DIALOG.left + 24, top, middle - 6, bottom),
-            Rect::new(middle + 6, top, DIALOG.right - 24, bottom),
+            Rect::new(dialog.left + 24, top, middle - 6, bottom),
+            Rect::new(middle + 6, top, dialog.right - 24, bottom),
         ]
     }
 
     pub fn pointer(&mut self, x: i32, y: i32, click: bool) -> Reply {
         if self.confirm {
-            if let Some(i) = Self::dialog_buttons().iter().position(|r| r.contains(x, y)) {
+            if let Some(i) = self.dialog_buttons().iter().position(|r| r.contains(x, y)) {
                 self.dialog_focus = i;
                 if click {
                     if i == 1 {
@@ -505,16 +571,17 @@ impl Gallery {
             self.focus = Focus::Size(i);
             return self.set_scale(i + 1);
         }
-        if MENUS.contains(x, y) {
+        let spread = self.spread.get();
+        if MENUS.moved(spread).contains(x, y) {
             self.focus = Focus::Menus;
             return self.toggle_menus();
         }
-        if REFRESH.contains(x, y) {
+        if REFRESH.moved(spread).contains(x, y) {
             self.focus = Focus::Refresh;
             self.refresh(None, None, "");
             return Reply::None;
         }
-        if let Some(index) = (self.scroll * COLUMNS..self.shots.len())
+        if let Some(index) = (self.scroll * self.columns()..self.shots.len())
             .find(|&i| self.cell(i).is_some_and(|r| r.contains(x, y)))
         {
             self.selected = index;
@@ -534,14 +601,27 @@ impl Gallery {
     }
 
     pub fn render(&self, canvas: &mut Canvas<'_>) {
-        canvas.panel(PANEL);
+        // The page lays itself out for its width, as the PoP2 port's does:
+        // a wide one has a column more and its controls at its right edge.
+        let spread = canvas.spread();
+        self.spread.set(spread);
+        let (refresh, menus, preview) =
+            (REFRESH.moved(spread), MENUS.moved(spread), self.preview());
+        let (columns, cell) = (self.columns(), self.cell_width());
+        let grid_right = GRID_LEFT + self.grid_width();
+        canvas.panel(Rect::new(
+            PANEL.left,
+            PANEL.top,
+            PANEL.right + spread,
+            PANEL.bottom,
+        ));
         canvas.heading("Screenshots", 36, 22, ui::ACCENT, Align::Left);
         let count = match self.shots.len() {
             1 => "1 PNG".to_string(),
             n => format!("{n} PNG"),
         };
-        canvas.text(&count, REFRESH.left - 12, 22, ui::MUTED, Align::Right, None);
-        canvas.button(REFRESH, "Refresh", self.lit(Focus::Refresh));
+        canvas.text(&count, refresh.left - 12, 22, ui::MUTED, Align::Right, None);
+        canvas.button(refresh, "Refresh", self.lit(Focus::Refresh));
         canvas.text("Size", 36, 52, ui::MUTED, Align::Left, None);
         for (i, rect) in SIZES.into_iter().enumerate() {
             let chosen = self.scale == i + 1;
@@ -563,7 +643,7 @@ impl Gallery {
         let size = format!("{} x {}", WIDTH * self.scale, HEIGHT * self.scale);
         canvas.text(&size, SIZES[3].right + 14, 52, ui::MUTED, Align::Left, None);
         canvas.rectangle(
-            MENUS,
+            menus,
             if self.lit(Focus::Menus) {
                 ui::SELECTED
             } else {
@@ -575,21 +655,21 @@ impl Gallery {
                 ui::ROW_EDGE
             },
         );
-        canvas.check(MENUS.left + 10, MENUS.top + 6, self.with_menus);
+        canvas.check(menus.left + 10, menus.top + 6, self.with_menus);
         canvas.text(
             "With menus",
-            MENUS.left + 28,
+            menus.left + 28,
             52,
             ui::TEXT,
             Align::Left,
             None,
         );
         let path = self.folder.to_string_lossy().replace('\\', "/");
-        let path = canvas.fit(&path, 567, Cut::Middle);
+        let path = canvas.fit(&path, 567 + spread, Cut::Middle);
         canvas.text(&path, 36, 76, ui::MUTED, Align::Left, None);
 
-        let first = self.scroll * COLUMNS;
-        for index in first..(first + ROWS * COLUMNS).min(self.shots.len()) {
+        let first = self.scroll * columns;
+        for index in first..(first + ROWS * columns).min(self.shots.len()) {
             let Some(rect) = self.cell(index) else {
                 continue;
             };
@@ -607,7 +687,7 @@ impl Gallery {
             self.picture(canvas, shot, inside);
             let colour = if chosen { ui::ACTIVE } else { ui::MUTED };
             // "17/12 19:37" where "17 Dec 19:37" would not fit.
-            let date = if canvas.text_width(&shot.date) <= CELL - 6 {
+            let date = if canvas.text_width(&shot.date) <= cell - 6 {
                 shot.date.clone()
             } else {
                 numeric_date(&shot.date)
@@ -618,13 +698,13 @@ impl Gallery {
                 rect.bottom + 4,
                 colour,
                 Align::Left,
-                Some(CELL - 6),
+                Some(cell - 6),
             );
         }
         if self.shots.is_empty() {
             canvas.text(
                 "No screenshots yet",
-                GRID_LEFT + CELL,
+                (GRID_LEFT + grid_right) / 2,
                 GRID_TOP + 60,
                 ui::MUTED,
                 Align::Centre,
@@ -632,7 +712,7 @@ impl Gallery {
             );
             canvas.text(
                 "Take one with F8",
-                GRID_LEFT + CELL,
+                (GRID_LEFT + grid_right) / 2,
                 GRID_TOP + 82,
                 ui::MUTED,
                 Align::Centre,
@@ -643,9 +723,9 @@ impl Gallery {
         let rows = self.rows();
         if rows > ROWS {
             let track = Rect::new(
-                GRID_LEFT + CELL * 2,
+                grid_right,
                 GRID_TOP,
-                GRID_LEFT + CELL * 2 + 3,
+                grid_right + 3,
                 GRID_TOP + ROWS as i32 * ROW_HEIGHT - 14,
             );
             canvas.fill(track, ui::RULE);
@@ -658,16 +738,16 @@ impl Gallery {
             );
         }
 
-        canvas.rectangle(PREVIEW, ui::WELL, ui::ROW_EDGE);
+        canvas.rectangle(preview, ui::WELL, ui::ROW_EDGE);
         if let Some(shot) = self.shot() {
             let inside = Rect::new(
-                PREVIEW.left + 1,
-                PREVIEW.top + 1,
-                PREVIEW.right - 1,
-                PREVIEW.bottom - 1,
+                preview.left + 1,
+                preview.top + 1,
+                preview.right - 1,
+                preview.bottom - 1,
             );
             self.picture(canvas, shot, inside);
-            let y = PREVIEW.bottom + 6;
+            let y = preview.bottom + 6;
             let kb = shot.bytes.div_ceil(1024);
             // The name comes first: the details give way to it, the weight
             // before the size, before it is ever cut.
@@ -680,7 +760,7 @@ impl Gallery {
                 None => vec![format!("{kb} KB")],
             };
             options.push(String::new());
-            let line = PREVIEW.right - PREVIEW.left;
+            let line = preview.right - preview.left;
             let room = |details: &str| line - canvas.text_width(details) - 12;
             let details = options
                 .iter()
@@ -688,8 +768,8 @@ impl Gallery {
                 .unwrap_or(&options[0])
                 .clone();
             let name = canvas.fit(&shot.name, room(&details), Cut::Middle);
-            canvas.text(&name, PREVIEW.left, y, ui::ACCENT, Align::Left, None);
-            canvas.text(&details, PREVIEW.right, y, ui::MUTED, Align::Right, None);
+            canvas.text(&name, preview.left, y, ui::ACCENT, Align::Left, None);
+            canvas.text(&details, preview.right, y, ui::MUTED, Align::Right, None);
         }
         if !self.status.is_empty() {
             let colour = if self.error { ui::ERROR } else { ui::ACCENT };
@@ -699,11 +779,12 @@ impl Gallery {
                 PANEL.bottom - 62,
                 colour,
                 Align::Left,
-                Some(PREVIEW.left - 48),
+                Some(preview.left - 48),
             );
         }
         self.buttons.set(button_rects(
             BUTTONS.map(|button| canvas.text_width(self.label(button))),
+            spread,
         ));
         for (i, (rect, button)) in self.button_rects().into_iter().zip(BUTTONS).enumerate() {
             let label = self.label(button);
@@ -743,13 +824,14 @@ impl Gallery {
     }
 
     fn render_confirm(&self, canvas: &mut Canvas<'_>) {
+        let dialog = self.dialog();
         canvas.dim(140);
-        canvas.panel(DIALOG);
-        let middle = (DIALOG.left + DIALOG.right) / 2;
+        canvas.panel(dialog);
+        let middle = (dialog.left + dialog.right) / 2;
         canvas.heading(
             "Delete screenshot?",
             middle,
-            DIALOG.top + 20,
+            dialog.top + 20,
             ui::ACCENT,
             Align::Centre,
         );
@@ -757,7 +839,7 @@ impl Gallery {
         canvas.text(
             name,
             middle,
-            DIALOG.top + 57,
+            dialog.top + 57,
             ui::TEXT,
             Align::Centre,
             Some(352),
@@ -765,12 +847,13 @@ impl Gallery {
         canvas.text(
             "This cannot be undone.",
             middle,
-            DIALOG.top + 79,
+            dialog.top + 79,
             ui::MUTED,
             Align::Centre,
             Some(352),
         );
-        for (i, (rect, label)) in Self::dialog_buttons()
+        for (i, (rect, label)) in self
+            .dialog_buttons()
             .into_iter()
             .zip(["Cancel", "Delete"])
             .enumerate()
@@ -786,14 +869,14 @@ mod tests {
 
     fn png(folder: &Path, name: &str) {
         let rgb = vec![90u8; WIDTH * HEIGHT * 3];
-        let saved = host::save_screenshot(folder, &rgb, 1).unwrap();
+        let saved = host::save_screenshot(folder, &rgb, WIDTH, 1).unwrap();
         std::fs::rename(folder.join(saved), folder.join(name)).unwrap();
     }
 
     #[test]
     fn the_bottom_buttons_give_every_label_its_whole_width() {
         for labels in [[42, 52, 98, 118, 106], [47, 57, 105, 123, 111], [0; 5]] {
-            let rects = button_rects(labels);
+            let rects = button_rects(labels, 0);
             assert_eq!((rects[0].left, rects[4].right), (36, 602));
             for (rect, label) in rects.iter().zip(labels) {
                 assert!(rect.width() > label + 8, "{rect:?} {label}");
@@ -803,10 +886,38 @@ mod tests {
             }
         }
         // Labels of one length share one width.
-        let rects = button_rects([42, 42, 98, 118, 106]);
+        let rects = button_rects([42, 42, 98, 118, 106], 0);
         assert!(rects[0].width().abs_diff(rects[1].width()) <= 1);
         assert_eq!(numeric_date("17 Dec 02:57"), "17/12 02:57");
         assert_eq!(numeric_date("3 Jan 10:00"), "3/01 10:00");
+    }
+
+    #[test]
+    fn a_wide_page_has_a_column_more_and_its_controls_at_the_right_edge() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..9 {
+            png(dir.path(), &format!("Shot {i}.png"));
+        }
+        let mut gallery = Gallery::new(dir.path().to_path_buf(), 2, false, true);
+        let read = |g: &Gallery| g.shots.iter().filter(|s| s.photo.is_some()).count();
+        assert_eq!((gallery.columns(), read(&gallery)), (2, ROWS * 2));
+        // A window between the game's shape and 16:9 keeps two columns.
+        gallery.set_spread(40);
+        assert_eq!(gallery.columns(), 2);
+        assert_eq!(gallery.preview(), PREVIEW.moved(40));
+        // 16:9 reads the pictures a third column shows.
+        gallery.set_spread(ui::WIDE_SPREAD);
+        assert_eq!((gallery.columns(), read(&gallery)), (3, ROWS * 3));
+        let preview = gallery.preview();
+        assert_eq!(preview.right, PREVIEW.right + ui::WIDE_SPREAD);
+        assert!(preview.left > gallery.cell(2).unwrap().right);
+        assert!(preview.width() > PREVIEW.width() * 9 / 10);
+        // A date fits under each picture.
+        let font = pop1mac::lettering::ours();
+        assert!(i32::from(font.width("28/11 23:58")) <= gallery.cell_width() - 6);
+        // Keys move by the columns shown.
+        gallery.key(Keycode::Down, false);
+        assert_eq!(gallery.selected, 3);
     }
 
     #[test]
@@ -864,7 +975,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut rgb = vec![0u8; WIDTH * HEIGHT * 3];
         rgb[..3].copy_from_slice(&[200, 100, 50]);
-        let name = host::save_screenshot(dir.path(), &rgb, 3).unwrap();
+        let name = host::save_screenshot(dir.path(), &rgb, WIDTH, 3).unwrap();
         let (w, h, read) = host::load_png(&dir.path().join(name)).unwrap();
         assert_eq!((w, h), (WIDTH * 3, HEIGHT * 3));
         assert_eq!(&read[..9], &[200, 100, 50, 200, 100, 50, 200, 100, 50]);

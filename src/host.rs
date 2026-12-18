@@ -86,10 +86,10 @@ pub fn next_screenshot<'a>(existing: impl IntoIterator<Item = &'a str>) -> Strin
 }
 
 /// The 640 x 400 picture `scale` times larger, each pixel a square.
-pub fn enlarged(rgb: &[u8], scale: usize) -> Vec<u8> {
+pub fn enlarged(rgb: &[u8], width: usize, scale: usize) -> Vec<u8> {
     let scale = scale.max(1);
     let mut out = Vec::with_capacity(rgb.len() * scale * scale);
-    for line in rgb.as_chunks::<{ WIDTH * 3 }>().0 {
+    for line in rgb.chunks_exact(width * 3) {
         let mut wide = Vec::with_capacity(line.len() * scale);
         for pixel in line.as_chunks::<3>().0 {
             for _ in 0..scale {
@@ -103,9 +103,14 @@ pub fn enlarged(rgb: &[u8], scale: usize) -> Vec<u8> {
     out
 }
 
-/// Save the 640 x 400 picture as a PNG, `scale` times larger, and return
-/// its file name.
-pub fn save_screenshot(folder: &Path, rgb: &[u8], scale: usize) -> Result<String, String> {
+/// Save a picture as tall as the game's and `width` wide (640, or a wide
+/// page's) as a PNG, `scale` times larger, and return its file name.
+pub fn save_screenshot(
+    folder: &Path,
+    rgb: &[u8],
+    width: usize,
+    scale: usize,
+) -> Result<String, String> {
     use sdl3::sys::{pixels::SDL_PIXELFORMAT_RGB24, surface};
     std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
     let names: Vec<String> = std::fs::read_dir(folder)
@@ -117,8 +122,8 @@ pub fn save_screenshot(folder: &Path, rgb: &[u8], scale: usize) -> Result<String
     let c_path =
         std::ffi::CString::new(path.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
     let scale = scale.clamp(1, 4);
-    let mut picture = enlarged(rgb, scale);
-    let (width, height) = ((WIDTH * scale) as i32, (HEIGHT * scale) as i32);
+    let mut picture = enlarged(rgb, width, scale);
+    let (width, height) = ((width * scale) as i32, (HEIGHT * scale) as i32);
     // SAFETY: the surface borrows `picture`, which outlives it, and is
     // destroyed before returning.
     let saved = unsafe {
@@ -144,8 +149,8 @@ pub fn save_screenshot(folder: &Path, rgb: &[u8], scale: usize) -> Result<String
     }
 }
 
-/// A PNG file as RGB, with its width and height. Pictures larger than a
-/// 4x screenshot are left out.
+/// A PNG file as RGB, with its width and height. Pictures taller than a
+/// 4x screenshot, or three times as wide, are left out.
 pub fn load_png(path: &Path) -> Option<(usize, usize, Vec<u8>)> {
     use sdl3::sys::{pixels::SDL_PIXELFORMAT_RGB24, surface};
     let c_path = std::ffi::CString::new(path.to_string_lossy().as_bytes()).ok()?;
@@ -161,8 +166,9 @@ pub fn load_png(path: &Path) -> Option<(usize, usize, Vec<u8>)> {
             return None;
         }
         let (width, height, pitch) = ((*rgb).w, (*rgb).h, (*rgb).pitch);
-        let fits =
-            (1..=WIDTH as i32 * 4).contains(&width) && (1..=HEIGHT as i32 * 4).contains(&height);
+        // A wide page's screenshot is as wide as the window was.
+        let fits = (1..=WIDTH as i32 * 4 * 3).contains(&width)
+            && (1..=HEIGHT as i32 * 4).contains(&height);
         let mut out = None;
         if fits && !(*rgb).pixels.is_null() {
             let (width, height, pitch) = (width as usize, height as usize, pitch as usize);

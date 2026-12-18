@@ -400,6 +400,10 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     let mut pixels = vec![0; WIDTH * HEIGHT * 3];
     // The picture as the game drew it, before menus and notices.
     let mut clean = pixels.clone();
+    // Where the page was last drawn: the picture's width, as wide as a wide
+    // window for a wide page, and the page's left edge in it.
+    let mut place = (WIDTH, 0);
+    let mut texture_width = WIDTH;
     // Photos in a page (save previews, screenshots) at their own size, kept
     // while they are shown.
     let mut sharp: Vec<(*const u8, sdl3::render::Texture)> = Vec::new();
@@ -407,14 +411,35 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                        pixels: &[u8],
                        overlays: &[Overlay]|
      -> Result<()> {
-        texture.update(None, pixels, WIDTH * 3)?;
+        // A wide page's picture is as wide as the window.
+        let width = pixels.len() / (HEIGHT * 3);
+        if width != texture_width {
+            texture = creator.create_texture_streaming(
+                PixelFormat::RGB24,
+                width as u32,
+                HEIGHT as u32,
+            )?;
+            // SAFETY: the texture is alive and belongs to this renderer.
+            unsafe {
+                sdl3::sys::render::SDL_SetTextureScaleMode(
+                    texture.raw(),
+                    sdl3::sys::surface::SDL_ScaleMode::PIXELART,
+                );
+            }
+            texture_width = width;
+        }
+        let letterbox = SDL_RendererLogicalPresentation::LETTERBOX;
+        if canvas.logical_size() != (width as u32, HEIGHT as u32, letterbox) {
+            canvas.set_logical_size(width as u32, HEIGHT as u32, letterbox)?;
+        }
+        texture.update(None, pixels, width * 3)?;
         // Full screen bars stay black whatever the map drew last.
         canvas.set_draw_color(sdl3::pixels::Color::BLACK);
         canvas.clear();
         canvas.copy(&texture, None, None)?;
         sharp.retain(|(key, _)| overlays.iter().any(|o| o.photo.rgb.as_ptr() == *key));
         let (out_w, out_h) = canvas.output_size()?;
-        let scale = (out_w as f32 / WIDTH as f32).min(out_h as f32 / HEIGHT as f32);
+        let scale = (out_w as f32 / width as f32).min(out_h as f32 / HEIGHT as f32);
         for overlay in overlays {
             let photo = &overlay.photo;
             let rect = overlay.rect;
@@ -893,7 +918,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     continue;
                 }
                 Event::MouseButtonDown { x, y, .. } if typing => {
-                    let (x, y) = logical_point(canvas.window().size(), x, y);
+                    let (x, y) = logical_point(canvas.window().size(), x, y, place.0);
                     match session.name_button(x, y) {
                         Some(false) => session.resume_victory(),
                         Some(true) => {
@@ -905,7 +930,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     }
                 }
                 Event::MouseButtonDown { x, y, .. } if session.prompt() => {
-                    let (x, y) = logical_point(canvas.window().size(), x, y);
+                    let (x, y) = logical_point(canvas.window().size(), x, y, place.0);
                     if Trial::ok_button(x, y) {
                         session.dismiss();
                         pending = Input::default();
@@ -944,10 +969,12 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 Event::MouseMotion { .. } if typing || session.prompt() => pointer.moved(),
                 Event::MouseMotion { x, y, .. } | Event::MouseButtonDown { x, y, .. } => {
                     pointer.moved();
-                    let (x, y) = logical_point(canvas.window().size(), x, y);
+                    let (x, y) = logical_point(canvas.window().size(), x, y, place.0);
                     let click = matches!(event, Event::MouseButtonDown { .. });
                     if let Some(open) = &mut menu {
-                        action = open.pointer(&session, &mut host, x.into(), y.into(), click);
+                        // A wide page starts some way into the window.
+                        let x = i32::from(x) - place.1;
+                        action = open.pointer(&session, &mut host, x, y.into(), click);
                     } else if !click {
                         continue;
                     } else if inside_game(x, y) && !session.paused && session.mode != Mode::Playing
@@ -1000,8 +1027,13 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     } else if key == Keycode::F8 {
                         // Shift+F8 does the opposite of the page's "With menus".
                         let (scale, with_menus) = shot_settings(&prefs);
-                        let picture = if with_menus != shift { &pixels } else { &clean };
-                        let saved = save_screenshot(&shots_folder(dir, &prefs), picture, scale);
+                        let (picture, width) = if with_menus != shift {
+                            (&pixels, place.0)
+                        } else {
+                            (&clean, WIDTH)
+                        };
+                        let saved =
+                            save_screenshot(&shots_folder(dir, &prefs), picture, width, scale);
                         if let Err(error) = &saved {
                             log(dir, error);
                         }
@@ -1338,7 +1370,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     Command::Capture => {
                         let (scale, _) = shot_settings(&prefs);
                         let folder = shots_folder(dir, &prefs);
-                        let saved = save_screenshot(&folder, &clean, scale);
+                        let saved = save_screenshot(&folder, &clean, WIDTH, scale);
                         if let Some(gallery) = menu.as_mut().and_then(|open| open.gallery.as_mut())
                         {
                             match &saved {
@@ -1608,8 +1640,39 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 session.render(&data, &mut screen);
             }
             screen.rgb(&mut clean);
-            pixels.copy_from_slice(&clean);
-            let mut page = Canvas::new(&mut pixels, &menu_font, &data.font);
+            // In a window wide enough the saves, screenshots and cutscenes
+            // pages are wider, over a picture as wide as the window, as in
+            // the PoP2 port.
+            let units = window_units(canvas.output_size()?);
+            let wide = menu
+                .as_mut()
+                .filter(|_| replay.is_none())
+                .and_then(|open| open.lay_out(units as i32));
+            let (width, page_width) = match wide {
+                Some((spread, shift)) => {
+                    place = (units, shift);
+                    (units, WIDTH as i32 + spread)
+                }
+                None => {
+                    place = (WIDTH, 0);
+                    (WIDTH, WIDTH as i32)
+                }
+            };
+            pixels.resize(width * HEIGHT * 3, 0);
+            let mut page = if width == WIDTH {
+                pixels.copy_from_slice(&clean);
+                Canvas::new(&mut pixels, &menu_font, &data.font)
+            } else {
+                backdrop(&mut pixels, width, &clean);
+                Canvas::wide(
+                    &mut pixels,
+                    width,
+                    place.1,
+                    page_width,
+                    &menu_font,
+                    &data.font,
+                )
+            };
             if let Some(film) = &replay {
                 if film.paused {
                     viewer::paused(&mut page);
@@ -1804,14 +1867,36 @@ pub(crate) fn passes_map(event: &Event) -> bool {
     }
 }
 
-fn logical_point(size: (u32, u32), x: f32, y: f32) -> (i16, i16) {
+/// Where a point of the window falls in a picture `width` wide and as tall
+/// as the game's, letterboxed in it.
+fn logical_point(size: (u32, u32), x: f32, y: f32, width: usize) -> (i16, i16) {
     let (w, h) = (size.0 as f32, size.1 as f32);
-    let scale = (w / WIDTH as f32).min(h / HEIGHT as f32);
+    let scale = (w / width as f32).min(h / HEIGHT as f32);
     let convert = |v: f32, size: f32, logical: usize| {
         ((v - (size - logical as f32 * scale) / 2.0) / scale).floor() as i16
     };
-    (convert(x, w, WIDTH), convert(y, h, HEIGHT))
+    (convert(x, w, width), convert(y, h, HEIGHT))
 }
+
+/// How many units wide a picture as tall as the game's (400) is in a
+/// window of this size: 640 in a window of the game's own shape.
+fn window_units(size: (u32, u32)) -> usize {
+    (size.0 as usize * HEIGHT / size.1.max(1) as usize).max(1)
+}
+
+/// The game's picture in the middle of a wide one, the rest the PoP2
+/// port's near-black, as the game shows it behind a wide page.
+fn backdrop(pixels: &mut [u8], width: usize, game: &[u8]) {
+    pixels.as_chunks_mut::<3>().0.fill(BACKDROP);
+    let left = (width - WIDTH) / 2;
+    for (row, line) in game.as_chunks::<{ WIDTH * 3 }>().0.iter().enumerate() {
+        let at = (row * width + left) * 3;
+        pixels[at..at + WIDTH * 3].copy_from_slice(line);
+    }
+}
+
+/// The PoP2 port's ground beside the game's picture under a wide page.
+const BACKDROP: [u8; 3] = [8; 3];
 
 #[cfg(test)]
 mod tests {
@@ -2078,8 +2163,11 @@ mod tests {
 
     #[test]
     fn menu_coordinates_account_for_both_letterbox_directions() {
-        assert_eq!(logical_point((1280, 800), 16., 40.), (8, 20));
-        assert_eq!(logical_point((640, 480), 16., 39.), (16, -1));
-        assert_eq!(logical_point((800, 400), 80., 5.), (0, 5));
+        assert_eq!(logical_point((1280, 800), 16., 40., WIDTH), (8, 20));
+        assert_eq!(logical_point((640, 480), 16., 39., WIDTH), (16, -1));
+        assert_eq!(logical_point((800, 400), 80., 5., WIDTH), (0, 5));
+        // A wide page's picture fills a 16:9 window.
+        assert_eq!(window_units((1920, 1080)), 711);
+        assert_eq!(logical_point((1920, 1080), 28., 27., 711), (10, 10));
     }
 }
