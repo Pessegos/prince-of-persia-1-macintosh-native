@@ -1,5 +1,6 @@
 //! Title, demonstration and campaign flow on the Macintosh 60 Hz clock.
 use crate::{
+    chapters::{Chapter, Chapters},
     cinema::{Cinema, Scene},
     control::Input,
     data::GameData,
@@ -39,6 +40,9 @@ pub struct Session {
     pub challenge: bool,
     pub scores: HighScores,
     pub name: String,
+    /// The scenes this game has shown, for the Cutscene Viewer. The
+    /// window keeps them across games.
+    pub chapters: Chapters,
     defeat_time: u32,
     cinema: Cinema,
     demo: Demo,
@@ -79,6 +83,7 @@ impl Session {
             challenge: true,
             scores,
             name: String::new(),
+            chapters: Chapters::default(),
             defeat_time: 0,
             cinema,
             demo: Demo::default(),
@@ -140,6 +145,10 @@ impl Session {
         self.resume();
         self.mixer.stop();
         if let Mode::Cinema(scene) = mode {
+            // A scene counts as seen once it begins, even if skipped.
+            if let Some(chapter) = Chapter::at(scene, 0) {
+                self.chapters.see(chapter);
+            }
             self.cinema = Cinema::start(scene);
             self.cinema.seed = seed;
             self.cinema.speed = self.speed;
@@ -317,6 +326,10 @@ impl Session {
     }
 
     pub fn skip(&mut self, data: &GameData) -> Result<(), String> {
+        // Skipping the opening passes over its chapters, as in the PoP2 port.
+        if self.mode == Mode::Cinema(Scene::Opening) {
+            self.chapters.see(Chapter::Ultimatum);
+        }
         match self.mode {
             Mode::Cinema(Scene::Opening) | Mode::Demo => self.new_game(data)?,
             Mode::Cinema(Scene::Interlude { .. }) => self.finish_interlude(data)?,
@@ -399,6 +412,9 @@ impl Session {
     fn advance(&mut self, data: &GameData, input: Input, audio_busy: bool) -> Result<bool, String> {
         if let Mode::Cinema(scene) = self.mode {
             let done = self.cinema.tick(data, audio_busy)?;
+            if let Some(chapter) = self.cinema.showing() {
+                self.chapters.see(chapter);
+            }
             for sound in self.cinema.sounds.drain(..) {
                 self.mixer.play(data, sound);
             }
@@ -668,6 +684,33 @@ mod tests {
         session.teleport(&data, 1, 1).unwrap();
         assert!(!session.game.has_sword);
         assert_eq!(session.game.player.max_hp, 3);
+    }
+
+    #[test]
+    fn scenes_open_their_chapters_as_they_begin_and_the_map_opens_none() {
+        use crate::chapters::{Chapter, Chapters};
+        let data = map_data();
+        let mut session = Session::new(&data, HighScores::default()).unwrap();
+        session.challenge = false;
+        assert!(session.chapters.is_empty());
+        session.tick(&data, Input::default()).unwrap();
+        assert_eq!(
+            session.chapters.iter().collect::<Vec<_>>(),
+            [Chapter::Title]
+        );
+        // Skipping the opening passes over the ultimatum too.
+        session.skip(&data).unwrap();
+        assert_eq!(session.chapters.to_string(), "title, ultimatum");
+        session.chapters = Chapters::default();
+        session.teleport(&data, 1, 2).unwrap();
+        assert!(session.chapters.is_empty());
+        session.set_mode(Mode::Cinema(Scene::Interlude {
+            level: 12,
+            minutes: 3,
+        }));
+        assert!(session.chapters.contains(Chapter::LastMinutes));
+        assert!(session.chapters.contains(Chapter::Messenger));
+        assert!(!session.chapters.contains(Chapter::FinalHour));
     }
 
     fn one_step(session: &mut Session, data: &GameData) {

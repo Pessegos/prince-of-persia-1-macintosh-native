@@ -3,6 +3,7 @@
 //! the music to finish or reach a particular position in the score.
 
 use crate::{
+    chapters::Chapter,
     data::GameData,
     graphics::ColourCycle,
     occlusion::Clip,
@@ -191,9 +192,28 @@ pub struct Cinema {
     flash_frame: Option<Chamber>,
     flash: u8,
     done: bool,
+    /// A chapter of a longer scene fades out before this cue.
+    end: Option<u8>,
 }
 
 impl Cinema {
+    /// One chapter on its own, as the Cutscene Viewer replays it: the
+    /// victory leaves out the Hall of Fame.
+    pub fn chapter(chapter: Chapter) -> Self {
+        let mut cinema = Self::start(chapter.scene());
+        (cinema.cue, cinema.end) = chapter.cues();
+        cinema
+    }
+
+    pub fn set_speed(&mut self, speed: Speed) {
+        self.speed = speed;
+    }
+
+    /// The chapter on screen, if this part of the scene is one.
+    pub fn showing(&self) -> Option<Chapter> {
+        Chapter::at(self.scene, self.cue.saturating_sub(1))
+    }
+
     pub fn start(scene: Scene) -> Self {
         Self {
             scene,
@@ -216,6 +236,7 @@ impl Cinema {
             flash_frame: None,
             flash: 0,
             done: false,
+            end: None,
         }
     }
 
@@ -291,11 +312,22 @@ impl Cinema {
             let cue = self.cue;
             self.cue += 1;
             let a = &data.animations;
-            self.delay = match self.scene {
-                Scene::Opening => self.opening(a, cue)?,
-                Scene::Victory => self.victory(a, cue)?,
-                Scene::TimeUp => self.time_up(cue),
-                Scene::Interlude { level, minutes } => self.interlude(a, level, minutes, cue)?,
+            self.delay = if self.end == Some(cue) {
+                // The next part of the scene would begin here. Fade out,
+                // then take the scene's own last cue, past all the others.
+                self.end = None;
+                self.cue = u8::MAX - 1;
+                self.picture(Picture::Clear, Effect::OUT);
+                0
+            } else {
+                match self.scene {
+                    Scene::Opening => self.opening(a, cue)?,
+                    Scene::Victory => self.victory(a, cue)?,
+                    Scene::TimeUp => self.time_up(cue),
+                    Scene::Interlude { level, minutes } => {
+                        self.interlude(a, level, minutes, cue)?
+                    }
+                }
             };
         }
         if self.flash > 0 {
@@ -858,6 +890,47 @@ mod tests {
             film.tick(&data, busy).unwrap();
             assert_eq!(film.picture, Picture::Publisher);
         }
+    }
+
+    #[test]
+    fn the_opening_splits_into_two_chapters_that_fade_out_on_their_own() {
+        let data = fixture(&[]);
+        let mut title = Cinema::chapter(Chapter::Title);
+        let mut pictures = vec![];
+        let mut ticks = 0;
+        while !title.tick(&data, false).unwrap() {
+            if pictures.last() != Some(&title.picture) {
+                pictures.push(title.picture);
+            }
+            assert_eq!(title.showing().unwrap_or(Chapter::Title), Chapter::Title);
+            ticks += 1;
+            assert!(ticks < 2000);
+        }
+        use Picture::*;
+        assert_eq!(
+            pictures,
+            [Black, Sky, Publisher, Sky, Designer, Sky, Title, Clear]
+        );
+        assert_eq!(title.sounds, [5054]);
+
+        let mut ultimatum = Cinema::chapter(Chapter::Ultimatum);
+        ultimatum.tick(&data, false).unwrap();
+        assert_eq!(ultimatum.picture, Prologue);
+        assert_eq!(ultimatum.showing(), Some(Chapter::Ultimatum));
+        while ultimatum.sounds.is_empty() {
+            ultimatum.tick(&data, false).unwrap();
+        }
+        assert_eq!(ultimatum.sounds, [5055]);
+        // From the ultimatum's card it fades out, not to the second title.
+        (ultimatum.cue, ultimatum.delay, ultimatum.ticks) = (31, 0, 0);
+        let mut pictures = vec![];
+        while !ultimatum.tick(&data, false).unwrap() {
+            if pictures.last() != Some(&ultimatum.picture) {
+                pictures.push(ultimatum.picture);
+            }
+        }
+        assert_eq!(pictures, [Ultimatum, Clear]);
+        assert!(!ultimatum.show_scores() && !ultimatum.take_name_prompt());
     }
 
     #[test]
