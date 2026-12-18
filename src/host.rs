@@ -10,11 +10,12 @@ use std::{
 
 pub const LOG_NAME: &str = "Errors.log";
 
-/// The largest whole multiple of the picture that fits the desktop, leaving
-/// room for the title bar and the taskbar.
+/// The window opens at twice the picture's size, as the PoP2 port's does, or
+/// at its own size where twice does not fit the desktop beside the title bar
+/// and the taskbar.
 pub fn initial_scale(usable: (u32, u32)) -> u32 {
     let fit = |space: u32, picture: usize| space * 9 / 10 / picture as u32;
-    fit(usable.0, WIDTH).min(fit(usable.1, HEIGHT)).max(1)
+    fit(usable.0, WIDTH).min(fit(usable.1, HEIGHT)).clamp(1, 2)
 }
 
 /// Resizing keeps the 16:10 picture, so the window never shows bars.
@@ -294,10 +295,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_window_opens_at_the_largest_whole_scale_that_fits() {
+    fn the_window_opens_at_twice_the_picture_where_it_fits() {
         assert_eq!(initial_scale((1920, 1040)), 2);
-        assert_eq!(initial_scale((2560, 1400)), 3);
-        assert_eq!(initial_scale((3840, 2080)), 4);
+        assert_eq!(initial_scale((3440, 1392)), 2);
+        assert_eq!(initial_scale((3840, 2080)), 2);
         assert_eq!(initial_scale((1366, 728)), 1);
         assert_eq!(initial_scale((640, 400)), 1);
     }
