@@ -981,11 +981,12 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     } else if session.prompt() {
                         continue;
                     } else if let Some(open) = &mut menu {
-                        // The game menu's own key closes it again.
+                        // The game menu's own key leads back to the menu
+                        // from its pages and closes it from the menu.
                         action = if scancode.and_then(|code| host.keys.action(code))
                             == Some(Act::Menu)
                         {
-                            Some(Command::Close)
+                            open.menu_key()
                         } else {
                             open.key(key, shift, &session, &mut host)
                         };

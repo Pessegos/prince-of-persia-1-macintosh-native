@@ -395,23 +395,52 @@ impl GameMenu {
                 None
             }
             _ if !self.back_to_menu => Some(Close),
-            page => {
-                let saving = self.saves.take().is_some_and(|b| b.saving());
-                self.page = Page::Menu;
-                self.focus = match page {
-                    Page::Saves if saving => 3,
-                    Page::Saves => 4,
-                    Page::Options => 5,
-                    Page::Controls => 6,
-                    Page::Hall => 7,
-                    Page::Cutscenes => 8,
-                    Page::About => 9,
-                    Page::Confirm => 1,
-                    _ => 0,
-                };
+            _ => {
+                self.return_to_menu();
                 None
             }
         }
+    }
+
+    /// The game menu's own key (F1, or a controller's Start), as in the
+    /// PoP2 port: a page the menu leads to, F2's screenshots and F3's tools
+    /// give way to the menu; the menu itself and About close; a question
+    /// waits for its answer.
+    pub fn menu_key(&mut self) -> Option<Command> {
+        match self.page {
+            Page::Confirm => None,
+            Page::Menu | Page::About => Some(Close),
+            _ => {
+                self.return_to_menu();
+                None
+            }
+        }
+    }
+
+    /// The menu, its row for the page left chosen.
+    fn return_to_menu(&mut self) {
+        let saving = self.saves.take().is_some_and(|b| b.saving());
+        let from_options = self.page == Page::Shots && self.shots_from_options;
+        self.gallery = None;
+        self.viewer = None;
+        self.dropdown = None;
+        self.drag = None;
+        self.listening = false;
+        self.note.clear();
+        self.focus = match self.page {
+            Page::Saves if saving => 3,
+            Page::Saves => 4,
+            Page::Options | Page::Sound => 5,
+            Page::Shots if from_options => 5,
+            Page::Controls | Page::Keys | Page::Buttons => 6,
+            Page::Hall => 7,
+            Page::Cutscenes => 8,
+            Page::About => 9,
+            Page::Confirm => 1,
+            _ => 0,
+        };
+        self.page = Page::Menu;
+        self.back_to_menu = false;
     }
 
     fn rows(&self, view: &View<'_>) -> Vec<Row> {
@@ -1789,6 +1818,33 @@ mod tests {
         assert_eq!(menu.back(), None);
         assert_eq!((menu.page, menu.focus), (Page::Menu, 5));
         assert_eq!(menu.back(), Some(Close));
+    }
+
+    #[test]
+    fn the_menu_key_leads_from_any_page_to_the_menu_as_in_the_pop2_port() {
+        // F2's screenshots, F3's tools and pages opened by a shortcut.
+        for (page, focus) in [
+            (Page::Shots, 0),
+            (Page::Tools, 0),
+            (Page::Saves, 4),
+            (Page::Options, 5),
+            (Page::Sound, 5),
+            (Page::Controls, 6),
+            (Page::Keys, 6),
+            (Page::Buttons, 6),
+            (Page::Hall, 7),
+            (Page::Cutscenes, 8),
+        ] {
+            let mut menu = GameMenu::new(page);
+            assert_eq!(menu.menu_key(), None, "{page:?}");
+            assert_eq!((menu.page, menu.focus), (Page::Menu, focus), "{page:?}");
+            // Pressed again, it closes the menu.
+            assert_eq!(menu.menu_key(), Some(Close), "{page:?}");
+        }
+        assert_eq!(GameMenu::new(Page::About).menu_key(), Some(Close));
+        let mut question = GameMenu::new(Page::Confirm);
+        assert_eq!(question.menu_key(), None);
+        assert_eq!(question.page, Page::Confirm);
     }
 
     #[test]
