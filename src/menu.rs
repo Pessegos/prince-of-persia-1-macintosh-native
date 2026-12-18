@@ -6,8 +6,10 @@ use crate::{
     gallery::{self, Gallery},
     saves::{self, SaveBrowser},
     ui::{self, Align, Canvas, Rect},
+    viewer::{self, Viewer},
 };
 use pop1mac::{
+    chapters::Chapter,
     session::{Mode, Session},
     timing::Speed,
 };
@@ -91,6 +93,10 @@ pub enum Command {
     Overwrite(PathBuf),
     Load(PathBuf),
     Delete(PathBuf),
+    /// Open the Cutscene Viewer.
+    Cutscenes,
+    /// Replay a chapter over the frozen game.
+    Play(Chapter),
 }
 
 use Command::*;
@@ -101,7 +107,7 @@ impl Command {
         let playing = session.mode == Mode::Playing && !trial;
         match self {
             // The trial's own dialog keeps the keyboard until it is answered.
-            Show(_) | Saves(_) | Gallery if session.prompt() => false,
+            Show(_) | Saves(_) | Gallery | Cutscenes if session.prompt() => false,
             Show(Page::Confirm) | New | Load(_) | Saves(false) => !trial,
             Restart | Time | SaveNew(_) | Overwrite(_) | Saves(true) => playing,
             Pause => !trial && session.mode != Mode::EnterName,
@@ -134,6 +140,7 @@ pub enum Page {
     Shots,
     /// F3's Developer Tools.
     Tools,
+    Cutscenes,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -146,6 +153,7 @@ enum Item {
     Options,
     Controls,
     Hall,
+    Cutscenes,
     About,
     Quit,
     Volume(Slider),
@@ -286,6 +294,7 @@ pub struct GameMenu {
     pub gallery: Option<Gallery>,
     /// The screenshots page was opened from Options.
     shots_from_options: bool,
+    pub viewer: Option<Viewer>,
 }
 
 /// What the pages show beside their own state.
@@ -311,6 +320,7 @@ impl GameMenu {
             saves: None,
             gallery: None,
             shots_from_options: false,
+            viewer: None,
         }
     }
 
@@ -340,6 +350,16 @@ impl GameMenu {
         self.show(Page::Shots);
         self.options_back_to_menu = options_back;
         self.gallery = Some(gallery);
+    }
+
+    pub fn show_viewer(&mut self, viewer: Viewer) {
+        self.show(Page::Cutscenes);
+        self.viewer = Some(viewer);
+    }
+
+    /// Move the Cutscene Viewer's reveal on. True when it needs drawing.
+    pub fn animate(&mut self, now: std::time::Instant) -> bool {
+        self.page == Page::Cutscenes && self.viewer.as_mut().is_some_and(|v| v.animate(now))
     }
 
     /// Whether the screenshots page is showing.
@@ -384,7 +404,8 @@ impl GameMenu {
                     Page::Options => 5,
                     Page::Controls => 6,
                     Page::Hall => 7,
-                    Page::About => 8,
+                    Page::Cutscenes => 8,
+                    Page::About => 9,
                     Page::Confirm => 1,
                     _ => 0,
                 };
@@ -410,6 +431,8 @@ impl GameMenu {
                 Row::new(Item::Options, "Options", "Alt-P"),
                 Row::new(Item::Controls, "Controls", "Alt-K"),
                 Row::new(Item::Hall, "Hall of Fame", "Alt-H"),
+                Row::new(Item::Cutscenes, "Cutscene Viewer", "Alt-C")
+                    .enabled(Cutscenes.enabled(session)),
                 Row::new(Item::About, "About", "Alt-V"),
                 Row::new(Item::Quit, "Quit to Desktop", "Alt-Q"),
             ],
@@ -616,6 +639,7 @@ impl GameMenu {
                 self.show(Page::Hall);
                 None
             }
+            Item::Cutscenes => Some(Cutscenes),
             Item::About => {
                 self.show(Page::About);
                 None
@@ -694,6 +718,14 @@ impl GameMenu {
                 saves::Reply::Back => self.back(),
                 saves::Reply::Command(command) => Some(command),
                 saves::Reply::None => None,
+            };
+        }
+        if self.page == Page::Cutscenes {
+            let page = self.viewer.as_mut()?;
+            return match page.key(key) {
+                viewer::Reply::Back => self.back(),
+                viewer::Reply::Command(command) => Some(command),
+                viewer::Reply::None => None,
             };
         }
         if self.page == Page::Shots {
@@ -990,6 +1022,14 @@ impl GameMenu {
                 saves::Reply::None => None,
             };
         }
+        if self.page == Page::Cutscenes {
+            let page = self.viewer.as_mut()?;
+            return match page.pointer(x, y, click) {
+                viewer::Reply::Back => self.back(),
+                viewer::Reply::Command(command) => Some(command),
+                viewer::Reply::None => None,
+            };
+        }
         if self.page == Page::Shots {
             let shots = self.gallery.as_mut()?;
             return match shots.pointer(x, y, click) {
@@ -1082,6 +1122,11 @@ impl GameMenu {
             Page::Shots => {
                 if let Some(shots) = &self.gallery {
                     shots.render(canvas);
+                }
+            }
+            Page::Cutscenes => {
+                if let Some(page) = &self.viewer {
+                    page.render(canvas);
                 }
             }
             Page::Confirm => self.render_confirm(canvas, view),
@@ -1696,9 +1741,9 @@ mod tests {
     #[test]
     fn the_command_list_fits_the_room_with_back_below_the_options() {
         let mut menu = GameMenu::new(Page::Menu);
-        let panel = menu.panel(10);
-        assert_eq!(panel.bottom - panel.top, 36 + 220 + 14);
-        assert_eq!(menu.row_rect(0, 10).top, panel.top + 36);
+        let panel = menu.panel(11);
+        assert_eq!(panel.bottom - panel.top, 36 + 242 + 14);
+        assert_eq!(menu.row_rect(0, 11).top, panel.top + 36);
         menu.show(Page::Options);
         let rows = 8;
         let panel = menu.panel(rows);

@@ -24,6 +24,8 @@ mod pad;
 mod saves;
 #[cfg(feature = "desktop")]
 mod ui;
+#[cfg(feature = "desktop")]
+mod viewer;
 
 use pop1mac::{
     assets::{self, Assets},

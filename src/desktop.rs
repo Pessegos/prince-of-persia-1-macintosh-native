@@ -40,6 +40,7 @@ use crate::{
     pad::{self, Pads},
     saves::{self, SaveBrowser},
     ui::{Canvas, Overlay},
+    viewer::{self, Replay},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -227,6 +228,7 @@ fn shortcut(key: Keycode, modifiers: Mod) -> Option<Command> {
         Keycode::P => Command::Show(Page::Options),
         Keycode::K => Command::Show(Page::Controls),
         Keycode::H => Command::Show(Page::Hall),
+        Keycode::C => Command::Cutscenes,
         Keycode::V => Command::Show(Page::About),
         _ => return None,
     })
@@ -575,6 +577,11 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     let mut spent_keys: Vec<Scancode> = Vec::new();
     let mut spent_pads: Vec<Pad> = Vec::new();
     let mut repeat = pad::Repeat::default();
+    // The Cutscene Viewer's covers, made when it first opens, and a chapter
+    // it replays over the frozen game with sound of its own.
+    let mut covers = None;
+    let mut replay: Option<Replay> = None;
+    let mut film_sound = false;
     if let Some(stream) = &stream {
         prime_audio(stream)?;
         stream.resume()?;
@@ -619,6 +626,17 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     }
                 }
                 _ => (),
+            }
+            if let Some(film) = replay.as_mut()
+                && !viewer::passes(&event)
+            {
+                match film.act(&event, host.controller) {
+                    Some(viewer::Act::Pause) => film.paused = !film.paused,
+                    Some(viewer::Act::Stop) => replay = None,
+                    None => continue,
+                }
+                dirty = true;
+                continue;
             }
             // F1 and F2 leave the map for the game menu or the screenshots.
             if matches!(
@@ -1218,6 +1236,19 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                         session.game.set_cheats(cheats);
                         Ok(Outcome::Continue)
                     }
+                    Command::Cutscenes => {
+                        let back = menu.as_ref().is_some_and(|open| open.page == Page::Menu);
+                        viewer::open(&data, &mut covers, &mut prefs, dir, back).map(|page| {
+                            menu.get_or_insert_with(|| GameMenu::new(Page::Cutscenes))
+                                .show_viewer(page);
+                            Outcome::Continue
+                        })
+                    }
+                    Command::Play(chapter) => {
+                        let (sounds, music) = (session.sounds, session.music);
+                        replay = Some(Replay::new(chapter, session.speed(), sounds, music));
+                        Ok(Outcome::Continue)
+                    }
                     Command::Gallery => {
                         let (scale, with_menus) = shot_settings(&prefs);
                         let back = menu.as_ref().is_some_and(|open| open.page == Page::Menu);
@@ -1300,8 +1331,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     menu = None;
                 }
                 if let Some(stream) = &stream
-                    && !stopped
-                    && !session.paused
+                    && ((!stopped && !session.paused) || film_sound)
                 {
                     stream.resume()?;
                 }
@@ -1325,6 +1355,9 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 prime_audio(stream)?;
             }
             dirty = true;
+        }
+        if let Some(film) = replay.as_mut().filter(|_| !focus) {
+            film.paused = true;
         }
         let freeze = !focus || menu.is_some() || session.paused || map.is_some();
         if freeze != stopped {
@@ -1394,6 +1427,49 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 }
             }
         }
+        // A replay runs on its own clock over the frozen game. Its sound
+        // takes the stream while it plays and leaves nothing behind.
+        let playing = replay.as_ref().is_some_and(Replay::playing);
+        if playing != film_sound {
+            film_sound = playing;
+            if let Some(stream) = &stream {
+                prime_audio(stream)?;
+                if playing {
+                    stream.resume()?;
+                } else if stopped {
+                    stream.pause()?;
+                }
+            }
+        }
+        if let Some(film) = replay.as_mut().filter(|film| film.playing()) {
+            let mut done = false;
+            for _ in 0..count {
+                done = film.tick(&data)?;
+                let mut samples = [0.0; SAMPLES_PER_TICK];
+                let gain = prefs.gain(film.mixer.music_playing());
+                film.mixer.mix(&data, &mut samples);
+                samples.iter_mut().for_each(|v| *v *= gain);
+                if let Some(stream) = &stream {
+                    backlog.queue(stream, &samples)?;
+                }
+                if done {
+                    break;
+                }
+            }
+            if done {
+                replay = None;
+            }
+            dirty = true;
+        }
+        if !smoke && let Err(e) = viewer::keep(&mut prefs, dir, session.chapters) {
+            report(canvas.window(), &e);
+        }
+        if menu
+            .as_mut()
+            .is_some_and(|open| open.animate(Instant::now()))
+        {
+            dirty = true;
+        }
         // A direction held on a controller moves through a menu again and
         // again, as a held key does.
         let steering = typing || menu.is_some() || map.is_some() || session.prompt();
@@ -1437,7 +1513,9 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             dirty = false;
         }
         if dirty {
-            if let Some(colour) = flash.filter(|_| !stopped) {
+            if let Some(film) = &replay {
+                film.render(&data, &mut screen);
+            } else if let Some(colour) = flash.filter(|_| !stopped) {
                 // The Mac briefly changes the background of the picture
                 // already on screen before displaying the next pose.
                 screen.palette[2] = screen.palette[colour];
@@ -1447,7 +1525,11 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             screen.rgb(&mut clean);
             pixels.copy_from_slice(&clean);
             let mut page = Canvas::new(&mut pixels, &menu_font, &data.font);
-            if let Some(open) = &menu {
+            if let Some(film) = &replay {
+                if film.paused {
+                    viewer::paused(&mut page);
+                }
+            } else if let Some(open) = &menu {
                 let view = View {
                     session: &session,
                     host: &host,
@@ -1465,6 +1547,8 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             dirty = false;
         }
         if !smoke {
+            // A replay draws every frame, as the game does.
+            let stopped = stopped && !film_sound;
             std::thread::sleep(Duration::from_millis(if stopped { 16 } else { 4 }));
         }
     }
@@ -1704,6 +1788,7 @@ mod tests {
             Some(Command::Show(Page::Controls))
         );
         assert_eq!(shortcut(Keycode::H, alt), Some(Command::Show(Page::Hall)));
+        assert_eq!(shortcut(Keycode::C, alt), Some(Command::Cutscenes));
         assert_eq!(shortcut(Keycode::V, alt), Some(Command::Show(Page::About)));
         assert_eq!(shortcut(Keycode::S, Mod::NOMOD), None);
         // Ctrl is the sword now, and AltGr types characters.

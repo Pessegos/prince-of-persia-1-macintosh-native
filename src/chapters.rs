@@ -140,20 +140,20 @@ impl Chapter {
     }
 
     /// Its cover: the moment of its scene, in ticks from the start with the
-    /// music left aside, and the part of the picture shown, 16 by 10.
+    /// music left aside, and the part of the picture shown, 16 by 9.
     fn cover_at(self) -> (u16, usize, usize, usize) {
         match self {
-            Self::Title => (600, 0, 0, 640),
-            Self::Ultimatum => (1300, 170, 160, 320),
-            Self::Hourglass => (160, 170, 160, 320),
-            Self::Tears => (160, 100, 170, 320),
-            Self::LongWait => (300, 80, 100, 480),
-            Self::SmallFriend => (200, 190, 160, 320),
-            Self::Messenger => (360, 200, 160, 320),
-            Self::FinalHour => (220, 230, 220, 224),
-            Self::LastMinutes => (100, 200, 160, 320),
-            Self::TyrantFalls => (160, 210, 150, 320),
-            Self::TimeRunsOut => (160, 200, 160, 320),
+            Self::Title => (600, 0, 36, 640),
+            Self::Ultimatum => (1300, 170, 170, 320),
+            Self::Hourglass => (160, 170, 170, 320),
+            Self::Tears => (160, 100, 180, 320),
+            Self::LongWait => (300, 80, 115, 480),
+            Self::SmallFriend => (200, 190, 170, 320),
+            Self::Messenger => (360, 200, 170, 320),
+            Self::FinalHour => (220, 230, 227, 224),
+            Self::LastMinutes => (100, 200, 170, 320),
+            Self::TyrantFalls => (160, 210, 160, 320),
+            Self::TimeRunsOut => (160, 200, 170, 320),
         }
     }
 
@@ -190,7 +190,7 @@ pub fn cover(data: &GameData, chapter: Chapter) -> Result<(usize, usize, Vec<u8>
     film.render(data, &mut screen);
     let mut rgb = vec![0; WIDTH * HEIGHT * 3];
     screen.rgb(&mut rgb);
-    let height = width * 5 / 8;
+    let height = width * 9 / 16;
     let mut out = Vec::with_capacity(width * height * 3);
     for row in rgb
         .as_chunks::<{ WIDTH * 3 }>()
@@ -288,15 +288,15 @@ mod tests {
     }
 
     #[test]
-    fn covers_are_sixteen_by_ten_inside_the_picture() {
+    fn covers_are_sixteen_by_nine_inside_the_picture() {
         for chapter in ALL {
             let (_, left, top, width) = chapter.cover_at();
             assert_eq!(width % 16, 0, "{chapter:?}");
-            assert!(left + width <= WIDTH && top + width * 5 / 8 <= HEIGHT);
+            assert!(left + width <= WIDTH && top + width * 9 / 16 <= HEIGHT);
         }
         let data = crate::data::fixture(&[]);
         let (width, height, rgb) = cover(&data, Chapter::Title).unwrap();
-        assert_eq!((width, height, rgb.len()), (640, 400, 640 * 400 * 3));
+        assert_eq!((width, height, rgb.len()), (640, 360, 640 * 360 * 3));
     }
 
     #[test]
