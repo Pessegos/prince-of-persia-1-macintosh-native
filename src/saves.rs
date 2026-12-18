@@ -959,7 +959,7 @@ impl SaveBrowser {
             );
         }
         let left = if usable {
-            quill(canvas, NAME.left + 8, NAME.top + 6);
+            quill(canvas, NAME.left + 8, NAME.top + 5);
             NAME.left + 30
         } else {
             NAME.left + 8
@@ -1073,22 +1073,22 @@ impl SaveBrowser {
 
 /// The quill beside a save's name, in light and shade with a gold nib.
 const QUILL: [&str; 16] = [
-    "............DD",
-    "...........DWD",
-    "..........DWWD",
-    ".........DWWGD",
-    "........DWWWD.",
-    ".......DWWWGD.",
-    "......DWWWGD..",
-    "......DWWGD...",
-    ".....DWWWD....",
-    ".....DWGD.....",
-    "....DWWD......",
-    "....DGD.......",
-    "...DD.........",
-    "...N..........",
-    "..N...........",
-    ".N............",
+    ".............DD.",
+    "...........DDWWD",
+    "..........DWWWWD",
+    ".........DWWWGD.",
+    "........DWWWGWD.",
+    ".......DWWWGWD..",
+    "......DWWWGWD...",
+    ".....DWWWGWD....",
+    ".....DWWGWD.....",
+    "....DWWGWD......",
+    "....DWGWD.......",
+    "....DGDD........",
+    "...DD...........",
+    "..NN............",
+    ".N..............",
+    "N...............",
 ];
 
 fn quill(canvas: &mut Canvas<'_>, left: i32, top: i32) {
@@ -1132,12 +1132,43 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_renamed_save_keeps_its_game_and_date_and_takes_a_free_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        let bytes: Vec<u8> = (0..16).collect();
+        std::fs::write(folder.join("Level 3"), &bytes).unwrap();
+        std::fs::write(folder.join("Tower"), [0; 16]).unwrap();
+        let date = |p: &Path| std::fs::metadata(p).unwrap().modified().unwrap();
+        let before = date(&folder.join("Level 3"));
+        // The same name leaves the file alone; another case is its own.
+        assert_eq!(
+            rename(&folder.join("Level 3"), " Level 3 ").unwrap(),
+            folder.join("Level 3")
+        );
+        let lower = rename(&folder.join("Level 3"), "level 3").unwrap();
+        assert_eq!(lower.file_name().unwrap(), "level 3");
+        // A name another save has gets the next number.
+        let moved = rename(&lower, "tower").unwrap();
+        assert_eq!(moved, folder.join("tower 2"));
+        assert_eq!(std::fs::read(&moved).unwrap(), bytes);
+        assert_eq!(date(&moved), before);
+        assert!(!lower.exists() && folder.join("Tower").exists());
+    }
+
     fn browser(slots: usize, save_mode: bool) -> SaveBrowser {
         let slots = (0..slots)
             .map(|i| Slot {
                 path: PathBuf::from(format!("s{i}")),
                 name: format!("Save {i}"),
-                save: None,
+                save: (i > 0).then_some(SaveGame {
+                    level: 2,
+                    hp: 3,
+                    checkpoint: false,
+                    kills: 0,
+                    deaths: 0,
+                    remaining: 0,
+                }),
                 date: String::new(),
                 modified: UNIX_EPOCH,
                 preview: None,
@@ -1165,6 +1196,59 @@ mod tests {
             Reply::Command(Command::SaveNew(name)) => assert_eq!(name, "Level 3!"),
             _ => panic!("expected a new save"),
         }
+    }
+
+    #[test]
+    fn the_quill_renames_the_chosen_save_by_keyboard_pointer_or_pad() {
+        use sdl3::gamepad::Button as Pad;
+        let mut page = browser(3, false);
+        // A save that cannot be read cannot be renamed.
+        page.key(Keycode::Right, false);
+        assert_eq!(page.focus, Focus::List);
+        page.key(Keycode::Down, false);
+        page.key(Keycode::Right, false);
+        assert_eq!(page.focus, Focus::Rename);
+        page.key(Keycode::Return, false);
+        assert!(page.typing());
+        // The same name changes nothing.
+        assert!(matches!(page.key(Keycode::Return, false), Reply::None));
+        assert!(page.dialog.is_none());
+        page.pointer(NAME.left + 40, NAME.top + 10, true);
+        page.text(" B");
+        match page.key(Keycode::Return, false) {
+            Reply::Command(Command::Rename(path, name)) => {
+                assert_eq!((path, name.as_str()), (PathBuf::from("s1"), "Save 1 B"));
+            }
+            _ => panic!("expected a rename"),
+        }
+        // The D-pad writes letters at the end; A confirms, B cancels.
+        page.key(Keycode::Return, false);
+        page.pad(Pad::DPadRight);
+        page.pad(Pad::DPadUp);
+        page.pad(Pad::DPadUp);
+        match page.pad(Pad::South) {
+            Reply::Command(Command::Rename(_, name)) => assert_eq!(name, "Save 1C"),
+            _ => panic!("expected a rename"),
+        }
+        page.key(Keycode::Return, false);
+        page.pad(Pad::East);
+        assert!(!page.typing());
+        page.key(Keycode::Left, false);
+        assert_eq!(page.focus, Focus::Tab(1));
+    }
+
+    #[test]
+    fn renaming_the_current_save_keeps_it_current() {
+        let mut page = browser(3, true);
+        page.current = Some(PathBuf::from("s1"));
+        let mut slots = browser(3, true).slots;
+        slots[1].path = PathBuf::from("renamed");
+        page.renamed(slots, Path::new("s1"), Path::new("renamed"));
+        assert_eq!(page.current, Some(PathBuf::from("renamed")));
+        assert_eq!(page.selected, 1);
+        let slots = browser(3, true).slots;
+        page.renamed(slots, Path::new("s2"), Path::new("s2"));
+        assert_eq!(page.current, Some(PathBuf::from("renamed")));
     }
 
     #[test]
