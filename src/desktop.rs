@@ -1647,7 +1647,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             // In a window wide enough the saves, screenshots and cutscenes
             // pages are wider, over a picture as wide as the window, as in
             // the PoP2 port.
-            let units = window_units(canvas.output_size()?);
+            let units = window_units(window_pixels(&canvas)?);
             let wide = menu
                 .as_mut()
                 .filter(|_| replay.is_none())
@@ -1882,6 +1882,19 @@ fn logical_point(size: (u32, u32), x: f32, y: f32, width: usize) -> (i16, i16) {
         ((v - (size - logical as f32 * scale) / 2.0) / scale).floor() as i16
     };
     (convert(x, w, width), convert(y, h, HEIGHT))
+}
+
+/// The whole window in pixels. `Canvas::output_size` leaves out the bars
+/// beside the picture last shown, so it always has that picture's shape.
+fn window_pixels(canvas: &sdl3::render::WindowCanvas) -> Result<(u32, u32)> {
+    let (mut width, mut height) = (0, 0);
+    // SAFETY: the renderer is alive, and SDL only writes the two numbers.
+    if unsafe { sdl3::sys::render::SDL_GetRenderOutputSize(canvas.raw(), &mut width, &mut height) }
+    {
+        Ok((width.max(0) as u32, height.max(0) as u32))
+    } else {
+        Err(sdl3::get_error().into())
+    }
 }
 
 /// How many units wide a picture as tall as the game's (400) is in a

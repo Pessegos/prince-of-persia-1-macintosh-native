@@ -1775,7 +1775,7 @@ pub fn toast(canvas: &mut Canvas<'_>, text: &str) {
     let room = i32::from(pop1mac::screen::VIEW.bottom);
     let plate_height = height + 8;
     let plate_top = room - 2 - plate_height;
-    let x = 8;
+    let x = canvas.left() + 8;
     let plate = Rect::new(x - 4, plate_top, x + width + 4, room - 3);
     for y in plate.top..=plate.bottom {
         for column in plate.left..=plate.right {
@@ -1809,7 +1809,8 @@ pub fn strip_notice(canvas: &mut Canvas<'_>, text: &str, colour: ui::Rgb) {
 
 fn notice_at(canvas: &mut Canvas<'_>, text: &str, top: i32) {
     let width = canvas.text_width(text) + 24;
-    let left = (pop1mac::screen::WIDTH as i32 - width) / 2;
+    // In the middle of a wide page too, under its dialog.
+    let left = (pop1mac::screen::WIDTH as i32 + canvas.spread() - width) / 2;
     let rect = Rect::new(left, top, left + width, top + 26);
     canvas.rectangle(rect, ui::PANEL, ui::PANEL_EDGE);
     let (x, y) = rect.middle();
@@ -1910,6 +1911,22 @@ mod tests {
         let at = |x: usize, y: usize| pixels[(y * w + x) * 3];
         assert_eq!(at(150, 380), 100);
         assert_eq!(at(150, 300), 200);
+        // It keeps to the window's left edge where a wide page stands in
+        // the middle of it, and the controller's hint to the page's middle.
+        let mut pixels = vec![200; 955 * h * 3];
+        let mut canvas = Canvas::wide(&mut pixels, 955, 47, 860, &font, &font);
+        canvas.photo(Rect::new(-40, 300, 59, 383), &photo);
+        toast(&mut canvas, text);
+        assert_eq!(canvas.take_overlays().last().unwrap().rect.left, 4);
+        name_hint(&mut canvas, Style::default());
+        drop(canvas);
+        let row = &pixels[280 * 955 * 3..][..955 * 3];
+        let changed = |x: &usize| row[x * 3] != 200;
+        let (first, last) = (
+            (0..955).find(changed).unwrap(),
+            (0..955).rfind(changed).unwrap(),
+        );
+        assert!((first + last).abs_diff(2 * 47 + 860) <= 2);
     }
 
     #[test]

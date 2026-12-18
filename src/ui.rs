@@ -413,6 +413,12 @@ impl<'a> Canvas<'a> {
         self.cap
     }
 
+    /// The picture's left edge in the page's units: 0, or less where a wide
+    /// page stands in the middle of a wider window.
+    pub fn left(&self) -> i32 {
+        -self.origin
+    }
+
     /// The photos to draw sharp over the page, placed in the picture.
     pub fn take_overlays(&mut self) -> Vec<Overlay> {
         let mut overlays = std::mem::take(&mut self.overlays);
