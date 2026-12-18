@@ -1442,6 +1442,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             }
         }
         if let Some(film) = replay.as_mut().filter(|film| film.playing()) {
+            dirty |= count > 0;
             let mut done = false;
             for _ in 0..count {
                 done = film.tick(&data)?;
@@ -1458,8 +1459,8 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             }
             if done {
                 replay = None;
+                dirty = true;
             }
-            dirty = true;
         }
         if !smoke && let Err(e) = viewer::keep(&mut prefs, dir, session.chapters) {
             report(canvas.window(), &e);
