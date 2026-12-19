@@ -21,6 +21,8 @@ mod gallery;
 #[cfg(feature = "desktop")]
 mod host;
 #[cfg(feature = "desktop")]
+mod keypad;
+#[cfg(feature = "desktop")]
 mod menu;
 #[cfg(feature = "desktop")]
 mod menu_sound;

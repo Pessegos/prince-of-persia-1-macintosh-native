@@ -36,6 +36,7 @@ use crate::{
     dialogs::{Files, Outcome, TITLE, choose, choose_folder, report},
     gallery::Gallery,
     host::{Notice, Pointer, file_url, initial_scale, keep_aspect, log, screenshot_dir, set_icon},
+    keypad::HeldShift,
     menu::{self, Command, GameMenu, Host, Page, Slider, View},
     menu_sound::{self, MenuSound, Note},
     overlay::{Layer, Overlay},
@@ -307,24 +308,21 @@ fn resumes(press: Press, keys: &Keys, buttons: &Buttons) -> Option<bool> {
     }
 }
 
+/// Every key that is down, with a Shift that only Windows let go of.
+fn keys_down(pump: &sdl3::EventPump, shift: &HeldShift) -> Vec<Scancode> {
+    let keyboard = pump.keyboard_state();
+    keyboard.pressed_scancodes().chain(shift.held()).collect()
+}
+
 /// The keys held for the game. Keys in `spent` were pressed in a menu: they
 /// count again only once let go.
-fn keys(
-    pump: &sdl3::EventPump,
-    mut input: Input,
-    bound: &Keys,
-    spent: &mut Vec<Scancode>,
-) -> Input {
-    let keyboard = pump.keyboard_state();
-    pad::let_go(spent, |&code| keyboard.is_scancode_pressed(code));
-    let held = |a, b| keyboard.is_scancode_pressed(a) || keyboard.is_scancode_pressed(b);
-    if held(Scancode::LGui, Scancode::RGui) {
+fn keys(down: &[Scancode], mut input: Input, bound: &Keys, spent: &mut Vec<Scancode>) -> Input {
+    pad::let_go(spent, |code| down.contains(code));
+    if down.contains(&Scancode::LGui) || down.contains(&Scancode::RGui) {
         return Input::default();
     }
-    for code in keyboard.pressed_scancodes() {
-        if !spent.contains(&code) {
-            latch(&mut input, code, bound);
-        }
+    for &code in down.iter().filter(|code| !spent.contains(code)) {
+        latch(&mut input, code, bound);
     }
     input
 }
@@ -564,7 +562,8 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             stream.pause()?;
         }
         pump.pump_events();
-        let _ = keys(&pump, Input::default(), &Keys::default(), &mut Vec::new());
+        let down = keys_down(&pump, &HeldShift::default());
+        let _ = keys(&down, Input::default(), &Keys::default(), &mut Vec::new());
         if !dir.join(assets::FILE_NAME).exists() {
             println!("Video, audio and keyboard ready.");
             return Ok(());
@@ -667,6 +666,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     // Prince hanging from a ledge keeps his grip through the menu.
     let mut spent_keys: Vec<Scancode> = Vec::new();
     let mut spent_pads: Vec<Pad> = Vec::new();
+    let mut held_shift = HeldShift::default();
     let mut repeat = pad::Repeat::default();
     // The key a slot of the Controls page took, until it is let go.
     let mut chosen_key: Option<Scancode> = None;
@@ -699,6 +699,9 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
         // A direction that ended a pause, for the game once it goes on.
         let mut carried = None;
         while let Some(event) = pump.poll_event() {
+            if cfg!(windows) && held_shift.follow(&event) {
+                continue;
+            }
             // The keyboard is the Mac's in the game's own dialogs and scenes;
             // controllers are the port's, so they follow the PoP2 port there too.
             let port_ui = menu.is_some() || map.is_some();
@@ -1252,7 +1255,8 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 } else if act == Some(Act::Pause) {
                     action = Some(Command::Pause);
                 } else if matches!(press, Press::Key(Scancode::Tab, _)) && !session.in_trial() {
-                    let input = keys(&pump, pending, &host.keys, &mut spent_keys);
+                    let down = keys_down(&pump, &held_shift);
+                    let input = keys(&down, pending, &host.keys, &mut spent_keys);
                     if session.single_step(&data, input)?
                         && let Some(stream) = &stream
                     {
@@ -1636,7 +1640,8 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
         if !stopped {
             for _ in 0..count {
                 dirty |= flash.take().is_some();
-                let mut input = keys(&pump, pending, &host.keys, &mut spent_keys);
+                let down = keys_down(&pump, &held_shift);
+                let mut input = keys(&down, pending, &host.keys, &mut spent_keys);
                 if host.controller
                     && let Some(pads) = pads.as_mut()
                 {
@@ -1737,7 +1742,8 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             if open.follows() {
                 let pads = pads.as_ref().filter(|_| host.controller);
                 let held = if focus {
-                    held_now(&pump, keyboard.mod_state(), pads)
+                    let down = keys_down(&pump, &held_shift);
+                    held_now(down, keyboard.mod_state(), pads)
                 } else {
                     Held::default()
                 };
@@ -2017,9 +2023,9 @@ fn pad_key(menu: Option<&GameMenu>, button: Button) -> Option<(Keycode, Scancode
 }
 
 /// Everything the player holds down, for the Controls page.
-fn held_now(pump: &sdl3::EventPump, locks: Mod, pads: Option<&Pads>) -> Held {
+fn held_now(keys: Vec<Scancode>, locks: Mod, pads: Option<&Pads>) -> Held {
     Held {
-        keys: pump.keyboard_state().pressed_scancodes().collect(),
+        keys,
         locks: [Mod::NUMMOD, Mod::CAPSMOD, Mod::SCROLLMOD].map(|lock| locks.contains(lock)),
         pad: pads.map(Pads::state).unwrap_or_default(),
     }
