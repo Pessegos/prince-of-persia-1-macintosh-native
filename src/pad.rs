@@ -139,6 +139,41 @@ impl Repeat {
     }
 }
 
+/// Clicking both sticks at once starts the level again.
+const CLICKS: [Button; 2] = [Button::LeftStick, Button::RightStick];
+const RESTART_AFTER: Duration = Duration::from_millis(500);
+
+/// Both sticks of one controller held in, which starts the level again
+/// after half a second, as in the PoP2 port.
+#[derive(Default)]
+pub struct RestartHold {
+    /// The controllers that held both at the last look: each hold counts
+    /// once, and only from a press made while the level can start again.
+    held: Vec<JoystickId>,
+    since: Option<(JoystickId, Instant)>,
+}
+
+impl RestartHold {
+    /// How far the hold has come, in percent: at 100 the level starts again.
+    /// `clicked` are the controllers with both sticks in.
+    pub fn update(&mut self, clicked: Vec<JoystickId>, ready: bool, now: Instant) -> Option<u8> {
+        let fresh = clicked.iter().find(|id| !self.held.contains(id)).copied();
+        self.since = match self.since {
+            _ if !ready => None,
+            Some((id, at)) if clicked.contains(&id) => Some((id, at)),
+            _ => fresh.map(|id| (id, now)),
+        };
+        self.held = clicked;
+        let (_, at) = self.since?;
+        let held = now.saturating_duration_since(at);
+        let percent = (held.as_millis() * 100 / RESTART_AFTER.as_millis()).min(100);
+        if percent == 100 {
+            self.since = None;
+        }
+        Some(percent as u8)
+    }
+}
+
 // A stick held still near a threshold must not flicker, and up needs a
 // firmer push than sideways so running does not turn into a jump.
 const SIDE: (i16, i16) = (16_000, 11_000);
@@ -262,6 +297,20 @@ impl Pads {
     /// Whether a D-pad direction is held, on the pad or with the stick.
     pub fn holds(&self, button: Button) -> bool {
         self.open.iter().any(|pad| pad.button(button)) || leans(self.aim, button)
+    }
+
+    /// The controllers with both sticks clicked in.
+    pub fn clicked(&self) -> Vec<JoystickId> {
+        let both = |pad: &&Gamepad| CLICKS.iter().all(|&click| pad.button(click));
+        let clicked = self.open.iter().filter(both);
+        clicked.filter_map(|pad| pad.id().ok()).collect()
+    }
+
+    /// Whether this press is the second stick's of a restart, and so does
+    /// nothing else.
+    pub fn completes_restart(&self, pressed: Pad) -> bool {
+        matches!(pressed, Pad::Button(button) if CLICKS.contains(&button))
+            && !self.clicked().is_empty()
     }
 
     /// The name of a controller still connected, for the Controls page.
@@ -463,6 +512,38 @@ mod tests {
             None,
             "only directions repeat"
         );
+    }
+
+    #[test]
+    fn both_sticks_held_for_half_a_second_restart_once() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let pads = |ids: &[u32]| {
+            ids.iter()
+                .map(|&id| JoystickId::new(id))
+                .collect::<Vec<_>>()
+        };
+        let mut hold = RestartHold::default();
+        assert_eq!(hold.update(pads(&[]), true, at(0)), None);
+        assert_eq!(hold.update(pads(&[1]), true, at(10)), Some(0));
+        assert_eq!(hold.update(pads(&[1]), true, at(260)), Some(50));
+        // The second controller joins, and the first goes on alone.
+        assert_eq!(hold.update(pads(&[1, 2]), true, at(500)), Some(98));
+        assert_eq!(hold.update(pads(&[1, 2]), true, at(510)), Some(100));
+        assert_eq!(hold.update(pads(&[1, 2]), true, at(520)), None);
+        assert_eq!(hold.update(pads(&[1]), true, at(1500)), None);
+        // Letting go of either ends it, and so does a pause or a menu. One
+        // held since then does not go on.
+        assert_eq!(hold.update(pads(&[]), true, at(1600)), None);
+        assert_eq!(hold.update(pads(&[1]), true, at(1700)), Some(0));
+        assert_eq!(hold.update(pads(&[]), true, at(1900)), None);
+        assert_eq!(hold.update(pads(&[1]), true, at(2000)), Some(0));
+        assert_eq!(hold.update(pads(&[1]), false, at(2100)), None);
+        assert_eq!(hold.update(pads(&[1]), true, at(2900)), None);
+        // Pressed in a menu and held out of it, it waits for a new press.
+        assert_eq!(hold.update(pads(&[]), false, at(3000)), None);
+        assert_eq!(hold.update(pads(&[1]), false, at(3100)), None);
+        assert_eq!(hold.update(pads(&[1]), true, at(3200)), None);
     }
 
     #[test]

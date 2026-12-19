@@ -659,6 +659,9 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     let mut spent_keys: Vec<Scancode> = Vec::new();
     let mut spent_pads: Vec<Pad> = Vec::new();
     let mut repeat = pad::Repeat::default();
+    // Both sticks held in start the level again, as a bar shows.
+    let mut restart = pad::RestartHold::default();
+    let mut restart_bar = None;
     // The Cutscene Viewer's covers, made when it first opens, and a chapter
     // it replays over the frozen game with sound of its own.
     let mut covers = None;
@@ -1162,6 +1165,12 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                         push_key(&events, canvas.window().id(), key)?;
                     }
                     continue;
+                } else if let (Press::Pad(pad), Some(pads)) = (press, &pads)
+                    && pads.completes_restart(pad)
+                    && !session.paused
+                    && Command::Restart.enabled(&session)
+                {
+                    pad::spend(&mut spent_pads, pad);
                 } else if act == Some(Act::Menu) {
                     action = Some(Command::Show(Page::Menu));
                 } else if act == Some(Act::Pause) {
@@ -1473,6 +1482,27 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             film.paused = true;
         }
         let freeze = !focus || menu.is_some() || session.paused || map.is_some();
+        let clicked = match &pads {
+            Some(pads) if host.controller => pads.clicked(),
+            _ => Vec::new(),
+        };
+        let ready = !freeze && Command::Restart.enabled(&session);
+        let bar = restart.update(clicked, ready, Instant::now());
+        dirty |= bar != restart_bar;
+        restart_bar = bar;
+        if bar == Some(100) {
+            match files.command(&Command::Restart, &data, &mut session) {
+                Ok(_) => {
+                    if let Some(stream) = &stream {
+                        prime_audio(stream)?;
+                    }
+                }
+                Err(e) => report(canvas.window(), &e),
+            }
+            restart_bar = None;
+            pending = Input::default();
+            flash = None;
+        }
         if freeze != stopped {
             stopped = freeze;
             pending = Input::default();
@@ -1643,8 +1673,9 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             } else {
                 // Under a menu the strip says nothing of the game's, nor
                 // beside a notice of the window's there, as in the PoP2 port.
-                session.quiet_strip =
-                    menu.is_some() || notice.as_ref().is_some_and(|notice| !notice.toast);
+                session.quiet_strip = menu.is_some()
+                    || restart_bar.is_some()
+                    || notice.as_ref().is_some_and(|notice| !notice.toast);
                 session.render(&data, &mut screen);
             }
             screen.rgb(&mut clean);
@@ -1695,11 +1726,14 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             if let Some(notice) = &notice {
                 if notice.toast {
                     menu::toast(&mut page, &notice.text);
-                } else if menu.is_none() || replay.is_some() {
+                } else if restart_bar.is_none() && (menu.is_none() || replay.is_some()) {
                     // In the strip, in the game's own words' place and
                     // colour; a menu hides it, as in the PoP2 port.
                     menu::strip_notice(&mut page, &notice.text, data.palette[0]);
                 }
+            }
+            if let Some(percent) = restart_bar {
+                menu::restart_bar(&mut page, percent, data.palette[0]);
             }
             // The D-pad writes the Hall of Fame's name and a save's alike.
             if (typing || naming) && host.controller && host.pad_name.is_some() {

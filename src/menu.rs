@@ -241,6 +241,9 @@ const STEP: u8 = 5;
 /// Hits on an open list of choices count from here.
 const CHOICE: usize = 1000;
 
+/// What is left of the bar for starting the level again.
+const RESTART_TRACK: ui::Rgb = [72; 3];
+
 const DIALOG: Rect = Rect::centred(400, 166);
 const ABOUT: Rect = Rect::centred(400, 184);
 const HALL: Rect = Rect::centred(432, 300);
@@ -1666,9 +1669,9 @@ impl GameMenu {
         }
         let host = view.host;
         for (i, &act) in self.acts().iter().enumerate() {
-            let y = SLOT_TOP + i as i32 * SLOT_ROW + 3;
+            let y = SLOT_TOP + i as i32 * SLOT_ROW + 5;
             canvas.rectangle(
-                Rect::new(BINDINGS.left + 22, y + 2, BINDINGS.left + 30, y + 10),
+                Rect::new(BINDINGS.left + 22, y, BINDINGS.left + 30, y + 8),
                 act.colour(),
                 ui::mix(act.colour(), ui::BLACK, 0.4),
             );
@@ -1764,6 +1767,16 @@ impl GameMenu {
                 Align::Centre,
                 Some(BINDINGS.width() - 40),
             );
+            let [left, right] = [Button::LeftStick, Button::RightStick]
+                .map(|b| Pad::Button(b).label(host.pad_style));
+            canvas.text(
+                &format!("Hold {left} and {right} to restart the level"),
+                middle,
+                hint_y - 40,
+                ui::MUTED,
+                Align::Centre,
+                Some(BINDINGS.width() - 40),
+            );
         }
         for (i, (rect, label)) in binding_buttons()
             .into_iter()
@@ -1771,6 +1784,22 @@ impl GameMenu {
             .enumerate()
         {
             canvas.button(rect, label, self.focus == count * 2 + i);
+        }
+    }
+}
+
+/// Both sticks held in: the bar that fills until the level starts again, in
+/// the strip under its name, as in the PoP2 port.
+pub fn restart_bar(canvas: &mut Canvas<'_>, percent: u8, colour: ui::Rgb) {
+    const LABEL: &str = "Restart level";
+    strip_text(canvas, LABEL, pop1mac::screen::HEIGHT as i32 - 4, colour);
+    let width = i32::from(canvas.title.width(LABEL));
+    let left = (pop1mac::screen::WIDTH as i32 - width) / 2;
+    let full = width * i32::from(percent) / 100;
+    for x in 0..width {
+        let colour = if x < full { colour } else { RESTART_TRACK };
+        for y in [2, 1] {
+            canvas.point(left + x, pop1mac::screen::HEIGHT as i32 - y, colour);
         }
     }
 }
@@ -1807,10 +1836,14 @@ pub fn toast(canvas: &mut Canvas<'_>, text: &str) {
 /// words, in their lettering and colour, with a shadow that keeps it clear
 /// over a scene.
 pub fn strip_notice(canvas: &mut Canvas<'_>, text: &str, colour: ui::Rgb) {
+    // As the game writes its time: QuickDraw's baseline at the strip's foot.
+    strip_text(canvas, text, pop1mac::screen::HEIGHT as i32 - 1, colour);
+}
+
+fn strip_text(canvas: &mut Canvas<'_>, text: &str, baseline: i32, colour: ui::Rgb) {
     let font = canvas.title;
     let left = (pop1mac::screen::WIDTH as i32 - i32::from(font.width(text))) / 2;
-    // As the game writes its time: QuickDraw's baseline at the strip's foot.
-    let top = pop1mac::screen::HEIGHT as i32 - 1 - i32::from(font.ascent());
+    let top = baseline - i32::from(font.ascent());
     let mut ink = Vec::new();
     font.ink(text, |x, y| ink.push((left + x, top + y)));
     for &(x, y) in &ink {
