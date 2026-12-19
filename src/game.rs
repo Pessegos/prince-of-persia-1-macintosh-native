@@ -216,6 +216,7 @@ impl Game {
         next.environment.inherit_sounds(&self.environment);
         next.extras = self.extras;
         next.returns = self.returns;
+        next.controls.hold_jump(self.controls.held_jump());
         next.set_cheats(self.cheats);
         *self = next;
     }
@@ -894,6 +895,7 @@ impl Game {
         self.flash.steps = self.flash.steps.saturating_sub(1);
         self.steps = self.steps.wrapping_add(1);
         if self.status == Status::Dead {
+            self.controls.hold_jump(input.jump);
             return self.after_death(data, input != Input::default(), audio_busy, time_up);
         }
         if self.status != Status::Playing {
@@ -1142,6 +1144,7 @@ impl Game {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::control::Jump;
     use crate::data::fixture;
 
     #[test]
@@ -1411,6 +1414,29 @@ mod tests {
         game.step(&data, key).unwrap();
         assert_eq!(game.status, Status::Playing);
         assert_eq!(game.clock, Clock::default());
+    }
+
+    #[test]
+    fn a_jump_that_starts_the_level_again_is_no_press_in_it() {
+        let data = fixture(&[102]);
+        let mut game = Game::new(&data).unwrap();
+        game.status = Status::Dead;
+        game.player.frame = 177;
+        game.player.hp = 0;
+        let jump = Input {
+            jump: Some(Jump::Forward),
+            ..Input::default()
+        };
+        for _ in 0..8 {
+            game.step_with_audio(&data, jump, true).unwrap();
+        }
+        assert_eq!(game.status, Status::Playing);
+        assert_eq!(game.controls.held_jump(), Some(Jump::Forward));
+        assert!(!game.controls.fresh(jump));
+        // Nor is one held while the player restarts from the menu.
+        game.step(&data, jump).unwrap();
+        game.retry(&data).unwrap();
+        assert!(!game.controls.fresh(jump));
     }
 
     #[test]

@@ -6,6 +6,17 @@ use crate::{
     level::{Level, Position, Tile},
 };
 
+/// A jump on one button, from the PoP2 port. The Mac only has the sideways
+/// two, as 7 and 9 on the keypad.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Jump {
+    /// The way the Prince faces, or the way an arrow points. Where Up does
+    /// something of its own, such as climbing, it is Up.
+    Forward,
+    Left,
+    Right,
+}
+
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Input {
     pub left: bool,
@@ -16,6 +27,22 @@ pub struct Input {
     /// Ctrl, which is also Shift to the Mac game. Only the free sword
     /// extra reads it on its own.
     pub draw: bool,
+    pub jump: Option<Jump>,
+}
+
+impl Input {
+    /// The Mac's own keys with those the one-button jump holds down. Its
+    /// side wins over an arrow that points the other way.
+    fn chord(mut self) -> Self {
+        if let Some(jump) = self.jump {
+            self.up = true;
+            if jump != Jump::Forward {
+                self.left = jump == Jump::Left;
+                self.right = jump == Jump::Right;
+            }
+        }
+        self
+    }
 }
 
 /// Port choices taken from the PoP2 port. The Mac game has none of them,
@@ -40,6 +67,7 @@ pub struct Extras {
     /// the running jump at the take-off or climbs once the grip allows it.
     /// The Mac needs the keys held at that moment, so a careful step queued
     /// during a brake or another step became a run when Shift was let go.
+    /// A tapped one-button jump waits in the same way, even through a turn.
     pub queued_presses: bool,
     /// An arrow pressed while the Prince stands still moves him at the next
     /// tick of the 60 Hz clock, as moves from rest start at the key press in
@@ -200,6 +228,24 @@ impl State<'_> {
     }
 }
 
+/// The column of an open exit the Prince stands at, whose stairs Up takes.
+fn exit_door(s: &State<'_>) -> Option<i16> {
+    if !s.exit_open || s.room == s.level.start.room {
+        return None;
+    }
+    [0, -1, 1]
+        .into_iter()
+        .find(|&ahead| s.relative(ahead, 0).kind == 16)
+        .map(|ahead| column(s.foot_x) + ahead * s.sign())
+}
+
+/// Whether Up takes the Prince to a ledge, in front of him or right overhead.
+fn climbable(s: &State<'_>) -> bool {
+    let above = s.relative(0, 1);
+    grabbable(above, s.relative(1, 1), s.left)
+        || s.distance() >= 6 && grabbable(s.relative(-1, 1), above, s.left)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Limit {
     Clear,
@@ -257,6 +303,13 @@ pub struct Controls {
     /// Shift was down while a left or right press waited, so that press is
     /// a careful step even if Shift is let go first.
     careful: bool,
+    /// A one-button jump waiting for a pose that can take it. An arrow that
+    /// steers the forward jump has already made it Left or Right.
+    leap: Option<Jump>,
+    /// The one-button jump held at the last step, so each press counts once.
+    jump: Option<Jump>,
+    /// That press came with this step.
+    leapt: bool,
     stepped: bool,
     sheathed_in: Option<u8>,
     catch_delay: u8,
@@ -298,6 +351,17 @@ impl Controls {
         };
     }
 
+    /// A one-button jump held from before this level or since the Prince
+    /// died, as when it starts the level again, is not a press in it.
+    pub(crate) fn hold_jump(&mut self, jump: Option<Jump>) {
+        self.jump = jump;
+        self.keys.up = self.spent_up();
+    }
+
+    pub(crate) fn held_jump(&self) -> Option<Jump> {
+        self.jump
+    }
+
     /// CODE 3, $4ab8. Catching a ledge during a fall briefly prevents
     /// climbing. Releasing Shift still lets go of the ledge immediately.
     pub(crate) fn caught(&mut self) {
@@ -309,13 +373,47 @@ impl Controls {
     fn cleared_directions(&self) -> Keys {
         Keys {
             shift: self.keys.shift,
+            up: self.spent_up(),
             ..Keys::default()
+        }
+    }
+
+    /// Up once its press is cleared. The Mac takes a key still held for a
+    /// new press, but one press of the forward jump never jumps twice.
+    fn spent_up(&self) -> Key {
+        if self.jump == Some(Jump::Forward) {
+            Key::Used
+        } else {
+            Key::Free
+        }
+    }
+
+    /// Where a new press of a one-button jump goes. An arrow held, pressed
+    /// with it or still waiting for the Prince steers the forward jump.
+    fn steer(&self, jump: Jump, input: Input) -> Jump {
+        let held = (input.left, input.right);
+        let waiting = (
+            self.keys.forward == Key::Pending,
+            self.keys.back == Key::Pending,
+        );
+        match (jump, held, waiting) {
+            (Jump::Forward, (true, false), _) => Jump::Left,
+            (Jump::Forward, (false, true), _) => Jump::Right,
+            (Jump::Forward, (false, false), (true, false)) => Jump::Left,
+            (Jump::Forward, (false, false), (false, true)) => Jump::Right,
+            _ => jump,
         }
     }
 
     /// CODE 3, $4e76. Key presses are recorded even when the opening
     /// sound keeps the Prince crouched for another frame.
-    pub(crate) fn buffer(&mut self, mut input: Input) -> Input {
+    pub(crate) fn buffer(&mut self, input: Input) -> Input {
+        self.leapt = input.jump.is_some() && input.jump != self.jump;
+        if let Some(jump) = input.jump.filter(|_| self.leapt) {
+            self.leap = Some(self.steer(jump, input));
+        }
+        self.jump = input.jump;
+        let mut input = input.chord();
         if input.left && input.right {
             input.left = false;
             input.right = false;
@@ -340,6 +438,7 @@ impl Controls {
     /// An arrow in `input` that the controls have not taken in yet. A key
     /// held since its last use is not new.
     pub(crate) fn fresh(&self, input: Input) -> bool {
+        let input = input.chord();
         let sideways = !(input.left && input.right);
         let vertical = !(input.up && input.down);
         [
@@ -389,6 +488,26 @@ impl Controls {
         if self.draw == Key::Pending && (s.sword || !standing) {
             self.draw = Key::Used;
         }
+        // The Mac needs a key held until the Prince can use it, and its
+        // sideways jumps are no more than the two keys at once.
+        let kept = match held.jump {
+            None => s.extras.queued_presses && s.action != 5,
+            Some(Jump::Forward) => true,
+            Some(Jump::Left | Jump::Right) => s.extras.queued_presses,
+        };
+        if !kept {
+            self.leap = None;
+        }
+        // In a run, in the air, on a ledge and with the sword out, the
+        // one-button jump is just Up. A press that comes as the run ends
+        // waits for the end of the brake.
+        let braking = self.leapt && matches!(s.frame, 7 | 11) && !held.left && !held.right;
+        if s.sword
+            || s.action == 4
+            || (matches!(s.frame, 4..=14 | 34..=44 | 87..=99 | 135..=148) && !braking)
+        {
+            self.leap = None;
+        }
         if matches!(s.action, 4 | 5) {
             self.keys = self.cleared_directions();
             return None;
@@ -407,11 +526,13 @@ impl Controls {
         }
         match s.frame {
             15 | 50..=52 => self.standing(s, held),
-            48 if held.left && !held.shift && !held.up => Some(43),
+            48 if held.left && !held.shift && !held.up && self.leap.is_none() => Some(43),
             // The extra leaves Up pending at poses 2 and 3, for running().
             0..=3 if held.left && held.up && !(s.extras.early_run_jump && s.frame >= 2) => {
                 self.jump()
             }
+            // The arrow was let go before the one-button jump.
+            0..=3 if !held.left && self.leaps_ahead(s) => self.jump(),
             67..=69 if held.left || self.keys.forward == Key::Pending => self.jump(),
             4..=14 => self.running(s, held),
             // Landing from a running jump. The extra waits for a tapped Up
@@ -448,6 +569,7 @@ impl Controls {
             && self.keys.shift == Key::Pending
             && let Some(seq) = self.collect(s)
         {
+            self.leap = None;
             return Some(seq);
         }
         if self.opponent.is_none() && held.shift {
@@ -492,6 +614,19 @@ impl Controls {
             self.sheathed_in = None;
             return Some(55);
         }
+        if let Some(leap) = self.leap {
+            // As on the Mac, only Up pressed with an arrow passes the stairs.
+            let ahead = leap == Jump::Forward;
+            if (exit_door(s).is_some() && (ahead || !self.leapt)) || (ahead && climbable(s)) {
+                self.leap = None;
+                self.keys.up = Key::Pending;
+            } else if self.leaps_ahead(s) {
+                return self.jump();
+            } else {
+                // The jump follows once he has turned.
+                return Some(self.turn(s));
+            }
+        }
         let queued = s.extras.queued_presses;
         let careful = held.shift || (queued && self.careful);
         if self.keys.forward == Key::Pending && !careful {
@@ -504,15 +639,10 @@ impl Controls {
             return Some(self.turn(s));
         }
         if self.keys.up == Key::Pending {
-            if s.exit_open && s.room != s.level.start.room {
-                for ahead in [0, -1, 1] {
-                    if s.relative(ahead, 0).kind == 16 {
-                        let col = column(s.foot_x) + ahead * s.sign();
-                        self.offset_x = 68 + 14 * col - s.x;
-                        self.face_left = true;
-                        return Some(70);
-                    }
-                }
+            if let Some(col) = exit_door(s) {
+                self.offset_x = 68 + 14 * col - s.x;
+                self.face_left = true;
+                return Some(70);
             }
             if held.left {
                 return self.jump();
@@ -573,7 +703,17 @@ impl Controls {
         39
     }
 
+    /// A one-button jump waits for the side the Prince already faces.
+    fn leaps_ahead(&self, s: &State<'_>) -> bool {
+        self.leap.is_some_and(|jump| match jump {
+            Jump::Forward => true,
+            Jump::Left => s.left,
+            Jump::Right => !s.left,
+        })
+    }
+
     fn jump(&mut self) -> Option<u8> {
+        self.leap = None;
         self.keys.forward = Key::Used;
         self.keys.up = Key::Used;
         Some(3)
@@ -842,6 +982,7 @@ mod tests {
         down: false,
         shift: false,
         draw: false,
+        jump: None,
     };
     const DIAGONAL: Input = Input { up: true, ..RIGHT };
     const CAREFUL: Input = Input {
@@ -1587,6 +1728,209 @@ mod tests {
         assert_eq!(controls.decide(&state, shift), None);
         assert_eq!(controls.decide(&state, Input::default()), None);
         assert_eq!(controls.decide(&state, shift), Some(75));
+    }
+
+    fn button(jump: Jump) -> Input {
+        Input {
+            jump: Some(jump),
+            ..Input::default()
+        }
+    }
+
+    /// What the Prince does as the poses go by, with `input` at the first.
+    fn after(state: &mut State<'_>, input: Input, poses: &[(u8, bool)]) -> Vec<Option<u8>> {
+        let mut controls = Controls::default();
+        poses
+            .iter()
+            .enumerate()
+            .map(|(i, &(frame, left))| {
+                (state.frame, state.left) = (frame, left);
+                controls.decide(state, if i == 0 { input } else { Input::default() })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn one_button_jumps_ahead_or_the_way_an_arrow_points() {
+        let level = level(&[]);
+        for left in [false, true] {
+            let state = State {
+                left,
+                ..standing(&level)
+            };
+            let decide = |input| Controls::default().decide(&state, input);
+            assert_eq!(decide(button(Jump::Forward)), Some(3));
+            // The sideways ones turn him first if they must.
+            let turns = |turn: bool| Some(if turn { 5 } else { 3 });
+            assert_eq!(decide(button(Jump::Left)), turns(!left));
+            assert_eq!(decide(button(Jump::Right)), turns(left));
+            let steered = Input { up: false, ..RIGHT };
+            let steered = Input {
+                jump: Some(Jump::Forward),
+                ..steered
+            };
+            assert_eq!(decide(steered), turns(left));
+            // Shift, held to catch a ledge, does not make it a careful step.
+            let grabbing = Input {
+                shift: true,
+                ..button(Jump::Forward)
+            };
+            assert_eq!(decide(grabbing), Some(3));
+        }
+    }
+
+    #[test]
+    fn a_tapped_jump_waits_for_the_turn_and_the_brake() {
+        let level = level(&[]);
+        let mut state = State {
+            extras: Extras::ALL,
+            ..standing(&level)
+        };
+        let turn = [(15, false), (45, true), (48, true), (50, true), (16, true)];
+        let jumps = [Some(5), None, None, Some(3), None];
+        let left = Input {
+            left: true,
+            ..button(Jump::Forward)
+        };
+        assert_eq!(after(&mut state, button(Jump::Left), &turn), jumps);
+        assert_eq!(after(&mut state, left, &turn), jumps);
+        let brake = [(54, false), (49, false), (50, false), (16, false)];
+        let jumps = [None, None, Some(3), None];
+        assert_eq!(after(&mut state, button(Jump::Forward), &brake), jumps);
+        // The press that comes as the run ends is not lost.
+        let end = [(7, false), (53, false), (50, false)];
+        let jumps = [Some(13), None, Some(3)];
+        assert_eq!(after(&mut state, button(Jump::Forward), &end), jumps);
+        // On the Mac a tap on the keypad only turns him.
+        state.extras = Extras::default();
+        let turned = [Some(5), None, None, None, None];
+        assert_eq!(after(&mut state, button(Jump::Left), &turn), turned);
+    }
+
+    #[test]
+    fn a_tap_before_the_jump_still_steers_it() {
+        let level = level(&[]);
+        let mut state = State {
+            extras: Extras::ALL,
+            frame: 54,
+            ..standing(&level)
+        };
+        let mut controls = Controls::default();
+        let left = Input {
+            left: true,
+            ..Input::default()
+        };
+        assert_eq!(controls.decide(&state, left), None);
+        assert_eq!(controls.decide(&state, Input::default()), None);
+        assert_eq!(controls.decide(&state, button(Jump::Forward)), None);
+        state.frame = 50;
+        assert_eq!(controls.decide(&state, Input::default()), Some(5));
+    }
+
+    #[test]
+    fn the_forward_jump_is_up_where_up_does_something_of_its_own() {
+        let ledge = level(&[(1, 1)]);
+        let mut state = standing(&ledge);
+        let forward = button(Jump::Forward);
+        assert_eq!(Controls::default().decide(&state, forward), Some(24));
+        // An arrow asks for the jump even there.
+        let steered = Input {
+            jump: Some(Jump::Forward),
+            ..RIGHT
+        };
+        assert_eq!(Controls::default().decide(&state, steered), Some(3));
+        assert_eq!(
+            Controls::default().decide(&state, button(Jump::Right)),
+            Some(3)
+        );
+        // Hanging it climbs, and with the sword drawn it parries.
+        state.frame = 91;
+        state.action = 2;
+        assert_eq!(Controls::default().decide(&state, forward), Some(10));
+        let up = Input {
+            up: true,
+            ..Input::default()
+        };
+        state.sword = true;
+        state.action = 1;
+        for frame in [150, 157, 158, 171] {
+            state.frame = frame;
+            let fight = |input| {
+                let mut controls = Controls {
+                    opponent: Some(Opponent {
+                        distance: 22,
+                        frame: 153,
+                    }),
+                    ..Controls::default()
+                };
+                controls.decide(&state, input)
+            };
+            assert_eq!(fight(forward), fight(up), "{frame}");
+        }
+        // The stairs of an open exit come first too.
+        let door = level(&[(40, 16), (41, 1)]);
+        let state = State {
+            room: 2,
+            exit_open: true,
+            ..standing(&door)
+        };
+        assert_eq!(Controls::default().decide(&state, forward), Some(70));
+        assert_eq!(Controls::default().decide(&state, steered), Some(3));
+    }
+
+    #[test]
+    fn one_press_of_the_forward_jump_jumps_once() {
+        let level = level(&[]);
+        let mut state = State {
+            extras: Extras::ALL,
+            ..standing(&level)
+        };
+        let forward = button(Jump::Forward);
+        let mut controls = Controls::default();
+        assert!(controls.fresh(forward));
+        assert_eq!(controls.decide(&state, forward), Some(3));
+        assert!(!controls.fresh(forward));
+        // Held through the flight, the landing and a later turn.
+        for frame in [16, 33, 15, 15] {
+            state.frame = frame;
+            assert_eq!(controls.decide(&state, forward), None, "{frame}");
+        }
+        let left = Input {
+            left: true,
+            ..forward
+        };
+        assert_eq!(controls.decide(&state, left), Some(5));
+        (state.frame, state.left) = (50, true);
+        assert_eq!(controls.decide(&state, forward), None);
+        assert_eq!(controls.decide(&state, Input::default()), None);
+        assert_eq!(controls.decide(&state, forward), Some(3));
+    }
+
+    #[test]
+    fn a_one_button_jump_does_not_outlast_a_run_or_a_fall() {
+        let level = level(&[]);
+        let mut state = State {
+            extras: Extras::ALL,
+            ..standing(&level)
+        };
+        let forward = button(Jump::Forward);
+        // Let go with the arrow, a jump that found no take-off goes too.
+        let run = [(5, false), (7, false), (53, false), (50, false)];
+        let stops = [None, Some(13), None, None];
+        assert_eq!(after(&mut state, forward, &run), stops);
+        state.action = 4;
+        assert_eq!(after(&mut state, forward, &[(106, false)]), [None]);
+        let mut controls = Controls::default();
+        assert_eq!(controls.decide(&state, forward), None);
+        state.action = 0;
+        state.frame = 15;
+        assert_eq!(controls.decide(&state, forward), None);
+        // Nor does one held since before the level began.
+        let mut controls = Controls::default();
+        controls.hold_jump(Some(Jump::Forward));
+        assert_eq!(controls.decide(&state, forward), None);
+        controls.decide(&state, Input::default());
+        assert_eq!(controls.decide(&state, forward), Some(3));
     }
 
     #[test]

@@ -246,9 +246,9 @@ const ABOUT: Rect = Rect::centred(400, 184);
 const HALL: Rect = Rect::centred(432, 300);
 const HALL_TOP: i32 = HALL.top + 82;
 const HALL_ROW: i32 = 28;
-const BINDINGS: Rect = Rect::centred(560, 360);
-const SLOT_TOP: i32 = BINDINGS.top + 66;
-const SLOT_ROW: i32 = 24;
+const BINDINGS: Rect = Rect::centred(560, 376);
+const SLOT_TOP: i32 = BINDINGS.top + 58;
+const SLOT_ROW: i32 = 20;
 
 fn dialog_buttons(rect: Rect) -> [Rect; 2] {
     let (top, bottom) = (rect.top + 120, rect.top + 150);
@@ -267,7 +267,7 @@ fn single_button(rect: Rect, top: i32) -> Rect {
 fn slot_rect(index: usize, slot: usize) -> Rect {
     let left = BINDINGS.left + 250 + slot as i32 * 150;
     let top = SLOT_TOP + index as i32 * SLOT_ROW;
-    Rect::new(left, top, left + 140, top + SLOT_ROW - 4)
+    Rect::new(left, top, left + 140, top + SLOT_ROW - 2)
 }
 
 fn binding_buttons() -> [Rect; 2] {
@@ -1641,11 +1641,11 @@ impl GameMenu {
         canvas.heading(
             self.title(),
             middle,
-            BINDINGS.top + 14,
+            BINDINGS.top + 12,
             ui::ACCENT,
             Align::Centre,
         );
-        let header = BINDINGS.top + 44;
+        let header = BINDINGS.top + 38;
         canvas.text(
             "Action",
             BINDINGS.left + 40,
@@ -1666,7 +1666,7 @@ impl GameMenu {
         }
         let host = view.host;
         for (i, &act) in self.acts().iter().enumerate() {
-            let y = SLOT_TOP + i as i32 * SLOT_ROW + 4;
+            let y = SLOT_TOP + i as i32 * SLOT_ROW + 3;
             canvas.rectangle(
                 Rect::new(BINDINGS.left + 22, y + 2, BINDINGS.left + 30, y + 10),
                 act.colour(),
@@ -1734,7 +1734,7 @@ impl GameMenu {
             }
         }
         let count = self.acts().len();
-        let hint_y = BINDINGS.bottom - 72;
+        let hint_y = BINDINGS.bottom - 68;
         let hint = if self.listening {
             "Esc: cancel".to_string()
         } else if !self.note.is_empty() {
@@ -1759,7 +1759,7 @@ impl GameMenu {
             canvas.text(
                 &name,
                 middle,
-                hint_y - 22,
+                hint_y - 20,
                 ui::MUTED,
                 Align::Centre,
                 Some(BINDINGS.width() - 40),
@@ -1998,12 +1998,13 @@ mod tests {
         menu.page = Page::Keys;
         menu.focus = 0;
         let mut host = Host::default();
+        let defaults = ACTS.len() * 2;
         menu.binding_key(Keycode::Right, &mut host);
         assert_eq!(menu.focus, 1);
         menu.binding_key(Keycode::Up, &mut host);
-        assert_eq!(menu.focus, 19);
+        assert_eq!(menu.focus, defaults + 1);
         menu.binding_key(Keycode::Left, &mut host);
-        assert_eq!(menu.focus, 18);
+        assert_eq!(menu.focus, defaults);
         menu.binding_key(Keycode::Down, &mut host);
         assert_eq!(menu.focus, 0);
         menu.binding_key(Keycode::Return, &mut host);
@@ -2013,7 +2014,7 @@ mod tests {
         assert!(!menu.listening);
         assert_eq!(menu.binding_key(Keycode::Delete, &mut host), Some(Bindings));
         assert_eq!(host.keys.action(Scancode::A), None);
-        menu.focus = 18;
+        menu.focus = defaults;
         assert_eq!(menu.binding_key(Keycode::Return, &mut host), Some(Bindings));
         assert_eq!(host.keys, Keys::default());
     }

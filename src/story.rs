@@ -614,7 +614,7 @@ fn script_input(script: &[u8], tick: u16, left: bool) -> Input {
         up: matches!(action, 3 | 5),
         down: action == 4,
         shift: action == 6,
-        draw: false,
+        ..Input::default()
     }
 }
 #[cfg(test)]

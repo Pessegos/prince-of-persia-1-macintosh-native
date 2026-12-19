@@ -2,7 +2,10 @@
 //! in the PoP2 port. The game still receives the Mac's own keys: a chosen
 //! key only stands for one of them, so remapping never changes how an
 //! action behaves.
-use pop1mac::{control::Input, preferences::Preferences};
+use pop1mac::{
+    control::{Input, Jump},
+    preferences::Preferences,
+};
 use sdl3::{
     gamepad::{Button, GamepadType},
     keyboard::Scancode,
@@ -19,13 +22,21 @@ pub enum Act {
     Time,
     Pause,
     Menu,
+    // Last, so that a key an older file gave to another action stays there.
+    JumpForward,
+    JumpLeft,
+    JumpRight,
 }
 
-pub const ACTS: [Act; 9] = [
+/// Every action, in the order the pages list them.
+pub const ACTS: [Act; 12] = [
     Act::Left,
     Act::Right,
     Act::Up,
     Act::Down,
+    Act::JumpForward,
+    Act::JumpLeft,
+    Act::JumpRight,
     Act::Grab,
     Act::Sword,
     Act::Time,
@@ -35,9 +46,12 @@ pub const ACTS: [Act; 9] = [
 
 /// The actions a controller button can take: the D-pad and the left stick
 /// always move.
-pub const PAD_ACTS: [Act; 7] = [
+pub const PAD_ACTS: [Act; 10] = [
     Act::Up,
     Act::Down,
+    Act::JumpForward,
+    Act::JumpLeft,
+    Act::JumpRight,
     Act::Grab,
     Act::Sword,
     Act::Time,
@@ -57,6 +71,9 @@ impl Act {
             Act::Time => "Show time left",
             Act::Pause => "Pause",
             Act::Menu => "Game menu",
+            Act::JumpForward => "Jump forward",
+            Act::JumpLeft => "Jump left",
+            Act::JumpRight => "Jump right",
         }
     }
 
@@ -71,6 +88,9 @@ impl Act {
             Act::Time => "time",
             Act::Pause => "pause",
             Act::Menu => "menu",
+            Act::JumpForward => "jump forward",
+            Act::JumpLeft => "jump left",
+            Act::JumpRight => "jump right",
         }
     }
 
@@ -78,7 +98,9 @@ impl Act {
     pub fn colour(self) -> [u8; 3] {
         match self {
             Act::Left | Act::Right => [86, 182, 190],
-            Act::Up => [52, 170, 88],
+            Act::Up | Act::JumpForward => [52, 170, 88],
+            Act::JumpLeft => [75, 186, 139],
+            Act::JumpRight => [176, 199, 81],
             Act::Down => [218, 50, 50],
             Act::Grab => [232, 128, 46],
             Act::Sword => [48, 108, 196],
@@ -102,6 +124,9 @@ impl Act {
                 input.draw = true;
             }
             Act::Time | Act::Pause | Act::Menu => (),
+            Act::JumpForward => input.jump = Some(Jump::Forward),
+            Act::JumpLeft => input.jump = Some(Jump::Left),
+            Act::JumpRight => input.jump = Some(Jump::Right),
         }
     }
 }
@@ -186,13 +211,13 @@ pub fn key_name(code: Scancode) -> String {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Keys {
-    slots: [[Option<Scancode>; 2]; 9],
+    slots: [[Option<Scancode>; 2]; ACTS.len()],
 }
 
 impl Default for Keys {
     fn default() -> Self {
         use Scancode::*;
-        let mut slots = [[None; 2]; 9];
+        let mut slots = [[None; 2]; ACTS.len()];
         for (act, code) in [
             (Act::Left, Left),
             (Act::Right, Right),
@@ -203,6 +228,8 @@ impl Default for Keys {
             (Act::Time, Space),
             (Act::Pause, Escape),
             (Act::Menu, F1),
+            (Act::JumpLeft, Kp7),
+            (Act::JumpRight, Kp9),
         ] {
             slots[act as usize][0] = Some(code);
         }
@@ -455,7 +482,7 @@ impl Pad {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Buttons {
-    slots: [[Option<Pad>; 2]; 9],
+    slots: [[Option<Pad>; 2]; ACTS.len()],
 }
 
 impl Default for Buttons {
@@ -463,7 +490,7 @@ impl Default for Buttons {
     /// trigger grab, X strikes, Y shows the time, View pauses and Menu
     /// opens the game menu.
     fn default() -> Self {
-        let mut slots = [[None; 2]; 9];
+        let mut slots = [[None; 2]; ACTS.len()];
         slots[Act::Up as usize] = [Some(Pad::Button(Button::South)), None];
         slots[Act::Down as usize] = [Some(Pad::Button(Button::East)), None];
         slots[Act::Grab as usize] = [
@@ -615,6 +642,26 @@ mod tests {
         let read = Preferences::parse(&text);
         assert_eq!(Keys::read(&read), keys);
         assert_eq!(Buttons::read(&read), buttons);
+    }
+
+    #[test]
+    fn the_jumps_join_an_older_file_without_taking_its_keys() {
+        let old = "key grab = Left Shift, Keypad 7\nbutton up = a\n";
+        let prefs = Preferences::parse(old);
+        let keys = Keys::read(&prefs);
+        assert_eq!(keys.action(Scancode::Kp7), Some(Act::Grab));
+        assert_eq!(keys.get(Act::JumpLeft, 0), None);
+        assert_eq!(keys.action(Scancode::Kp9), Some(Act::JumpRight));
+        // A stays the Mac's Up until the player gives it the forward jump.
+        let mut buttons = Buttons::read(&prefs);
+        assert_eq!(buttons.action(Pad::Button(Button::South)), Some(Act::Up));
+        assert!(buttons.set(Act::JumpForward, 0, Pad::Button(Button::South)));
+        assert_eq!(buttons.get(Act::Up, 0), None);
+        let mut prefs = Preferences::default();
+        buttons.write(&mut prefs);
+        let text = prefs.text();
+        assert!(text.contains("button jump forward = a\n"), "{text}");
+        assert_eq!(Buttons::read(&Preferences::parse(&text)), buttons);
     }
 
     #[test]

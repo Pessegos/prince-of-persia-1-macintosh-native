@@ -361,6 +361,8 @@ impl Pads {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bindings::Act;
+    use pop1mac::control::Jump;
 
     #[test]
     fn menu_buttons_choose_go_back_and_close_the_menu() {
@@ -394,6 +396,11 @@ mod tests {
         );
         latch(Pad::Button(Button::West), &buttons, &mut input);
         assert!(input.draw);
+        let mut buttons = buttons;
+        assert!(buttons.set(Act::JumpForward, 0, Pad::Button(Button::South)));
+        let mut input = Input::default();
+        latch(Pad::Button(Button::South), &buttons, &mut input);
+        assert!(input.jump == Some(Jump::Forward) && !input.up);
     }
 
     #[test]

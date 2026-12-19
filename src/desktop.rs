@@ -1,7 +1,7 @@
 //! Window, keyboard and audio device. The game itself has no SDL dependencies.
 use pop1mac::{
     assets::{self, Assets},
-    control::Input,
+    control::{Input, Jump},
     data::GameData,
     game::Status,
     mixer::RATE,
@@ -284,8 +284,9 @@ fn ordinary_key(code: Scancode) -> bool {
 
 /// Whether a press in play ends a pause, as in the PoP2 port: Some(true)
 /// for a direction, which goes on into the game, Some(false) for another
-/// ordinary key. Grab and Sword wait for the game, as Shift and Ctrl do
-/// there, and a key with Alt or Command held belongs to the port.
+/// ordinary key and for the forward jump, which could take the Prince over
+/// an edge. Grab and Sword wait for the game, as Shift and Ctrl do there,
+/// and a key with Alt or Command held belongs to the port.
 fn resumes(press: Press, keys: &Keys, buttons: &Buttons) -> Option<bool> {
     if let Press::Key(_, keymod) = press
         && (alt(keymod) || keymod.intersects(Mod::LGUIMOD | Mod::RGUIMOD))
@@ -296,6 +297,9 @@ fn resumes(press: Press, keys: &Keys, buttons: &Buttons) -> Option<bool> {
     press.latch(&mut held, keys, buttons);
     if held.left || held.right || held.up || held.down {
         return Some(true);
+    }
+    if let Some(jump) = held.jump {
+        return Some(jump != Jump::Forward);
     }
     match press {
         Press::Key(code, _) if held == Input::default() => ordinary_key(code).then_some(false),
@@ -1194,6 +1198,9 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                                 spent_pads.retain(|&spent| spent != pad);
                             }
                             carried = Some(press);
+                        } else if let Press::Key(code, _) = press {
+                            // It only ended the pause, as a button does.
+                            pad::spend(&mut spent_keys, code);
                         }
                     }
                 } else if session.game.status == Status::Dead {
@@ -1856,14 +1863,6 @@ fn latch(input: &mut Input, key: Scancode, bound: &Keys) {
         Kp3 | Kp6 => input.right = true,
         Kp8 => input.up = true,
         Kp2 | Kp5 => input.down = true,
-        Kp7 => {
-            input.up = true;
-            input.left = true;
-        }
-        Kp9 => {
-            input.up = true;
-            input.right = true;
-        }
         Kp0 => input.shift = true,
         _ => (),
     }
@@ -2114,6 +2113,9 @@ mod tests {
         assert_eq!(resume(Left, Mod::NOMOD, &keys), Some(false));
         assert_eq!(resume(G, Mod::NOMOD, &keys), None);
         assert_eq!(resume(LShift, Mod::NOMOD, &keys), None);
+        // The forward jump only resumes, as it may face an edge.
+        assert!(keys.set(Act::JumpForward, 0, J));
+        assert_eq!(resume(J, Mod::NOMOD, &keys), Some(false));
         // The D-pad, the stick (as its direction) and A or B go on; grab,
         // strike and buttons of no action wait.
         let keys = Keys::default();
@@ -2132,6 +2134,12 @@ mod tests {
             assert_eq!(pad(Pad::Button(button)), None, "{button:?}");
         }
         assert_eq!(pad(Pad::RightTrigger), None);
+        let mut buttons = Buttons::default();
+        assert!(buttons.set(Act::JumpForward, 0, Pad::Button(Button::South)));
+        assert!(buttons.set(Act::JumpLeft, 0, Pad::LeftTrigger));
+        let pad = |pad| resumes(Press::Pad(pad), &keys, &buttons);
+        assert_eq!(pad(Pad::Button(Button::South)), Some(false));
+        assert_eq!(pad(Pad::LeftTrigger), Some(true));
     }
 
     #[test]
@@ -2145,7 +2153,7 @@ mod tests {
     }
 
     #[test]
-    fn diagonals_latch_both_axes_and_keypad_zero_grabs() {
+    fn the_keypads_diagonals_jump_and_its_zero_grabs() {
         let bound = Keys::default();
         let mut keys = Input::default();
         latch(&mut keys, Scancode::Kp7, &bound);
@@ -2153,14 +2161,21 @@ mod tests {
         assert_eq!(
             keys,
             Input {
-                left: true,
-                up: true,
+                jump: Some(Jump::Left),
                 shift: true,
                 ..Input::default()
             }
         );
         latch(&mut keys, Scancode::Kp9, &bound);
-        assert!(keys.left && keys.right && keys.up);
+        assert_eq!(keys.jump, Some(Jump::Right));
+        // Their keys can change like any other, and then they jump no more.
+        let mut bound = bound;
+        assert!(bound.set(Act::JumpLeft, 0, Scancode::U));
+        let mut keys = Input::default();
+        latch(&mut keys, Scancode::Kp7, &bound);
+        assert_eq!(keys, Input::default());
+        latch(&mut keys, Scancode::U, &bound);
+        assert_eq!(keys.jump, Some(Jump::Left));
     }
 
     #[test]
