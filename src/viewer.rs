@@ -1,6 +1,7 @@
 //! The Cutscene Viewer, as in the PoP2 port: a card for each of the game's
 //! scenes, closed until a game shows it, and a replay of any open one over
-//! the frozen game, which it leaves exactly as it was.
+//! the frozen game, which it leaves exactly as it was. F3's own viewer has
+//! every chapter open, whatever the player has seen, and notes nothing.
 use crate::{
     menu::Command,
     ui::{self, Align, Answers, Canvas, Photo, Rect, Rgb, Target},
@@ -105,6 +106,8 @@ pub struct Viewer {
     /// The reveal was heard.
     heard: bool,
     back: &'static str,
+    /// F3's viewer.
+    developer: bool,
     /// How much wider than the classic page it was last drawn.
     spread: Cell<i32>,
 }
@@ -140,10 +143,7 @@ pub fn open(
     dir: &Path,
     back_to_menu: bool,
 ) -> Result<Viewer, String> {
-    let covers = match made {
-        Some(covers) => covers,
-        None => made.insert(covers(data)?),
-    };
+    let covers = ready(data, made)?;
     let (seen, shown) = (kept(prefs, SEEN), kept(prefs, SHOWN));
     let page = Viewer::new(covers, seen, seen.without(shown), back_to_menu);
     if seen != shown {
@@ -151,6 +151,19 @@ pub fn open(
         prefs.write(dir)?;
     }
     Ok(page)
+}
+
+/// F3's page: every chapter is open, and Preferences.txt stays as it is.
+pub fn open_for_tools(data: &GameData, made: &mut Option<Vec<Photo>>) -> Result<Viewer, String> {
+    Ok(Viewer::for_tools(ready(data, made)?))
+}
+
+/// The covers, made if they are not yet.
+fn ready<'a>(data: &GameData, made: &'a mut Option<Vec<Photo>>) -> Result<&'a [Photo], String> {
+    Ok(match made {
+        Some(covers) => covers,
+        None => made.insert(covers(data)?),
+    })
 }
 
 /// The covers of every chapter, made once from the player's own files.
@@ -225,41 +238,76 @@ impl Viewer {
         let opening: Vec<usize> = (0..cards.len())
             .filter(|&i| new.contains(cards[i].chapter))
             .collect();
-        let now = Instant::now();
-        let selected = opening.first().copied().unwrap_or(0);
-        let reveal = (!opening.is_empty()).then(|| Reveal {
-            started: now,
-            cards: opening
-                .into_iter()
-                .map(|i| {
-                    let cover = &cards[i].cover;
-                    let stages = REVEAL_COLUMNS
-                        .iter()
-                        .enumerate()
-                        .map(|(stage, &columns)| {
-                            let depth = VEIL_DEPTH * (1.0 - (stage + 1) as f32 / STAGES as f32);
-                            blocks(cover, columns, depth)
-                        })
-                        .collect();
-                    let glints = (0..(SWEEP * RATE).ceil() as usize)
-                        .map(|frame| shine(cover, frame as f32 / RATE))
-                        .collect();
-                    (i, stages, glints)
-                })
-                .collect(),
-        });
-        Self {
+        let mut page = Self {
             frames: vec![i32::MIN; cards.len()],
             heard: false,
             cards,
-            selected,
+            selected: Self::furthest(seen),
             on_back: false,
             hover: None,
-            reveal,
-            now,
+            reveal: None,
+            now: Instant::now(),
             back: if back_to_menu { "Back" } else { "Close" },
+            developer: false,
             spread: Cell::new(0),
+        };
+        page.reveal(&opening);
+        page
+    }
+
+    /// F3's page: every chapter open, the first one chosen, and Back to
+    /// the tools.
+    pub fn for_tools(covers: &[Photo]) -> Self {
+        Self {
+            selected: 0,
+            developer: true,
+            ..Self::new(covers, Chapters::EVERY, Chapters::default(), true)
         }
+    }
+
+    pub fn developer(&self) -> bool {
+        self.developer
+    }
+
+    /// The card the page opens on, as in the PoP2 port: the furthest the
+    /// story went. Running out of time is no part of it.
+    fn furthest(seen: Chapters) -> usize {
+        ALL.iter()
+            .rposition(|&c| c != Chapter::TimeRunsOut && seen.contains(c))
+            .unwrap_or(0)
+    }
+
+    /// Open these cards before the player's eyes, the first one chosen.
+    fn reveal(&mut self, opening: &[usize]) {
+        let Some(&first) = opening.first() else {
+            return;
+        };
+        self.selected = first;
+        self.now = Instant::now();
+        self.heard = false;
+        self.frames.fill(i32::MIN);
+        let cards = opening
+            .iter()
+            .map(|&i| {
+                let cover = &self.cards[i].cover;
+                let stages = REVEAL_COLUMNS
+                    .iter()
+                    .enumerate()
+                    .map(|(stage, &columns)| {
+                        let depth = VEIL_DEPTH * (1.0 - (stage + 1) as f32 / STAGES as f32);
+                        blocks(cover, columns, depth)
+                    })
+                    .collect();
+                let glints = (0..(SWEEP * RATE).ceil() as usize)
+                    .map(|frame| shine(cover, frame as f32 / RATE))
+                    .collect();
+                (i, stages, glints)
+            })
+            .collect();
+        self.reveal = Some(Reveal {
+            started: self.now,
+            cards,
+        });
     }
 
     /// Cards across: as many as the page has room for, as the PoP2 port's
@@ -355,6 +403,11 @@ impl Viewer {
                 };
             }
             Keycode::Tab => self.on_back = !self.on_back,
+            // The chosen chapter opens once more, sound and all.
+            Keycode::R if self.developer => {
+                self.on_back = false;
+                self.reveal(&[self.selected]);
+            }
             _ if self.on_back => {
                 if matches!(key, Keycode::Down | Keycode::Left) {
                     self.on_back = false;
@@ -440,7 +493,12 @@ impl Viewer {
             PANEL.right + self.spread.get(),
             PANEL.bottom,
         ));
-        canvas.heading("Cutscene Viewer", 36, 20, ui::ACCENT, Align::Left);
+        let title = if self.developer {
+            "Cutscene Viewer - Dev Tools"
+        } else {
+            "Cutscene Viewer"
+        };
+        canvas.heading(title, 36, 20, ui::ACCENT, Align::Left);
         canvas.small_button(self.back_rect(), self.back, self.on_back, true);
         for (index, card) in self.cards.iter().enumerate() {
             self.render_card(canvas, index, card);
@@ -672,6 +730,7 @@ mod tests {
     #[test]
     fn open_chapters_play_and_closed_ones_only_take_the_selection() {
         let mut viewer = page("title, ultimatum", "");
+        viewer.key(Keycode::Home);
         assert!(matches!(
             viewer.key(Keycode::Return),
             Reply::Command(Command::Play(Chapter::Title))
@@ -763,6 +822,47 @@ mod tests {
             viewer.key(Keycode::Return),
             Reply::Command(Command::Play(Chapter::Hourglass))
         ));
+    }
+
+    #[test]
+    fn it_opens_on_the_furthest_chapter_of_the_story() {
+        assert_eq!(page("", "").selected, 0);
+        assert_eq!(page("title, ultimatum, level 2", "").selected, 2);
+        assert_eq!(page("title, ultimatum, time up", "").selected, 1);
+        assert_eq!(page("title, ultimatum, victory", "").selected, 9);
+        // A chapter that just opened is chosen before any other.
+        assert_eq!(page("title, ultimatum, level 2", "ultimatum").selected, 1);
+    }
+
+    #[test]
+    fn the_tools_viewer_has_every_chapter_open_and_r_opens_one_again() {
+        let covers = vec![Photo::new(32, 18, vec![200; 32 * 18 * 3]); ALL.len()];
+        let mut viewer = Viewer::for_tools(&covers);
+        assert!(viewer.developer() && !viewer.moving());
+        assert_eq!((viewer.selected, viewer.back), (0, "Back"));
+        for chapter in ALL {
+            viewer.selected = chapter as usize;
+            assert!(matches!(
+                viewer.key(Keycode::Return),
+                Reply::Command(Command::Play(played)) if played == chapter
+            ));
+        }
+        viewer.selected = 4;
+        for _ in 0..2 {
+            viewer.key(Keycode::R);
+            assert!(viewer.moving() && viewer.selected == 4);
+            let start = viewer.reveal.as_ref().unwrap().started;
+            viewer.animate(start + Duration::from_secs_f32(DELAY + 1.5 / RATE));
+            assert_eq!(viewer.frames[4], 1);
+            assert!(viewer.opens());
+            let whole = DELAY + (STAGES as f32 + GLOW * RATE + 1.0) / RATE;
+            viewer.animate(start + Duration::from_secs_f32(whole));
+            assert!(!viewer.moving());
+        }
+        // The player's own viewer has no such key.
+        let mut viewer = page("title", "");
+        viewer.key(Keycode::R);
+        assert!(!viewer.developer() && !viewer.moving());
     }
 
     #[test]

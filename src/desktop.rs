@@ -1468,6 +1468,13 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                             Outcome::Continue
                         })
                     }
+                    Command::DevCutscenes => {
+                        viewer::open_for_tools(&data, &mut covers).map(|page| {
+                            menu.get_or_insert_with(|| GameMenu::new(Page::Tools))
+                                .show_viewer(page);
+                            Outcome::Continue
+                        })
+                    }
                     Command::Play(chapter) => {
                         let (sounds, music) = (session.sounds, session.music);
                         replay = Some(Replay::new(chapter, session.speed(), sounds, music));

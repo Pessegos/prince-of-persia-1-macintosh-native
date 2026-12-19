@@ -108,6 +108,8 @@ pub enum Command {
     Arrange(Vec<String>),
     /// Open the Cutscene Viewer.
     Cutscenes,
+    /// Open F3's Cutscene Viewer, with every chapter open.
+    DevCutscenes,
     /// Replay a chapter over the frozen game.
     Play(Chapter),
 }
@@ -120,7 +122,7 @@ impl Command {
         let playing = session.mode == Mode::Playing && !trial;
         match self {
             // The trial's own dialog keeps the keyboard until it is answered.
-            Show(_) | Saves(_) | Gallery | Cutscenes if session.prompt() => false,
+            Show(_) | Saves(_) | Gallery | Cutscenes | DevCutscenes if session.prompt() => false,
             Show(Page::Confirm) | New | Load(_) | Saves(false) => !trial,
             Restart | Time | SaveNew(_) | Overwrite(_) | Saves(true) => playing,
             Pause => !trial && session.mode != Mode::EnterName,
@@ -180,6 +182,7 @@ enum Item {
     Sounds,
     MenuSounds,
     Map,
+    DevCutscenes,
     Peaceful,
     God,
     Back,
@@ -222,14 +225,16 @@ impl Row {
 }
 
 /// F3's compact panel, as in the PoP2 port's 0.8 release: Open map, the
-/// two switches side by side, and Resume.
-const TOOLS: Rect = Rect::centred(312, 206);
-/// Open map, Peaceful, God mode and Resume, from the panel's corner.
-const TOOLS_ROWS: [Rect; 4] = [
+/// Cutscene Viewer, the two switches side by side, and Resume.
+const TOOLS: Rect = Rect::centred(312, 250);
+/// Open map, Cutscene Viewer, Peaceful, God mode and Resume, from the
+/// panel's corner.
+const TOOLS_ROWS: [Rect; 5] = [
     Rect::new(20, 58, 292, 94),
-    Rect::new(20, 102, 152, 132),
-    Rect::new(164, 102, 292, 132),
-    Rect::new(20, 156, 292, 186),
+    Rect::new(20, 102, 292, 138),
+    Rect::new(20, 146, 152, 176),
+    Rect::new(164, 146, 292, 176),
+    Rect::new(20, 200, 292, 230),
 ];
 const LEVEL_COLOURS: [&str; 2] = ["Macintosh", "DOS 1.3-1.4"];
 const POTION_SIZES: [&str; 2] = ["Original", "Proportional"];
@@ -418,6 +423,12 @@ impl GameMenu {
                 None
             }
             Page::Menu => Some(Close),
+            Page::Cutscenes if self.viewer.as_ref().is_some_and(Viewer::developer) => {
+                self.viewer = None;
+                self.page = Page::Tools;
+                self.focus = 1;
+                None
+            }
             Page::Shots if self.shots_from_options => {
                 self.gallery = None;
                 self.page = Page::Options;
@@ -533,6 +544,8 @@ impl GameMenu {
                 let cheats = view.session.game.cheats();
                 vec![
                     Row::new(Item::Map, "Open map", ""),
+                    Row::new(Item::DevCutscenes, "Cutscene Viewer", "")
+                        .enabled(DevCutscenes.enabled(view.session)),
                     Row::new(Item::Peaceful, "Peaceful", "").checked(cheats.peaceful),
                     Row::new(Item::God, "God mode", "").checked(cheats.god),
                     back("Resume"),
@@ -719,6 +732,7 @@ impl GameMenu {
             Item::Sounds => Some(Sounds),
             Item::MenuSounds => Some(MenuSounds),
             Item::Map => Some(Map),
+            Item::DevCutscenes => Some(DevCutscenes),
             Item::Peaceful => Some(Peaceful),
             Item::God => Some(God),
             Item::Back => self.back(),
@@ -837,9 +851,9 @@ impl GameMenu {
                     }
                     // F3's two switches stand side by side.
                     Keycode::Left | Keycode::Right
-                        if self.page == Page::Tools && matches!(self.focus, 1 | 2) =>
+                        if self.page == Page::Tools && matches!(self.focus, 2 | 3) =>
                     {
-                        self.focus = if key == Keycode::Left { 1 } else { 2 };
+                        self.focus = if key == Keycode::Left { 2 } else { 3 };
                     }
                     Keycode::Left | Keycode::Right => {
                         let row = rows.get(self.focus)?;
@@ -1362,8 +1376,9 @@ impl GameMenu {
     }
 
     /// F3's buttons, drawn as the PoP2 port's 0.8 release draws them:
-    /// Open map with its label centred and a gold chevron, the switches
-    /// with a box and a gold tick. Resume is the page's back button.
+    /// Open map and the Cutscene Viewer with the label centred and a gold
+    /// chevron, the switches with a box and a gold tick. Resume is the
+    /// page's back button.
     fn render_tool(canvas: &mut Canvas<'_>, rect: Rect, row: &Row, selected: bool) {
         canvas.rectangle(
             rect,
@@ -1407,20 +1422,21 @@ impl GameMenu {
             row.label,
             (left + right) / 2 - 10,
             middle - 5,
-            ui::TEXT,
+            if row.enabled { ui::TEXT } else { ui::MUTED },
             Align::Centre,
             None,
         );
+        let chevron = if row.enabled { ui::ACCENT } else { ui::MUTED };
         for d in 0..2 {
             canvas.line(
                 (right - 23 + d, middle - 5),
                 (right - 18 + d, middle),
-                ui::ACCENT,
+                chevron,
             );
             canvas.line(
                 (right - 18 + d, middle),
                 (right - 23 + d, middle + 5),
-                ui::ACCENT,
+                chevron,
             );
         }
     }
@@ -1731,17 +1747,41 @@ mod tests {
     }
 
     #[test]
-    fn the_tools_switches_stand_side_by_side_between_open_map_and_resume() {
+    fn the_tools_switches_stand_side_by_side_between_the_pages_and_resume() {
         let menu = GameMenu::new(Page::Tools);
-        let panel = menu.panel(4);
-        assert_eq!((panel.width(), panel.bottom - panel.top), (312, 206));
-        let [map, peaceful, god, resume] = [0, 1, 2, 3].map(|i| menu.row_rect(i, 4));
+        let panel = menu.panel(5);
+        assert_eq!((panel.width(), panel.bottom - panel.top), (312, 250));
+        let [map, film, peaceful, god, resume] = [0, 1, 2, 3, 4].map(|i| menu.row_rect(i, 5));
         assert_eq!((peaceful.top, peaceful.bottom), (god.top, god.bottom));
-        assert!(map.bottom < peaceful.top && god.bottom < resume.top);
+        assert!(map.bottom < film.top && film.bottom < peaceful.top && god.bottom < resume.top);
+        assert_eq!((map.left, map.right), (film.left, film.right));
         assert_eq!((map.left, map.right), (peaceful.left, god.right));
         assert_eq!((resume.left, resume.right), (map.left, map.right));
         assert!(peaceful.right < god.left);
         assert_eq!(map.left - panel.left, panel.right - map.right);
+    }
+
+    #[test]
+    fn the_tools_viewer_goes_back_to_the_tools_and_the_players_own_does_not() {
+        let covers =
+            vec![ui::Photo::new(32, 18, vec![0; 32 * 18 * 3]); pop1mac::chapters::ALL.len()];
+        let mut menu = GameMenu::new(Page::Tools);
+        menu.focus = 1;
+        menu.show_viewer(Viewer::for_tools(&covers));
+        assert_eq!((menu.page, menu.back()), (Page::Cutscenes, None));
+        assert_eq!((menu.page, menu.focus), (Page::Tools, 1));
+        assert!(menu.viewer.is_none());
+        assert_eq!(menu.back(), Some(Close));
+        // F1 leads from it to the menu, as from any other page.
+        let mut menu = GameMenu::new(Page::Tools);
+        menu.show_viewer(Viewer::for_tools(&covers));
+        assert_eq!(menu.menu_key(), None);
+        assert_eq!((menu.page, menu.focus), (Page::Menu, 8));
+        // Alt-C over the tools opens the player's own, which closes.
+        let mut menu = GameMenu::new(Page::Tools);
+        let none = pop1mac::chapters::Chapters::default();
+        menu.show_viewer(Viewer::new(&covers, none, none, false));
+        assert_eq!(menu.back(), Some(Close));
     }
 
     #[test]
