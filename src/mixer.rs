@@ -186,15 +186,25 @@ impl Mixer {
     }
 
     /// CODE 2, $2c46. Pause drops the playing sample. The music driver
-    /// keeps its position until playback resumes.
+    /// keeps its position until playback resumes. With `overlap` so does what
+    /// is heard: only the channel that keeps the game's time is dropped.
+    /// Return true when a sound was cut short.
     pub fn pause(&mut self) -> bool {
-        let interrupted = self.effect.is_some();
-        self.stop_effect();
+        let interrupted = self.effect.take().is_some() && !self.overlap;
+        self.cooldown = 0;
         if !self.closed {
             self.closed = true;
             self.reopen = true;
         }
         interrupted
+    }
+
+    /// Pause for a single step. The game moves on in silence, so what was
+    /// heard would no longer fit the picture and is dropped as well.
+    pub fn pause_for_step(&mut self) -> bool {
+        let heard = !self.voices.is_empty();
+        self.voices.clear();
+        self.pause() || heard
     }
 
     /// CODE 2, $2c74. Reopen the effect channel closed by the last pause,
@@ -443,10 +453,47 @@ mod tests {
         mixer.trigger(&data, &[STOP]);
         assert!(voices(&mixer).is_empty());
         mixer.trigger(&data, &[OPEN_EXIT]);
-        assert!(mixer.pause() && voices(&mixer).is_empty());
+        assert!(mixer.pause_for_step() && voices(&mixer).is_empty());
         mixer.set_enabled(false, true);
         mixer.trigger(&data, &[5000]);
         assert!(voices(&mixer).is_empty());
+    }
+
+    #[test]
+    fn a_pause_keeps_what_is_heard_and_frees_the_game_as_the_mac_does() {
+        let mut data = data::fixture(&[]);
+        let ramp = (0..2400).map(|i| (i / 10) as u8).collect();
+        data.sounds.insert(5015, sample(12000.0, ramp));
+        data.sounds.insert(5017, sample(12000.0, vec![192; 2400]));
+        let mix = |mixer: &mut Mixer| {
+            let mut out = [0.0; 800];
+            mixer.mix(&data, &mut out);
+            out
+        };
+        let (mut mac, mut mixer) = (Mixer::default(), Mixer::default());
+        let mut unpaused = Mixer::default();
+        (mixer.overlap, unpaused.overlap) = (true, true);
+        for mixer in [&mut mac, &mut mixer, &mut unpaused] {
+            mixer.trigger(&data, &[5015]);
+            mix(mixer);
+        }
+        // Nothing queued for the device has to go when the sound goes on.
+        assert!(mac.pause() && !mixer.pause());
+        assert!(!mac.busy() && !mixer.busy());
+        mac.resume();
+        mixer.resume();
+        assert!(!mac.busy() && !mixer.busy());
+        assert_eq!(mix(&mut mac), [0.0; 800]);
+        assert_eq!(mix(&mut mixer), mix(&mut unpaused));
+        // The next request finds the game's channel free, as on the Mac.
+        mac.trigger(&data, &[5017]);
+        mixer.trigger(&data, &[5017]);
+        assert!(mac.busy() && mixer.busy());
+        // A pause after another drops nothing; a single step does.
+        assert!(!mixer.pause() && !mixer.pause());
+        assert!(mixer.pause_for_step() && !mixer.pause_for_step());
+        mixer.resume();
+        assert_eq!(mix(&mut mixer), [0.0; 800]);
     }
 
     #[test]

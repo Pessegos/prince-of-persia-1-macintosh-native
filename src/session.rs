@@ -407,7 +407,7 @@ impl Session {
         self.paused = true;
         self.ticks = 0;
         self.pacer = Pacer::default();
-        let interrupted = self.mixer.pause();
+        let interrupted = self.mixer.pause_for_step();
         // CODE 2, $104a. Suspended music reports idle for this step.
         self.advance(data, input, false)?;
         Ok(interrupted)
