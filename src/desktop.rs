@@ -20,7 +20,7 @@ use sdl3::{
     mouse::MouseButton,
     pixels::PixelFormat,
     render::{Texture, TextureCreator},
-    sys::{render::SDL_RendererLogicalPresentation, surface::SDL_ScaleMode},
+    sys::surface::SDL_ScaleMode,
     video::WindowContext,
 };
 use std::{
@@ -34,6 +34,7 @@ use crate::{
     controls::Held,
     devmap::{self, DevMap},
     dialogs::{Files, Outcome, TITLE, choose, choose_folder, report},
+    display::Frame,
     gallery::Gallery,
     host::{Notice, Pointer, file_url, initial_scale, keep_aspect, log, screenshot_dir, set_icon},
     keypad::HeldShift,
@@ -356,6 +357,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     keep_aspect(&window);
     set_icon(&window);
     let mut host = Host {
+        integer_scaling: prefs.integer_scaling,
         level_colours: prefs.level_colours,
         small_potions: prefs.small_potions,
         controller: prefs.controller,
@@ -389,11 +391,6 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     unsafe {
         sdl3::sys::render::SDL_SetRenderVSync(canvas.raw(), 1);
     }
-    canvas.set_logical_size(
-        WIDTH as u32,
-        HEIGHT as u32,
-        SDL_RendererLogicalPresentation::LETTERBOX,
-    )?;
     let creator = canvas.texture_creator();
     let mut texture =
         creator.create_texture_streaming(PixelFormat::RGB24, WIDTH as u32, HEIGHT as u32)?;
@@ -405,19 +402,17 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     let mut clean = pixels.clone();
     // What the window drew sharp over the page, for F8 to keep too.
     let mut shown: Vec<Overlay> = Vec::new();
-    // Where the page was last drawn: the picture's width, as wide as a wide
-    // window for a wide page, and the page's left edge in it.
-    let mut place = (WIDTH, 0);
+    let mut place = Place::default();
     let mut texture_width = WIDTH;
     // Photos in a page (save previews, screenshots) at their own size, kept
     // while they are shown.
     let mut sharp: Vec<(*const u8, sdl3::render::Texture)> = Vec::new();
     let mut present = |canvas: &mut sdl3::render::WindowCanvas,
                        pixels: &[u8],
-                       overlays: &[Overlay]|
+                       overlays: &[Overlay],
+                       place: Place|
      -> Result<()> {
-        // A wide page's picture is as wide as the window.
-        let width = pixels.len() / (HEIGHT * 3);
+        let width = place.units;
         if width != texture_width {
             texture = creator.create_texture_streaming(
                 PixelFormat::RGB24,
@@ -427,32 +422,39 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             scale_mode(&mut texture, SDL_ScaleMode::PIXELART);
             texture_width = width;
         }
-        let letterbox = SDL_RendererLogicalPresentation::LETTERBOX;
-        if canvas.logical_size() != (width as u32, HEIGHT as u32, letterbox) {
-            canvas.set_logical_size(width as u32, HEIGHT as u32, letterbox)?;
-        }
         texture.update(None, pixels, width * 3)?;
         // Full screen bars stay black whatever the map drew last.
         canvas.set_draw_color(sdl3::pixels::Color::BLACK);
         canvas.clear();
-        canvas.copy(&texture, None, None)?;
+        let frame = place.frame(canvas.output_size()?);
+        let within = |x: f32, y: f32, width: f32, height: f32| {
+            let (x, y, width, height) = frame.rect(x, y, width, height);
+            sdl3::render::FRect::new(x, y, width, height)
+        };
+        canvas.copy(
+            &texture,
+            None,
+            within(0.0, 0.0, width as f32, HEIGHT as f32),
+        )?;
         sharp.retain(|(key, _)| {
             overlays
                 .iter()
                 .filter_map(Overlay::photo)
                 .any(|photo| photo.rgb.as_ptr() == *key)
         });
-        let (out_w, out_h) = canvas.output_size()?;
-        let scale = (out_w as f32 / width as f32).min(out_h as f32 / HEIGHT as f32);
+        let scale = frame.scale();
         for overlay in overlays {
             let rect = overlay.rect;
             canvas.set_clip_rect(overlay.clip.map(|clip| {
                 let (w, h) = (clip.right - clip.left + 1, clip.bottom - clip.top + 1);
-                sdl3::rect::Rect::new(clip.left, clip.top, w as u32, h as u32)
+                let clip = within(clip.left as f32, clip.top as f32, w as f32, h as f32);
+                let (left, top) = (clip.x.floor(), clip.y.floor());
+                let (right, bottom) = ((clip.x + clip.w).ceil(), (clip.y + clip.h).ceil());
+                let (w, h) = ((right - left) as u32, (bottom - top) as u32);
+                sdl3::rect::Rect::new(left as i32, top as i32, w, h)
             }));
             let (w, h) = (rect.right - rect.left + 1, rect.bottom - rect.top + 1);
-            let dst =
-                sdl3::render::FRect::new(rect.left as f32, rect.top as f32, w as f32, h as f32);
+            let dst = within(rect.left as f32, rect.top as f32, w as f32, h as f32);
             let photo = match &overlay.layer {
                 Layer::Photo(photo) => photo,
                 Layer::Lifted(photo) => {
@@ -482,10 +484,10 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     made.set_blend_mode(sdl3::render::BlendMode::Blend);
                     scale_mode(&mut made, SDL_ScaleMode::NEAREST);
                     let dst = sdl3::render::FRect::new(
-                        raster.x as f32 / scale,
-                        raster.y as f32 / scale,
-                        raster.width as f32 / scale,
-                        raster.height as f32 / scale,
+                        (frame.left + raster.x) as f32,
+                        (frame.top + raster.y) as f32,
+                        raster.width as f32,
+                        raster.height as f32,
                     );
                     canvas.copy(&made, None, dst)?;
                     continue;
@@ -513,12 +515,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 let across = (w as f32 * scale).round().max(1.0);
                 let down = photo.height_at(w as f32 * scale).round().max(1.0);
                 scale_mode(made, SDL_ScaleMode::NEAREST);
-                let dst = sdl3::render::FRect::new(
-                    rect.left as f32,
-                    rect.top as f32,
-                    across / scale,
-                    down / scale,
-                );
+                let dst = sdl3::render::FRect::new(dst.x, dst.y, across, down);
                 canvas.copy(made, None, dst)?;
                 continue;
             }
@@ -539,7 +536,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     };
     if !smoke {
         canvas.window_mut().show();
-        present(&mut canvas, &pixels, &[])?;
+        present(&mut canvas, &pixels, &[], place)?;
     }
 
     let stream = match open_audio(&sdl) {
@@ -555,7 +552,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
         for (i, pixel) in pixels.as_chunks_mut::<3>().0.iter_mut().enumerate() {
             pixel[i % 3] = 255;
         }
-        present(&mut canvas, &pixels, &[])?;
+        present(&mut canvas, &pixels, &[], place)?;
         if let Some(stream) = &stream {
             stream.put_data_f32(&[0.0; 480])?;
             stream.resume()?;
@@ -758,11 +755,6 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             {
                 map_level = view.level;
                 painter.release();
-                canvas.set_logical_size(
-                    WIDTH as u32,
-                    HEIGHT as u32,
-                    SDL_RendererLogicalPresentation::LETTERBOX,
-                )?;
                 dirty = true;
             }
             if let Some(view) = map.as_mut()
@@ -862,11 +854,6 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 }
                 if map.is_none() {
                     painter.release();
-                    canvas.set_logical_size(
-                        WIDTH as u32,
-                        HEIGHT as u32,
-                        SDL_RendererLogicalPresentation::LETTERBOX,
-                    )?;
                 }
                 dirty = true;
                 continue;
@@ -960,7 +947,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     continue;
                 }
                 Event::MouseButtonDown { x, y, .. } if typing => {
-                    let (x, y) = logical_point(canvas.window().size(), x, y, place.0);
+                    let (x, y) = place.point(&canvas, x, y)?;
                     match session.name_button(x, y) {
                         Some(false) => session.resume_victory(),
                         Some(true) => {
@@ -972,7 +959,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     }
                 }
                 Event::MouseButtonDown { x, y, .. } if session.prompt() => {
-                    let (x, y) = logical_point(canvas.window().size(), x, y, place.0);
+                    let (x, y) = place.point(&canvas, x, y)?;
                     if Trial::ok_button(x, y) {
                         session.dismiss();
                         pending = Input::default();
@@ -986,9 +973,9 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     ..
                 } => match &mut menu {
                     Some(open) => {
-                        let (x, y) = logical_point(canvas.window().size(), x, y, place.0);
+                        let (x, y) = place.point(&canvas, x, y)?;
                         let double = clicks > 0 && clicks % 2 == 0;
-                        action = open.let_go(i32::from(x) - place.1, y.into(), double);
+                        action = open.let_go(i32::from(x) - place.shift, y.into(), double);
                     }
                     None => continue,
                 },
@@ -1018,12 +1005,12 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 Event::MouseMotion { .. } if typing || session.prompt() => pointer.moved(),
                 Event::MouseMotion { x, y, .. } | Event::MouseButtonDown { x, y, .. } => {
                     pointer.moved();
-                    let (x, y) = logical_point(canvas.window().size(), x, y, place.0);
+                    let (x, y) = place.point(&canvas, x, y)?;
                     let click = matches!(event, Event::MouseButtonDown { .. });
                     host.by_pad &= !click;
                     if let Some(open) = &mut menu {
                         // A wide page starts some way into the window.
-                        let (x, y) = (i32::from(x) - place.1, y.into());
+                        let (x, y) = (i32::from(x) - place.shift, y.into());
                         if open.held().is_none() && !open.holding() {
                             let target = open.pointed(&session, &host, x, y);
                             note = pointer_note(click, hovered, target).filter(|_| focus);
@@ -1090,7 +1077,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                         // Shift+F8 does the opposite of the page's "With menus".
                         let (scale, with_menus) = shot_settings(&prefs);
                         let (picture, width, over) = if with_menus != shift {
-                            (&pixels, place.0, &shown[..])
+                            (&pixels, place.units, &shown[..])
                         } else {
                             (&clean, WIDTH, &[][..])
                         };
@@ -1382,6 +1369,11 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                             Err(e) => Err(e.to_string()),
                         }
                     }
+                    Command::SetIntegerScaling(on) => {
+                        host.integer_scaling = on;
+                        prefs.integer_scaling = on;
+                        prefs.write(dir).map(|()| Outcome::Continue)
+                    }
                     Command::Controller => {
                         host.controller = !host.controller;
                         prefs.controller = host.controller;
@@ -1438,11 +1430,6 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                         close = true;
                         match DevMap::open(&data, &session, map_level, prefs.room_numbers) {
                             Ok(view) => {
-                                canvas.set_logical_size(
-                                    0,
-                                    0,
-                                    SDL_RendererLogicalPresentation::DISABLED,
-                                )?;
                                 map = Some(view);
                                 Ok(Outcome::Continue)
                             }
@@ -1825,21 +1812,34 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             // In a window wide enough the saves, screenshots and cutscenes
             // pages are wider, over a picture as wide as the window, as in
             // the PoP2 port.
-            let units = window_units(window_pixels(&canvas)?);
+            let window = canvas.output_size()?;
+            let units = window_units(window);
             let wide = menu
                 .as_mut()
                 .filter(|_| replay.is_none())
                 .and_then(|open| open.lay_out(units as i32));
-            let (width, page_width) = match wide {
+            let page_width = match wide {
                 Some((spread, shift)) => {
-                    place = (units, shift);
-                    (units, WIDTH as i32 + spread)
+                    place = Place {
+                        units,
+                        shift,
+                        whole: false,
+                    };
+                    WIDTH as i32 + spread
                 }
                 None => {
-                    place = (WIDTH, 0);
-                    (WIDTH, WIDTH as i32)
+                    // Pages that can be wide keep their own layout at any size.
+                    let own = menu.as_ref().is_some_and(GameMenu::own_layout) && replay.is_none();
+                    place = Place {
+                        whole: host.integer_scaling && !own,
+                        ..Place::default()
+                    };
+                    WIDTH as i32
                 }
             };
+            let frame = place.frame(window);
+            host.picture = (frame.width, frame.height);
+            let width = place.units;
             pixels.resize(width * HEIGHT * 3, 0);
             let mut page = if width == WIDTH {
                 pixels.copy_from_slice(&clean);
@@ -1849,7 +1849,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 Canvas::wide(
                     &mut pixels,
                     width,
-                    place.1,
+                    place.shift,
                     page_width,
                     &menu_font,
                     &data.font,
@@ -1883,7 +1883,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 menu::name_hint(&mut page, host.pad_style);
             }
             shown = page.take_overlays();
-            present(&mut canvas, &pixels, &shown)?;
+            present(&mut canvas, &pixels, &shown, place)?;
             dirty = false;
         }
         if !smoke {
@@ -2092,8 +2092,8 @@ fn latch(input: &mut Input, key: Scancode, bound: &Keys) {
     }
 }
 
-/// The map follows the pointer in output pixels, which differ from window
-/// coordinates on high-density displays.
+/// The pointer in output pixels, which differ from window coordinates on
+/// high-density displays.
 fn output_point(window: (u32, u32), output: (u32, u32), x: f32, y: f32) -> (f32, f32) {
     let ratio = |o: u32, w: u32| o as f32 / w.max(1) as f32;
     (x * ratio(output.0, window.0), y * ratio(output.1, window.1))
@@ -2126,27 +2126,40 @@ pub(crate) fn passes_map(event: &Event) -> bool {
     }
 }
 
-/// Where a point of the window falls in a picture `width` wide and as tall
-/// as the game's, letterboxed in it.
-fn logical_point(size: (u32, u32), x: f32, y: f32, width: usize) -> (i16, i16) {
-    let (w, h) = (size.0 as f32, size.1 as f32);
-    let scale = (w / width as f32).min(h / HEIGHT as f32);
-    let convert = |v: f32, size: f32, logical: usize| {
-        ((v - (size - logical as f32 * scale) / 2.0) / scale).floor() as i16
-    };
-    (convert(x, w, width), convert(y, h, HEIGHT))
+/// Where the page was last drawn.
+#[derive(Clone, Copy)]
+struct Place {
+    /// The picture's width: the game's, or as wide as a wide window for a
+    /// wide page.
+    units: usize,
+    /// The page's left edge in it.
+    shift: i32,
+    /// In whole multiples of its own pixels.
+    whole: bool,
 }
 
-/// The whole window in pixels. `Canvas::output_size` leaves out the bars
-/// beside the picture last shown, so it always has that picture's shape.
-fn window_pixels(canvas: &sdl3::render::WindowCanvas) -> Result<(u32, u32)> {
-    let (mut width, mut height) = (0, 0);
-    // SAFETY: the renderer is alive, and SDL only writes the two numbers.
-    if unsafe { sdl3::sys::render::SDL_GetRenderOutputSize(canvas.raw(), &mut width, &mut height) }
-    {
-        Ok((width.max(0) as u32, height.max(0) as u32))
-    } else {
-        Err(sdl3::get_error().into())
+impl Default for Place {
+    fn default() -> Self {
+        Self {
+            units: WIDTH,
+            shift: 0,
+            whole: false,
+        }
+    }
+}
+
+impl Place {
+    /// The picture in a window of this many pixels.
+    fn frame(self, window: (u32, u32)) -> Frame {
+        Frame::new(window, self.units, self.whole)
+    }
+
+    /// Where a point of the window, in its own coordinates, falls in the
+    /// picture.
+    fn point(self, canvas: &sdl3::render::WindowCanvas, x: f32, y: f32) -> Result<(i16, i16)> {
+        let output = canvas.output_size()?;
+        let (x, y) = output_point(canvas.window().size(), output, x, y);
+        Ok(self.frame(output).point(x, y))
     }
 }
 
@@ -2497,11 +2510,24 @@ mod tests {
 
     #[test]
     fn menu_coordinates_account_for_both_letterbox_directions() {
-        assert_eq!(logical_point((1280, 800), 16., 40., WIDTH), (8, 20));
-        assert_eq!(logical_point((640, 480), 16., 39., WIDTH), (16, -1));
-        assert_eq!(logical_point((800, 400), 80., 5., WIDTH), (0, 5));
+        let point = |window, output, x, y, place: Place| {
+            let (x, y) = output_point(window, output, x, y);
+            place.frame(output).point(x, y)
+        };
+        let fit = Place::default();
+        let at = |window, x, y| point(window, window, x, y, fit);
+        assert_eq!(at((1280, 800), 16., 40.), (8, 20));
+        assert_eq!(at((640, 480), 16., 39.), (16, -1));
+        assert_eq!(at((800, 400), 80., 5.), (0, 5));
         // A wide page's picture fills a 16:9 window.
         assert_eq!(window_units((1920, 1080)), 711);
-        assert_eq!(logical_point((1920, 1080), 28., 27., 711), (10, 10));
+        let wide = Place { units: 711, ..fit };
+        assert_eq!(point((1920, 1080), (1920, 1080), 28., 27., wide), (10, 10));
+        // Integer scaling counts the screen's pixels, two to each of the
+        // window's own units on a Retina display.
+        let whole = Place { whole: true, ..fit };
+        assert_eq!(point((1440, 900), (2880, 1800), 80., 50., whole), (0, 0));
+        assert_eq!(point((1440, 900), (2880, 1800), 79., 50., whole), (-1, 0));
+        assert_eq!(point((1440, 900), (2880, 1800), 100., 70., whole), (10, 10));
     }
 }

@@ -15,6 +15,8 @@ mod devmap;
 #[cfg(feature = "desktop")]
 mod dialogs;
 #[cfg(feature = "desktop")]
+mod display;
+#[cfg(feature = "desktop")]
 mod drawn;
 #[cfg(feature = "desktop")]
 mod gallery;

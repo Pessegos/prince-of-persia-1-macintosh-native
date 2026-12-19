@@ -21,6 +21,8 @@ fn level_gain(percent: u8) -> f32 {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Preferences {
     pub fullscreen: bool,
+    /// The picture in whole multiples of its own pixels.
+    pub integer_scaling: bool,
     /// The copy protection between the first and second levels.
     pub challenge: bool,
     pub muted: bool,
@@ -43,6 +45,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             fullscreen: false,
+            integer_scaling: false,
             challenge: true,
             muted: false,
             controller: true,
@@ -73,6 +76,7 @@ impl Preferences {
             };
             match key {
                 "fullscreen" => flag(&mut prefs.fullscreen),
+                "integer scaling" => flag(&mut prefs.integer_scaling),
                 "manual challenge" => flag(&mut prefs.challenge),
                 "muted" => flag(&mut prefs.muted),
                 "controller" => flag(&mut prefs.controller),
@@ -112,8 +116,9 @@ impl Preferences {
         let flag = |on: bool| if on { "on" } else { "off" };
         let [volume, music, sound] = self.volumes;
         let mut text = format!(
-            "fullscreen = {}\nmanual challenge = {}\ncontroller = {}\nmuted = {}\nvolume = {volume}\nmusic volume = {music}\nsound volume = {sound}\nmenu sounds = {}\nmap room numbers = {}\ndos level colours = {}\nproportional potions = {}\n",
+            "fullscreen = {}\ninteger scaling = {}\nmanual challenge = {}\ncontroller = {}\nmuted = {}\nvolume = {volume}\nmusic volume = {music}\nsound volume = {sound}\nmenu sounds = {}\nmap room numbers = {}\ndos level colours = {}\nproportional potions = {}\n",
             flag(self.fullscreen),
+            flag(self.integer_scaling),
             flag(self.challenge),
             flag(self.controller),
             flag(self.muted),
@@ -209,6 +214,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut prefs = Preferences::parse("future = 3\nfullscreen = off\n");
         prefs.fullscreen = true;
+        prefs.integer_scaling = true;
         prefs.challenge = false;
         prefs.volumes = [80, 0, 100];
         prefs.controller = false;
@@ -221,7 +227,7 @@ mod tests {
         assert_eq!(read, prefs);
         assert_eq!(
             read.text(),
-            "fullscreen = on\nmanual challenge = off\ncontroller = off\nmuted = off\nvolume = 80\nmusic volume = 0\nsound volume = 100\nmenu sounds = off\nmap room numbers = on\ndos level colours = on\nproportional potions = on\nfuture = 3\n"
+            "fullscreen = on\ninteger scaling = on\nmanual challenge = off\ncontroller = off\nmuted = off\nvolume = 80\nmusic volume = 0\nsound volume = 100\nmenu sounds = off\nmap room numbers = on\ndos level colours = on\nproportional potions = on\nfuture = 3\n"
         );
     }
 
@@ -235,7 +241,7 @@ mod tests {
     #[test]
     fn damaged_values_keep_their_defaults() {
         let prefs = Preferences::parse(
-            "fullscreen = maybe\nmanual challenge = 1\nvolume = 250\nmusic volume = -3\nno equals sign\n = 4\n",
+            "fullscreen = maybe\ninteger scaling = yes\nmanual challenge = 1\nvolume = 250\nmusic volume = -3\nno equals sign\n = 4\n",
         );
         assert_eq!(prefs, Preferences::default());
     }

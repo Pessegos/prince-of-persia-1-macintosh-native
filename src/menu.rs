@@ -19,12 +19,15 @@ use sdl3::{
     gamepad::Button,
     keyboard::{Keycode, Scancode},
 };
-use std::path::PathBuf;
+use std::{borrow::Cow, path::PathBuf};
 
 /// The port's state that the pages show beside the game's.
 #[derive(Default)]
 pub struct Host {
     pub fullscreen: bool,
+    pub integer_scaling: bool,
+    /// The picture's size in the window, in pixels.
+    pub picture: (u32, u32),
     pub level_colours: bool,
     pub small_potions: bool,
     pub controller: bool,
@@ -72,6 +75,7 @@ pub enum Command {
     Music,
     SetSpeed(Speed),
     FullScreen,
+    SetIntegerScaling(bool),
     Challenge,
     Mute,
     MenuSounds,
@@ -145,6 +149,7 @@ pub enum Page {
     Menu,
     Options,
     Sound,
+    Display,
     Controls,
     About,
     Confirm,
@@ -171,6 +176,8 @@ enum Item {
     Quit,
     Volume(Slider),
     SoundPage,
+    DisplayPage,
+    IntegerScaling,
     FullScreen,
     LevelColours,
     PotionSize,
@@ -191,7 +198,7 @@ enum Item {
 struct Row {
     item: Item,
     label: &'static str,
-    shortcut: &'static str,
+    shortcut: Cow<'static, str>,
     enabled: bool,
     checked: Option<bool>,
     /// A volume in percent, shown as a slider.
@@ -201,11 +208,11 @@ struct Row {
 }
 
 impl Row {
-    fn new(item: Item, label: &'static str, shortcut: &'static str) -> Self {
+    fn new(item: Item, label: &'static str, shortcut: impl Into<Cow<'static, str>>) -> Self {
         Self {
             item,
             label,
-            shortcut,
+            shortcut: shortcut.into(),
             enabled: true,
             checked: None,
             volume: None,
@@ -406,6 +413,12 @@ impl GameMenu {
         wide
     }
 
+    /// Whether the page is one that can be wide, and so keeps its own layout
+    /// in a window of any shape, as in the PoP2 port.
+    pub fn own_layout(&self) -> bool {
+        matches!(self.page, Page::Saves | Page::Shots | Page::Cutscenes)
+    }
+
     /// Whether the screenshots page is showing.
     pub fn showing_gallery(&self) -> bool {
         self.page == Page::Shots
@@ -416,9 +429,9 @@ impl GameMenu {
         self.dropdown = None;
         self.drag = None;
         match self.page {
-            Page::Sound => {
+            Page::Sound | Page::Display => {
+                self.focus = if self.page == Page::Sound { 1 } else { 2 };
                 self.page = Page::Options;
-                self.focus = 1;
                 self.back_to_menu = self.options_back_to_menu;
                 None
             }
@@ -432,7 +445,7 @@ impl GameMenu {
             Page::Shots if self.shots_from_options => {
                 self.gallery = None;
                 self.page = Page::Options;
-                self.focus = 4;
+                self.focus = 6;
                 self.back_to_menu = self.options_back_to_menu;
                 None
             }
@@ -470,7 +483,7 @@ impl GameMenu {
         self.focus = match self.page {
             Page::Saves if saving => 3,
             Page::Saves => 4,
-            Page::Options | Page::Sound => 5,
+            Page::Options | Page::Sound | Page::Display => 5,
             Page::Shots if from_options => 5,
             Page::Controls => 6,
             Page::Hall => 7,
@@ -508,6 +521,7 @@ impl GameMenu {
             Page::Options => vec![
                 volume(Slider::Master, "Volume"),
                 Row::new(Item::SoundPage, "Sound settings", ""),
+                Row::new(Item::DisplayPage, "Display settings", ""),
                 Row::new(Item::FullScreen, "Fullscreen", "Alt-Enter").checked(host.fullscreen),
                 Row {
                     value: Some(LEVEL_COLOURS[usize::from(host.level_colours)]),
@@ -540,6 +554,15 @@ impl GameMenu {
                 Row::new(Item::MenuSounds, "Menu sounds", "").checked(host.menu_sounds),
                 back("Back"),
             ],
+            Page::Display => {
+                let (width, height) = host.picture;
+                let size = format!("{width} x {height}");
+                vec![
+                    Row::new(Item::IntegerScaling, "Integer scaling", size)
+                        .checked(host.integer_scaling),
+                    back("Back"),
+                ]
+            }
             Page::Tools => {
                 let cheats = view.session.game.cheats();
                 vec![
@@ -557,7 +580,8 @@ impl GameMenu {
 
     fn headings(&self) -> &'static [(usize, &'static str)] {
         match self.page {
-            Page::Options => &[(0, "Sound"), (2, "Display"), (6, "Game")],
+            Page::Options => &[(0, "Sound"), (2, "Display"), (7, "Game")],
+            Page::Display => &[(0, "Picture")],
             Page::Sound => &[(0, "Volume"), (4, "Playback")],
             _ => &[],
         }
@@ -568,6 +592,7 @@ impl GameMenu {
             Page::Menu => "Game Menu",
             Page::Options => "Options",
             Page::Sound => "Sound",
+            Page::Display => "Display",
             Page::Hall => "Hall of Fame",
             Page::Tools => "Developer Tools",
             _ => "",
@@ -577,7 +602,7 @@ impl GameMenu {
     fn list_page(&self) -> bool {
         matches!(
             self.page,
-            Page::Menu | Page::Options | Page::Sound | Page::Tools
+            Page::Menu | Page::Options | Page::Sound | Page::Display | Page::Tools
         )
     }
 
@@ -719,11 +744,17 @@ impl GameMenu {
             }
             Item::Quit => Some(Quit),
             Item::Volume(_) => None,
-            Item::SoundPage => {
-                self.page = Page::Sound;
+            Item::SoundPage | Item::DisplayPage => {
+                // Not `show`: Back on the options still leads where it led.
+                self.page = if item == Item::SoundPage {
+                    Page::Sound
+                } else {
+                    Page::Display
+                };
                 self.focus = 0;
                 None
             }
+            Item::IntegerScaling => Some(SetIntegerScaling(!view.host.integer_scaling)),
             Item::FullScreen => Some(FullScreen),
             Item::Screenshots => Some(Gallery),
             Item::Challenge => Some(Challenge),
@@ -1354,7 +1385,7 @@ impl GameMenu {
             canvas.chevron(right, y, if selected { ui::ACCENT } else { ui::TEXT });
             return;
         }
-        if matches!(row.item, Item::SoundPage | Item::Map) {
+        if matches!(row.item, Item::SoundPage | Item::DisplayPage | Item::Map) {
             canvas.arrow(
                 right,
                 y + 1,
@@ -1365,7 +1396,7 @@ impl GameMenu {
         }
         if !row.shortcut.is_empty() {
             canvas.text(
-                row.shortcut,
+                &row.shortcut,
                 right,
                 y,
                 colour,
@@ -1733,7 +1764,7 @@ mod tests {
         assert_eq!(panel.bottom - panel.top, 36 + 242 + 14);
         assert_eq!(menu.row_rect(0, 11).top, panel.top + 36);
         menu.show(Page::Options);
-        let rows = 9;
+        let rows = 10;
         let panel = menu.panel(rows);
         assert!(panel.top >= 0 && panel.bottom <= 384);
         let back = menu.row_rect(rows - 1, rows);
@@ -1818,6 +1849,23 @@ mod tests {
     }
 
     #[test]
+    fn pages_the_options_lead_to_go_back_to_their_own_row() {
+        for (page, row) in [(Page::Sound, 1), (Page::Display, 2), (Page::Shots, 6)] {
+            for from_menu in [true, false] {
+                let mut menu = GameMenu::new(Page::Menu);
+                menu.show(Page::Options);
+                menu.back_to_menu = from_menu;
+                menu.options_back_to_menu = from_menu;
+                menu.shots_from_options = page == Page::Shots;
+                menu.page = page;
+                assert_eq!(menu.back(), None, "{page:?}");
+                assert_eq!((menu.page, menu.focus), (Page::Options, row), "{page:?}");
+                assert_eq!(menu.back(), (!from_menu).then_some(Close), "{page:?}");
+            }
+        }
+    }
+
+    #[test]
     fn a_capture_toast_sits_at_the_foot_of_the_room_on_the_left() {
         let font = pop1mac::lettering::ours();
         let (w, h) = (pop1mac::screen::WIDTH, pop1mac::screen::HEIGHT);
@@ -1879,6 +1927,7 @@ mod tests {
             (Page::Saves, 4),
             (Page::Options, 5),
             (Page::Sound, 5),
+            (Page::Display, 5),
             (Page::Controls, 6),
             (Page::Hall, 7),
             (Page::Cutscenes, 8),
