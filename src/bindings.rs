@@ -22,7 +22,6 @@ pub enum Act {
     Time,
     Pause,
     Menu,
-    // Last, so that a key an older file gave to another action stays there.
     JumpForward,
     JumpLeft,
     JumpRight,
@@ -265,6 +264,10 @@ fn read_slots<T: Copy, const N: usize>(
     })
 }
 
+/// Says that a file's keys name the keypad's too. Before, those acted beside
+/// the chosen keys, unseen.
+const KEYPAD: &str = "keypad";
+
 /// How many keys an action can have, and how many buttons.
 pub const KEY_SLOTS: usize = 3;
 pub const BUTTON_SLOTS: usize = 2;
@@ -277,23 +280,29 @@ pub struct Keys {
 impl Default for Keys {
     fn default() -> Self {
         use Scancode::*;
-        let mut slots = [[None; KEY_SLOTS]; ACTS.len()];
-        for (act, code) in [
-            (Act::Left, Left),
-            (Act::Right, Right),
-            (Act::Up, Up),
-            (Act::Down, Down),
-            (Act::Grab, LShift),
-            (Act::Sword, LCtrl),
-            (Act::Time, Space),
-            (Act::Pause, Escape),
-            (Act::Menu, F1),
-            (Act::JumpLeft, Kp7),
-            (Act::JumpRight, Kp9),
+        let mut keys = Self {
+            slots: [[None; KEY_SLOTS]; ACTS.len()],
+        };
+        // The keypad is the Mac's own, where 0 is Shift. Its point grabs too,
+        // as in the PoP2 port.
+        for (act, codes) in [
+            (Act::Left, &[Left, Kp4, Kp1][..]),
+            (Act::Right, &[Right, Kp6, Kp3]),
+            (Act::Up, &[Up, Kp8]),
+            (Act::Down, &[Down, Kp2, Kp5]),
+            (Act::Grab, &[LShift, Kp0, KpPeriod]),
+            (Act::Sword, &[LCtrl]),
+            (Act::Time, &[Space]),
+            (Act::Pause, &[Escape]),
+            (Act::Menu, &[F1]),
+            (Act::JumpLeft, &[Kp7]),
+            (Act::JumpRight, &[Kp9]),
         ] {
-            slots[act as usize][0] = Some(code);
+            for (held, &code) in keys.slots[act as usize].iter_mut().zip(codes) {
+                *held = Some(code);
+            }
         }
-        Self { slots }
+        keys
     }
 }
 
@@ -343,17 +352,20 @@ impl Keys {
     }
 
     pub fn read(prefs: &Preferences) -> Self {
-        let mut keys = Self::default();
+        let first = Self::default();
+        let mut keys = Self {
+            slots: [[None; KEY_SLOTS]; ACTS.len()],
+        };
+        let line = |act: Act| prefs.get(&format!("key {}", act.name()));
         for act in ACTS {
-            let Some(value) = prefs.get(&format!("key {}", act.name())) else {
-                continue;
-            };
             let parse = |name: &str| {
                 Scancode::from_name(name.trim())
                     .map(same)
                     .filter(|&code| !reserved_key(code))
             };
-            keys.slots[act as usize] = read_slots(value, locked_key(act), parse);
+            if let Some(value) = line(act) {
+                keys.slots[act as usize] = read_slots(value, locked_key(act), parse);
+            }
         }
         // A key named twice by a hand-edited file keeps its first action.
         let mut seen = Vec::new();
@@ -368,10 +380,34 @@ impl Keys {
                 }
             }
         }
+        // An action the file leaves out has its first keys. One from before
+        // the keypad was listed has that still, beside the keys it names.
+        // Neither takes a key the player gave to something else.
+        let listed = prefs.get(KEYPAD).is_some();
+        for act in ACTS {
+            let slots = &mut keys.slots[act as usize];
+            let from = match line(act) {
+                None => 0,
+                Some(_) if !listed => 1,
+                Some(_) => continue,
+            };
+            for slot in from..KEY_SLOTS {
+                let code = first.get(act, slot);
+                let Some(code) = code.filter(|code| !seen.contains(code)) else {
+                    continue;
+                };
+                // Its own slot, or else any free one.
+                let mut places = [slot].into_iter().chain((0..KEY_SLOTS).rev());
+                if let Some(free) = places.find(|&place| slots[place].is_none()) {
+                    slots[free] = Some(code);
+                }
+            }
+        }
         keys
     }
 
     pub fn write(&self, prefs: &mut Preferences) {
+        prefs.set(KEYPAD, "listed");
         for act in ACTS {
             let start = usize::from(locked_key(act).is_some());
             let names = self.slots[act as usize][start..]
@@ -656,6 +692,17 @@ mod tests {
         assert_eq!(keys.action(Scancode::Space), Some(Act::Time));
         assert_eq!(keys.action(Scancode::F1), Some(Act::Menu));
         assert_eq!(keys.action(Scancode::S), None);
+        for (act, codes) in [
+            (Act::Left, &[Scancode::Kp4, Scancode::Kp1][..]),
+            (Act::Right, &[Scancode::Kp6, Scancode::Kp3]),
+            (Act::Up, &[Scancode::Kp8]),
+            (Act::Down, &[Scancode::Kp2, Scancode::Kp5]),
+            (Act::Grab, &[Scancode::Kp0, Scancode::KpPeriod]),
+        ] {
+            for &code in codes {
+                assert_eq!(keys.action(code), Some(act), "{code:?}");
+            }
+        }
         let buttons = Buttons::default();
         assert_eq!(buttons.action(Pad::RightTrigger), Some(Act::Grab));
         assert_eq!(buttons.action(Pad::Button(Button::West)), Some(Act::Sword));
@@ -665,7 +712,7 @@ mod tests {
     #[test]
     fn a_chosen_key_changes_places_and_escape_stays_put() {
         let mut keys = Keys::default();
-        assert_eq!(keys.set(Act::Up, 1, Scancode::W), Ok(None));
+        assert_eq!(keys.set(Act::Up, 2, Scancode::W), Ok(None));
         let taken = |from, swapped| Ok(Some(Taken { from, swapped }));
         assert_eq!(
             keys.set(Act::Left, 0, Scancode::Up),
@@ -676,8 +723,10 @@ mod tests {
         assert_eq!(keys.get(Act::Up, 0), Some(Scancode::Left));
         assert_eq!(keys.action(Scancode::W), Some(Act::Up));
         // An empty slot has nothing to give.
+        keys.clear(Act::Down, 2);
+        assert_eq!(keys.action(Scancode::Kp5), None);
         assert_eq!(keys.set(Act::Down, 2, Scancode::W), taken(Act::Up, false));
-        assert_eq!(keys.get(Act::Up, 1), None);
+        assert_eq!(keys.get(Act::Up, 2), None);
         // Within one action the two only change places.
         assert_eq!(keys.set(Act::Down, 0, Scancode::W), Ok(None));
         assert_eq!(keys.get(Act::Down, 2), Some(Scancode::Down));
@@ -708,6 +757,8 @@ mod tests {
         };
         assert_eq!(back, Ok(Some(taken)));
         assert_eq!(keys.restore(Act::Left, 1), Ok(None));
+        assert!(keys.set(Act::Up, 2, Scancode::W).is_ok());
+        assert_eq!(keys.restore(Act::Up, 2), Ok(None));
         assert_eq!(keys, Keys::default());
         assert_eq!(keys.restore(Act::Pause, 0), Err(Refused));
         let mut buttons = Buttons::default();
@@ -722,7 +773,8 @@ mod tests {
         let mut keys = Keys::default();
         keys.set(Act::Up, 1, Scancode::W).unwrap();
         keys.clear(Act::Grab, 0);
-        keys.set(Act::Grab, 1, Scancode::Kp0).unwrap();
+        keys.clear(Act::Left, 1);
+        keys.clear(Act::Left, 2);
         keys.set(Act::Pause, 2, Scancode::P).unwrap();
         let mut buttons = Buttons::default();
         buttons.set(Act::Time, 0, Pad::LeftTrigger).unwrap();
@@ -731,7 +783,10 @@ mod tests {
         keys.write(&mut prefs);
         buttons.write(&mut prefs);
         let text = prefs.text();
+        assert!(text.contains("key left = Left\n"), "{text}");
         assert!(text.contains("key up = Up, W\n"), "{text}");
+        let grab = "key grab = , Keypad 0, Keypad .\n";
+        assert!(text.contains(grab), "{text}");
         assert!(text.contains("key pause = , P\n"), "{text}");
         assert!(text.contains("key menu = \n"), "{text}");
         assert!(text.contains("button time = lefttrigger\n"), "{text}");
@@ -741,11 +796,46 @@ mod tests {
     }
 
     #[test]
+    fn the_keypad_joins_an_older_file_and_then_stays_as_chosen() {
+        use Scancode::*;
+        let read = |text: &str| Keys::read(&Preferences::parse(text));
+        assert_eq!(read(""), Keys::default());
+        // As the version before wrote it, with the first keys.
+        let old = "key left = Left\nkey right = Right\nkey up = Up\nkey down = Down\n\
+                   key grab = Left Shift\nkey jump left = Keypad 7\nkey jump right = Keypad 9\n";
+        assert_eq!(read(old), Keys::default());
+        let slots = |keys: &Keys, act| [0, 1, 2].map(|slot| keys.get(act, slot));
+        // It never takes a chosen key's place, nor a key with another action.
+        let keys = read(
+            "key left = A, B, C\nkey right = D, F\nkey up = , W, E\nkey down = S, Keypad 8\n\
+             key grab = Keypad 5\nkey jump left = \n",
+        );
+        assert_eq!(slots(&keys, Act::Left), [Some(A), Some(B), Some(C)]);
+        assert_eq!(slots(&keys, Act::Right), [Some(D), Some(F), Some(Kp6)]);
+        assert_eq!(slots(&keys, Act::Up), [None, Some(W), Some(E)]);
+        assert_eq!(slots(&keys, Act::Down), [Some(S), Some(Kp8), Some(Kp2)]);
+        assert_eq!(
+            slots(&keys, Act::Grab),
+            [Some(Kp5), Some(Kp0), Some(KpPeriod)]
+        );
+        assert_eq!(slots(&keys, Act::JumpLeft), [None; 3], "it was cleared");
+        assert_eq!(slots(&keys, Act::JumpRight), [Some(Kp9), None, None]);
+        let keys = read("key up = , W, E\n");
+        assert_eq!(slots(&keys, Act::Up), [Some(Kp8), Some(W), Some(E)]);
+        // Once listed, a keypad key the player cleared stays cleared.
+        let mut keys = read(old);
+        keys.clear(Act::Grab, 1);
+        keys.clear(Act::Right, 2);
+        let mut prefs = Preferences::parse(old);
+        keys.write(&mut prefs);
+        assert_eq!(read(&prefs.text()), keys);
+    }
+
+    #[test]
     fn the_jumps_join_an_older_file_without_taking_its_keys() {
         let old = "key grab = Left Shift, Keypad 7\nbutton up = a\n";
         let prefs = Preferences::parse(old);
         let keys = Keys::read(&prefs);
-        assert_eq!(keys.get(Act::Grab, 2), None, "it had two keys at most");
         assert_eq!(keys.action(Scancode::Kp7), Some(Act::Grab));
         assert_eq!(keys.get(Act::JumpLeft, 0), None);
         assert_eq!(keys.action(Scancode::Kp9), Some(Act::JumpRight));

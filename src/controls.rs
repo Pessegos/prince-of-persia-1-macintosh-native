@@ -1289,14 +1289,15 @@ mod tests {
         assert_eq!(page.note, "Swapped with Right");
         assert_eq!(host.keys.get(Act::Right, 0), Some(Scancode::Left));
         // Into an empty slot it only leaves the other.
-        page.focus = 1;
+        let empty = Act::Up as usize * KEY_SLOTS + 2;
+        page.focus = empty;
         press(&mut page, &mut host, &[Keycode::Return]);
         page.bind_key(Scancode::Space, &mut host);
         assert_eq!(page.note, "Taken from Show time left");
         page.focus = 5;
         assert!(page.takes_undo());
         page.undo(&mut host);
-        assert_eq!((page.focus, page.note.as_str()), (1, "Change undone"));
+        assert_eq!((page.focus, page.note.as_str()), (empty, "Change undone"));
         assert_eq!(host.keys.action(Scancode::Space), Some(Act::Time));
         page.undo(&mut host);
         assert_eq!(host.keys, Keys::default());

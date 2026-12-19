@@ -2072,21 +2072,10 @@ fn submit_score(
 
 const LAST_NAME: &str = "last name";
 
-/// The keys the player chose, then the keypad. A chosen key does only what
-/// it was chosen for, and a key moved to another action no longer acts.
+/// A key does only what it was chosen for.
 fn latch(input: &mut Input, key: Scancode, bound: &Keys) {
-    use Scancode::*;
     if let Some(act) = bound.action(key) {
         act.hold(input);
-        return;
-    }
-    match key {
-        Kp1 | Kp4 => input.left = true,
-        Kp3 | Kp6 => input.right = true,
-        Kp8 => input.up = true,
-        Kp2 | Kp5 => input.down = true,
-        Kp0 => input.shift = true,
-        _ => (),
     }
 }
 
@@ -2305,6 +2294,7 @@ mod tests {
             LCtrl,
             RCtrl,
             Kp0,
+            KpPeriod,
             LAlt,
             LGui,
             CapsLock,
@@ -2402,6 +2392,14 @@ mod tests {
         assert_eq!(keys, Input::default());
         latch(&mut keys, Scancode::U, &bound);
         assert_eq!(keys.jump, Some(Jump::Left));
+        // So do the rest of it: cleared, they leave the Prince alone.
+        let mut keys = Input::default();
+        latch(&mut keys, Scancode::Kp1, &bound);
+        assert!(keys.left);
+        bound.clear(Act::Left, 2);
+        let mut keys = Input::default();
+        latch(&mut keys, Scancode::Kp1, &bound);
+        assert_eq!(keys, Input::default());
     }
 
     #[test]
