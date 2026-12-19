@@ -1089,7 +1089,10 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                         }
                         dirty = true;
                         continue;
-                    } else if repeat && !(menu.is_some() && repeats(key)) {
+                    } else if repeat
+                        && !(repeats(key) && menu.as_ref().is_some_and(|m| m.preview.is_none()))
+                    {
+                        // The preview changes the whole picture: once a press.
                         continue;
                     } else if alt && key == Keycode::Return {
                         action = Some(Command::FullScreen);
@@ -1393,14 +1396,9 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                             Err(e) => Err(e.to_string()),
                         }
                     }
-                    Command::SetFilter(filter) => {
-                        host.filter = filter;
-                        prefs.filter = filter;
-                        prefs.write(dir).map(|()| Outcome::Continue)
-                    }
-                    Command::SetIntegerScaling(on) => {
-                        host.integer_scaling = on;
-                        prefs.integer_scaling = on;
+                    Command::SetDisplay(filter, whole) => {
+                        (host.filter, host.integer_scaling) = (filter, whole);
+                        (prefs.filter, prefs.integer_scaling) = (filter, whole);
                         prefs.write(dir).map(|()| Outcome::Continue)
                     }
                     Command::Controller => {
@@ -1777,8 +1775,9 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
         // A direction held on a controller moves through a menu again and
         // again, as a held key does.
         let steering = typing || menu.is_some() || map.is_some() || session.prompt();
+        let previewing = menu.as_ref().is_some_and(|open| open.preview.is_some());
         match &pads {
-            Some(pads) if steering && host.controller && focus => {
+            Some(pads) if steering && !previewing && host.controller && focus => {
                 if let Some(button) = repeat.due(Instant::now(), |b| pads.holds(b)) {
                     if typing {
                         pad::name_button(button, &mut session.name, NAME_LIMIT);
@@ -1860,12 +1859,14 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 None => {
                     // Pages that can be wide keep their own layout at any size.
                     let own = menu.as_ref().is_some_and(GameMenu::own_layout) && replay.is_none();
+                    let tried = menu.as_ref().and_then(|open| open.preview);
                     place = if own {
                         Place::default()
                     } else {
+                        let (filter, whole) = tried.unwrap_or((host.filter, host.integer_scaling));
                         Place {
-                            whole: host.integer_scaling,
-                            filter: host.filter,
+                            whole,
+                            filter,
                             ..Place::default()
                         }
                     };

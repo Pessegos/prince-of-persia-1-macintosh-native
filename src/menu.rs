@@ -79,8 +79,8 @@ pub enum Command {
     Music,
     SetSpeed(Speed),
     FullScreen,
-    SetFilter(Filter),
-    SetIntegerScaling(bool),
+    /// The picture's filter, and whether it keeps to whole multiples.
+    SetDisplay(Filter, bool),
     Challenge,
     Mute,
     MenuSounds,
@@ -184,6 +184,7 @@ enum Item {
     DisplayPage,
     Filter,
     IntegerScaling,
+    Preview,
     FullScreen,
     LevelColours,
     PotionSize,
@@ -270,6 +271,18 @@ const CHOICE: usize = 1000;
 /// What is left of the bar for starting the level again.
 const RESTART_TRACK: ui::Rgb = [72; 3];
 
+/// The preview's controls at the foot of the picture, and the key that each
+/// stands for, by where it ends: the filter's name between its two arrows,
+/// the size, and the two ways out.
+const PREVIEW: Rect = Rect::new(0, 380, 639, 399);
+const PREVIEW_KEYS: [(i32, Keycode); 5] = [
+    (110, Keycode::Left),
+    (220, Keycode::Right),
+    (352, Keycode::Up),
+    (510, Keycode::Return),
+    (639, Keycode::Escape),
+];
+
 const DIALOG: Rect = Rect::centred(400, 166);
 const ABOUT: Rect = Rect::centred(400, 184);
 const HALL: Rect = Rect::centred(432, 300);
@@ -302,6 +315,9 @@ pub struct GameMenu {
     dropdown: Option<usize>,
     /// The volume the pointer holds.
     drag: Option<Slider>,
+    /// The filter and size being tried on the paused picture, with the page
+    /// out of the way until they are kept or given up.
+    pub preview: Option<(Filter, bool)>,
     pub controls: Controls,
     pub saves: Option<SaveBrowser>,
     pub gallery: Option<Gallery>,
@@ -328,6 +344,7 @@ impl GameMenu {
             options_back_to_menu: false,
             dropdown: None,
             drag: None,
+            preview: None,
             controls: Controls::default(),
             saves: None,
             gallery: None,
@@ -346,6 +363,7 @@ impl GameMenu {
         self.focus = 0;
         self.dropdown = None;
         self.drag = None;
+        self.preview = None;
         self.controls = Controls::default();
     }
 
@@ -488,6 +506,7 @@ impl GameMenu {
         self.viewer = None;
         self.dropdown = None;
         self.drag = None;
+        self.preview = None;
         self.focus = match self.page {
             Page::Saves if saving => 3,
             Page::Saves => 4,
@@ -572,6 +591,7 @@ impl GameMenu {
                     },
                     Row::new(Item::IntegerScaling, "Integer scaling", size)
                         .checked(host.integer_scaling),
+                    Row::new(Item::Preview, "Preview", ""),
                     back("Back"),
                 ]
             }
@@ -693,12 +713,15 @@ impl GameMenu {
         Rect::new(row.left, top, row.right, top + ROW - 1)
     }
 
-    fn choose(&mut self, item: Item, index: usize) -> Option<Command> {
+    fn choose(&mut self, view: &View<'_>, item: Item, index: usize) -> Option<Command> {
         self.dropdown = None;
         match item {
             Item::LevelColours => Some(SetLevelColours(index == 1)),
             Item::PotionSize => Some(SetSmallPotions(index == 1)),
-            Item::Filter => Filter::ALL.get(index).copied().map(SetFilter),
+            Item::Filter => {
+                let filter = *Filter::ALL.get(index)?;
+                Some(SetDisplay(filter, view.host.integer_scaling))
+            }
             Item::Speed => Some(SetSpeed(if index == 1 {
                 Speed::Dos
             } else {
@@ -768,7 +791,11 @@ impl GameMenu {
                 self.focus = 0;
                 None
             }
-            Item::IntegerScaling => Some(SetIntegerScaling(!view.host.integer_scaling)),
+            Item::IntegerScaling => Some(SetDisplay(view.host.filter, !view.host.integer_scaling)),
+            Item::Preview => {
+                self.preview = Some((view.host.filter, view.host.integer_scaling));
+                None
+            }
             Item::FullScreen => Some(FullScreen),
             Item::Screenshots => Some(Gallery),
             Item::Challenge => Some(Challenge),
@@ -783,6 +810,29 @@ impl GameMenu {
             Item::Back => self.back(),
             Item::LevelColours | Item::PotionSize | Item::Filter | Item::Speed => None,
         }
+    }
+
+    /// A key while the preview is up, or the control that stands for it.
+    fn preview_key(&mut self, key: Keycode) -> Option<Command> {
+        let (filter, whole) = self.preview.as_mut()?;
+        let turned = |by| Filter::ALL[(*filter as usize + by) % Filter::ALL.len()];
+        match key {
+            Keycode::Left => *filter = turned(Filter::ALL.len() - 1),
+            Keycode::Right => *filter = turned(1),
+            Keycode::Up | Keycode::Down => *whole = !*whole,
+            Keycode::Return | Keycode::KpEnter | Keycode::Space => {
+                return self.preview.take().map(|(f, w)| SetDisplay(f, w));
+            }
+            Keycode::Escape => self.preview = None,
+            _ => (),
+        }
+        None
+    }
+
+    /// The preview's control at a point, if any.
+    fn preview_hit(x: i32, y: i32) -> Option<usize> {
+        let on = PREVIEW.contains(x, y);
+        on.then(|| PREVIEW_KEYS.iter().position(|&(end, _)| x <= end))?
     }
 
     fn set_volume(view: &View<'_>, slider: Slider, level: i32) -> Option<Command> {
@@ -812,6 +862,9 @@ impl GameMenu {
         session: &Session,
         host: &mut Host,
     ) -> Option<Command> {
+        if self.preview.is_some() {
+            return self.preview_key(key);
+        }
         if self.page == Page::Saves {
             let browser = self.saves.as_mut()?;
             return match browser.key(key, shift) {
@@ -850,7 +903,7 @@ impl GameMenu {
             let count = Self::choices(item).len();
             match key {
                 Keycode::Return | Keycode::KpEnter | Keycode::Space => {
-                    return self.choose(item, chosen);
+                    return self.choose(view, item, chosen);
                 }
                 Keycode::Up | Keycode::Left => {
                     self.dropdown = Some((chosen + count - 1) % count);
@@ -1035,6 +1088,10 @@ impl GameMenu {
         y: i32,
         click: bool,
     ) -> Option<Command> {
+        if self.preview.is_some() {
+            let control = Self::preview_hit(x, y).filter(|_| click)?;
+            return self.preview_key(PREVIEW_KEYS[control].1);
+        }
         if self.page == Page::Saves {
             let browser = self.saves.as_mut()?;
             return match browser.pointer(x, y, click) {
@@ -1078,7 +1135,7 @@ impl GameMenu {
             let index = hit.filter(|&i| i >= CHOICE).map(|i| i - CHOICE);
             if let Some(index) = index {
                 if click {
-                    return self.choose(item, index);
+                    return self.choose(view, item, index);
                 }
                 self.dropdown = Some(index);
             } else if click {
@@ -1132,6 +1189,10 @@ impl GameMenu {
     /// What the pointer would press at a point, if anything.
     pub fn pointed(&self, session: &Session, host: &Host, x: i32, y: i32) -> Option<Target> {
         let view = &View { session, host };
+        if self.preview.is_some() {
+            let control = Self::preview_hit(x, y)?;
+            return self.on_page(Some(Target::new(2, control)));
+        }
         self.on_page(match self.page {
             Page::Saves => self.saves.as_ref()?.pointed(x, y),
             Page::Shots => self.gallery.as_ref()?.pointed(x, y),
@@ -1144,6 +1205,10 @@ impl GameMenu {
     /// What Enter would press now, if anything.
     pub fn focused(&self, session: &Session, host: &Host) -> Option<Target> {
         let view = &View { session, host };
+        if let Some((filter, whole)) = self.preview {
+            let chosen = 2 * filter as usize + usize::from(whole);
+            return self.on_page(Some(Target::new(1, chosen)));
+        }
         self.on_page(match self.page {
             Page::Saves => self.saves.as_ref()?.focused(),
             Page::Shots => self.gallery.as_ref()?.focused(),
@@ -1225,6 +1290,10 @@ impl GameMenu {
     }
 
     pub fn render(&self, canvas: &mut Canvas<'_>, view: &View<'_>) {
+        if let Some((filter, whole)) = self.preview {
+            Self::render_preview(canvas, filter, whole, view.host.no_tubes);
+            return;
+        }
         canvas.dim(ui::DIM);
         match self.page {
             Page::Saves => {
@@ -1402,7 +1471,10 @@ impl GameMenu {
             canvas.chevron(right, y, if selected { ui::ACCENT } else { ui::TEXT });
             return;
         }
-        if matches!(row.item, Item::SoundPage | Item::DisplayPage | Item::Map) {
+        if matches!(
+            row.item,
+            Item::SoundPage | Item::DisplayPage | Item::Preview | Item::Map
+        ) {
             canvas.arrow(
                 right,
                 y + 1,
@@ -1421,6 +1493,30 @@ impl GameMenu {
                 Some(right - end - 12),
             );
         }
+    }
+
+    /// The preview's one bar, under the picture as it would be.
+    fn render_preview(canvas: &mut Canvas<'_>, filter: Filter, whole: bool, no_tubes: bool) {
+        let (top, middle) = (PREVIEW.top, PREVIEW.middle().1);
+        canvas.fill(PREVIEW, ui::PANEL);
+        for (x, _) in &PREVIEW_KEYS[1..4] {
+            canvas.line((*x, top + 2), (*x, PREVIEW.bottom - 2), ui::ROW_EDGE);
+        }
+        canvas.arrow(12, top + 4, -1, ui::ACCENT);
+        canvas.arrow(208, top + 4, 1, ui::ACCENT);
+        let name = if no_tubes && matches!(filter, Filter::Macintosh | Filter::Arcade) {
+            "CRT unavailable"
+        } else {
+            FILTERS[filter as usize]
+        };
+        canvas.text_middle(name, 110, middle, ui::ACCENT, 176);
+        for (tip, back) in [(top + 4, top + 8), (top + 15, top + 11)] {
+            canvas.polygon(&[(230, back), (234, tip), (238, back)], ui::ACCENT, None);
+        }
+        let size = if whole { "Integer" } else { "Fit" };
+        canvas.text_middle(size, 294, middle, ui::ACCENT, 100);
+        canvas.text_middle("Enter  Apply", 431, middle, ui::TEXT, 146);
+        canvas.text_middle("Esc  Back", 575, middle, ui::TEXT, 118);
     }
 
     /// F3's buttons, drawn as the PoP2 port's 0.8 release draws them:
@@ -1880,6 +1976,64 @@ mod tests {
                 assert_eq!(menu.back(), (!from_menu).then_some(Close), "{page:?}");
             }
         }
+    }
+
+    #[test]
+    fn the_preview_tries_a_filter_and_a_size_and_keeps_or_gives_up_both() {
+        use Filter::*;
+        let mut menu = GameMenu::new(Page::Display);
+        menu.focus = 2;
+        let start = Some((Sharp, false));
+        menu.preview = start;
+        for (key, shown) in [
+            (Keycode::Right, (Macintosh, false)),
+            (Keycode::Right, (Arcade, false)),
+            (Keycode::Right, (Original, false)),
+            (Keycode::Right, (Sharp, false)),
+            (Keycode::Left, (Original, false)),
+            (Keycode::Left, (Arcade, false)),
+            (Keycode::Up, (Arcade, true)),
+            (Keycode::Down, (Arcade, false)),
+            (Keycode::Up, (Arcade, true)),
+            (Keycode::Tab, (Arcade, true)),
+        ] {
+            assert_eq!(menu.preview_key(key), None);
+            assert_eq!(menu.preview, Some(shown), "{key:?}");
+        }
+        let kept = menu.preview_key(Keycode::Return);
+        assert_eq!(kept, Some(SetDisplay(Arcade, true)));
+        assert_eq!((menu.page, menu.focus), (Page::Display, 2));
+        assert_eq!(menu.preview, None);
+        menu.preview = start;
+        assert_eq!(menu.preview_key(Keycode::Escape), None);
+        assert_eq!((menu.page, menu.preview), (Page::Display, None));
+        // Another page gives it up too.
+        menu.preview = start;
+        menu.show(Page::Options);
+        assert_eq!(menu.preview, None);
+        menu.preview = start;
+        assert_eq!(menu.menu_key(), None);
+        assert_eq!((menu.page, menu.preview), (Page::Menu, None));
+    }
+
+    #[test]
+    fn the_preview_bar_answers_clicks_and_the_picture_above_it_does_not() {
+        let key = |x, y| GameMenu::preview_hit(x, y).map(|i| PREVIEW_KEYS[i].1);
+        for (x, stands_for) in [
+            (0, Keycode::Left),
+            (12, Keycode::Left),
+            (208, Keycode::Right),
+            (234, Keycode::Up),
+            (294, Keycode::Up),
+            (431, Keycode::Return),
+            (575, Keycode::Escape),
+            (639, Keycode::Escape),
+        ] {
+            assert_eq!(key(x, 390), Some(stands_for), "{x}");
+            assert_eq!(key(x, 379), None, "{x}");
+        }
+        assert_eq!(key(-1, 390), None);
+        assert_eq!(key(640, 390), None);
     }
 
     #[test]
