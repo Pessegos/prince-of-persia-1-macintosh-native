@@ -23,6 +23,11 @@ The port doesn't include or automatically download the game files. Links to inde
 
 <br/>
 
+I need to write a better read me, but basically the core gameplay is pretty much done. It was 100x times easier than PoP2 due to the available source code and different sources.<br/>I'm working on making the original gameplay more fluid, with cool toggles and features. Most noticeable one is probably being able to play in the DOS speed. The original speed feels like slowmo.
+I'm also porting the PoP2 features for PoP1 to get both ports consistent.
+
+<br/>
+
 ## Default Controls
 
 | Key               | Controller        | Action                                         |
