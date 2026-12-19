@@ -656,6 +656,10 @@ impl GameMenu {
 
     /// What a row does when chosen.
     fn activate(&mut self, view: &View<'_>) -> Option<Command> {
+        // These pages have buttons in place of rows.
+        if matches!(self.page, Page::Confirm | Page::About | Page::Hall) {
+            return self.press();
+        }
         let rows = self.rows(view);
         let row = rows.get(self.focus)?;
         if !row.enabled {
@@ -1141,7 +1145,7 @@ impl GameMenu {
             return None;
         }
         if self.page == Page::Confirm {
-            return self.confirm();
+            return self.press();
         }
         let rows = self.rows(view);
         if let Some(Item::Volume(slider)) = rows.get(index).map(|r| r.item) {
@@ -1157,8 +1161,9 @@ impl GameMenu {
         self.drag = None;
     }
 
-    fn confirm(&mut self) -> Option<Command> {
-        if self.focus == 1 {
+    /// Press the chosen button of a page without rows.
+    fn press(&mut self) -> Option<Command> {
+        if self.page == Page::Confirm && self.focus == 1 {
             Some(New)
         } else {
             self.back()
@@ -1869,6 +1874,20 @@ mod tests {
         let mut menu = GameMenu::new(Page::Menu);
         menu.show(Page::Confirm);
         assert_eq!(menu.focus, 0);
+    }
+
+    #[test]
+    fn the_buttons_of_pages_without_rows_can_be_pressed() {
+        let mut question = GameMenu::new(Page::Confirm);
+        assert_eq!(question.press(), Some(Close));
+        question.focus = 1;
+        assert_eq!(question.press(), Some(New));
+        for page in [Page::About, Page::Hall] {
+            assert_eq!(GameMenu::new(page).press(), Some(Close), "{page:?}");
+            let mut menu = GameMenu::new(Page::Menu);
+            menu.show(page);
+            assert_eq!((menu.press(), menu.page), (None, Page::Menu));
+        }
     }
 
     #[test]
