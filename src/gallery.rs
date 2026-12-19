@@ -974,10 +974,11 @@ mod tests {
     use super::*;
 
     use crate::host;
+    use pop1mac::preferences::Filter;
 
     fn png(folder: &Path, name: &str) {
         let rgb = vec![90u8; WIDTH * HEIGHT * 3];
-        let saved = host::save_screenshot(folder, &rgb, WIDTH, &[], 1).unwrap();
+        let saved = host::save_screenshot(folder, &rgb, WIDTH, &[], 1, Filter::Sharp).unwrap();
         std::fs::rename(folder.join(saved), folder.join(name)).unwrap();
     }
 
@@ -1202,7 +1203,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let rgb = vec![90u8; WIDTH * HEIGHT * 3];
         for i in 0..40 {
-            let saved = host::save_screenshot(dir.path(), &rgb, WIDTH, &[], 2).unwrap();
+            let saved =
+                host::save_screenshot(dir.path(), &rgb, WIDTH, &[], 2, Filter::Sharp).unwrap();
             let name = format!("Shot {i}.png");
             std::fs::rename(dir.path().join(saved), dir.path().join(name)).unwrap();
         }
@@ -1288,7 +1290,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut rgb = vec![0u8; WIDTH * HEIGHT * 3];
         rgb[..3].copy_from_slice(&[200, 100, 50]);
-        let name = host::save_screenshot(dir.path(), &rgb, WIDTH, &[], 3).unwrap();
+        let name = host::save_screenshot(dir.path(), &rgb, WIDTH, &[], 3, Filter::Sharp).unwrap();
         let (w, h, read) = host::load_png(&dir.path().join(name)).unwrap();
         assert_eq!((w, h), (WIDTH * 3, HEIGHT * 3));
         assert_eq!(&read[..9], &[200, 100, 50, 200, 100, 50, 200, 100, 50]);

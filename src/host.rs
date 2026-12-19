@@ -1,7 +1,13 @@
 //! What the window needs from the system: size, aspect, icon, pointer, and a
 //! log for errors that have no console to go to.
-use crate::overlay::{Overlay, compose};
-use pop1mac::screen::{HEIGHT, WIDTH};
+use crate::{
+    overlay::{Overlay, compose},
+    tube::{self, Monitor},
+};
+use pop1mac::{
+    preferences::Filter,
+    screen::{HEIGHT, WIDTH},
+};
 use sdl3::video::Window;
 use std::{
     io::Write,
@@ -122,13 +128,15 @@ pub fn enlarged(rgb: &[u8], width: usize, scale: usize) -> Vec<u8> {
 
 /// Save a picture as tall as the game's and `width` wide (640, or a wide
 /// page's) as a PNG, `scale` times larger with what the window shows over
-/// it, and return its file name.
+/// it, and return its file name. A tube is worked out for that size, so a
+/// larger one shows more of it.
 pub fn save_screenshot(
     folder: &Path,
     rgb: &[u8],
     width: usize,
     overlays: &[Overlay],
     scale: usize,
+    filter: Filter,
 ) -> Result<String, String> {
     use sdl3::sys::{pixels::SDL_PIXELFORMAT_RGB24, surface};
     std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
@@ -144,7 +152,15 @@ pub fn save_screenshot(
     let c_path =
         std::ffi::CString::new(path.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
     let scale = scale.clamp(1, 4);
-    let mut picture = compose(rgb, width, overlays, scale);
+    let mut picture = if let Some(tube) = tube::of(filter) {
+        let mut monitor = Monitor::default();
+        let page = compose(rgb, width, overlays, 1);
+        monitor.show(&page, tube, (width * scale, HEIGHT * scale));
+        let pixels = monitor.pixels.as_chunks::<4>().0;
+        pixels.iter().flat_map(|&[r, g, b, _]| [r, g, b]).collect()
+    } else {
+        compose(rgb, width, overlays, scale)
+    };
     let (width, height) = ((width * scale) as i32, (HEIGHT * scale) as i32);
     // SAFETY: the surface borrows `picture`, which outlives it, and is
     // destroyed before returning.

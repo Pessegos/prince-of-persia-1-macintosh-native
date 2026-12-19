@@ -5,7 +5,7 @@ use crate::{
     overlay::Overlay,
     ui::Photo,
 };
-use pop1mac::screen::HEIGHT;
+use pop1mac::{preferences::Filter, screen::HEIGHT};
 use std::{
     path::PathBuf,
     sync::{
@@ -194,6 +194,7 @@ pub struct Job {
     pub width: usize,
     pub overlays: Vec<Overlay>,
     pub scale: usize,
+    pub filter: Filter,
 }
 
 /// Writes screenshots one after another, in the order they were taken.
@@ -209,8 +210,14 @@ impl Writer {
         let (send, done) = channel();
         let thread = std::thread::spawn(move || {
             for job in taken {
-                let saved =
-                    save_screenshot(&job.folder, &job.rgb, job.width, &job.overlays, job.scale);
+                let saved = save_screenshot(
+                    &job.folder,
+                    &job.rgb,
+                    job.width,
+                    &job.overlays,
+                    job.scale,
+                    job.filter,
+                );
                 if send.send(saved).is_err() {
                     return;
                 }
@@ -248,6 +255,7 @@ impl Drop for Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::overlay::compose;
     use pop1mac::screen::WIDTH;
 
     const CELL: (i32, i32) = (96, 60);
@@ -272,7 +280,7 @@ mod tests {
             .map(|i| (i / 7 % 251) as u8)
             .collect();
         let shot = |scale| {
-            let name = save_screenshot(dir.path(), &rgb, WIDTH, &[], scale).unwrap();
+            let name = save_screenshot(dir.path(), &rgb, WIDTH, &[], scale, Filter::Sharp).unwrap();
             dir.path().join(name)
         };
         let (one, three) = (shot(1), shot(3));
@@ -300,6 +308,31 @@ mod tests {
     }
 
     #[test]
+    fn a_screenshot_is_plain_unless_a_tube_is_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let rgb: Vec<u8> = (0..WIDTH * HEIGHT * 3)
+            .map(|i| (i / 3 % WIDTH / 3) as u8)
+            .collect();
+        let shot = |filter, scale| {
+            let name = save_screenshot(dir.path(), &rgb, WIDTH, &[], scale, filter).unwrap();
+            let (width, height, pixels) = load_png(&dir.path().join(name)).unwrap();
+            assert_eq!((width, height), (WIDTH * scale, HEIGHT * scale));
+            pixels
+        };
+        let plain = compose(&rgb, WIDTH, &[], 2);
+        assert!(shot(Filter::Original, 1) == rgb);
+        assert!(shot(Filter::Original, 2) == plain && shot(Filter::Sharp, 2) == plain);
+        let tubes = [Filter::Macintosh, Filter::Arcade].map(|filter| shot(filter, 2));
+        assert!(tubes[0] != plain && tubes[1] != plain && tubes[0] != tubes[1]);
+        // What it shows is the same picture, not a brighter or darker one.
+        let mean = |rgb: &[u8]| rgb.iter().map(|&v| f64::from(v)).sum::<f64>() / rgb.len() as f64;
+        for tube in &tubes {
+            let (lit, plain) = (mean(tube), mean(&plain));
+            assert!((lit - plain).abs() < 4.0, "{lit} for {plain}");
+        }
+    }
+
+    #[test]
     fn every_screenshot_taken_is_written_before_the_game_ends() {
         let dir = tempfile::tempdir().unwrap();
         let writer = Writer::new();
@@ -310,6 +343,7 @@ mod tests {
                 width: WIDTH,
                 overlays: Vec::new(),
                 scale: 2,
+                filter: Filter::Original,
             });
         }
         drop(writer);

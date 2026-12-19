@@ -5,7 +5,7 @@ use pop1mac::{
     data::GameData,
     game::Status,
     mixer::RATE,
-    preferences::Preferences,
+    preferences::{Filter, Preferences},
     save::{HighScores, Options},
     screen::{HEIGHT, Screen, WIDTH},
     session::{Mode, Session},
@@ -40,10 +40,11 @@ use crate::{
     keypad::HeldShift,
     menu::{self, Command, GameMenu, Host, Page, Slider, View},
     menu_sound::{self, MenuSound, Note},
-    overlay::{Layer, Overlay},
+    overlay::{Layer, Overlay, compose},
     pad::{self, Pads},
     pictures::{Job, Writer},
     saves::{self, SaveBrowser},
+    tube::{self, Monitor, Tube},
     ui::{Answers, Canvas, Photo, Target},
     viewer::{self, Replay},
 };
@@ -357,6 +358,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     keep_aspect(&window);
     set_icon(&window);
     let mut host = Host {
+        filter: prefs.filter,
         integer_scaling: prefs.integer_scaling,
         level_colours: prefs.level_colours,
         small_potions: prefs.small_potions,
@@ -394,9 +396,6 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     let creator = canvas.texture_creator();
     let mut texture =
         creator.create_texture_streaming(PixelFormat::RGB24, WIDTH as u32, HEIGHT as u32)?;
-    // At a scale that is not whole, every game pixel still comes out the
-    // same size, with only its edges blended, as in the PoP2 port.
-    scale_mode(&mut texture, SDL_ScaleMode::PIXELART);
     let mut pixels = vec![0; WIDTH * HEIGHT * 3];
     // The picture as the game drew it, before menus and notices.
     let mut clean = pixels.clone();
@@ -404,6 +403,11 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     let mut shown: Vec<Overlay> = Vec::new();
     let mut place = Place::default();
     let mut texture_width = WIDTH;
+    // The picture on a tube, at the window's own size. If the window cannot
+    // take one, the plain picture stays until the game starts again.
+    let mut monitor = Monitor::default();
+    let mut lit = None;
+    let no_tubes = std::cell::Cell::new(false);
     // Photos in a page (save previews, screenshots) at their own size, kept
     // while they are shown.
     let mut sharp: Vec<(*const u8, sdl3::render::Texture)> = Vec::new();
@@ -419,10 +423,8 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 width as u32,
                 HEIGHT as u32,
             )?;
-            scale_mode(&mut texture, SDL_ScaleMode::PIXELART);
             texture_width = width;
         }
-        texture.update(None, pixels, width * 3)?;
         // Full screen bars stay black whatever the map drew last.
         canvas.set_draw_color(sdl3::pixels::Color::BLACK);
         canvas.clear();
@@ -431,11 +433,31 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             let (x, y, width, height) = frame.rect(x, y, width, height);
             sdl3::render::FRect::new(x, y, width, height)
         };
-        canvas.copy(
-            &texture,
-            None,
-            within(0.0, 0.0, width as f32, HEIGHT as f32),
-        )?;
+        let whole = within(0.0, 0.0, width as f32, HEIGHT as f32);
+        let mode = plain_mode(place.filter);
+        let tube = tube::of(place.filter).filter(|_| !no_tubes.get());
+        let mut on_tube = false;
+        if let Some(tube) = tube {
+            // The tube shows what lies over the page too.
+            let page = compose(pixels, width, overlays, 1);
+            let size = (frame.width, frame.height);
+            match light_up(&creator, &mut lit, &mut monitor, &page, tube, size) {
+                Ok(lit) => {
+                    canvas.copy(lit, None, whole)?;
+                    on_tube = true;
+                }
+                Err(error) => {
+                    log(dir, &format!("CRT filters unavailable: {error}"));
+                    no_tubes.set(true);
+                }
+            }
+        }
+        if !on_tube {
+            texture.update(None, pixels, width * 3)?;
+            scale_mode(&mut texture, mode);
+            canvas.copy(&texture, None, whole)?;
+        }
+        let overlays = if on_tube { &[] } else { overlays };
         sharp.retain(|(key, _)| {
             overlays
                 .iter()
@@ -460,7 +482,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 Layer::Lifted(photo) => {
                     // Part of this page: made again each time, never kept.
                     let mut made = photo_texture(&creator, photo)?;
-                    scale_mode(&mut made, SDL_ScaleMode::PIXELART);
+                    scale_mode(&mut made, mode);
                     canvas.copy(&made, None, dst)?;
                     continue;
                 }
@@ -1076,10 +1098,11 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     } else if key == Keycode::F8 {
                         // Shift+F8 does the opposite of the page's "With menus".
                         let (scale, with_menus) = shot_settings(&prefs);
-                        let (picture, width, over) = if with_menus != shift {
-                            (&pixels, place.units, &shown[..])
+                        // With them it has the filter too, at its own size.
+                        let (picture, width, over, filter) = if with_menus != shift {
+                            (&pixels, place.units, &shown[..], place.filter)
                         } else {
-                            (&clean, WIDTH, &[][..])
+                            (&clean, WIDTH, &[][..], Filter::Original)
                         };
                         writer.save(Job {
                             folder: shots_folder(dir, &prefs),
@@ -1087,6 +1110,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                             width,
                             overlays: over.to_vec(),
                             scale,
+                            filter,
                         });
                     } else if key == Keycode::F2 && !typing && !naming {
                         note = Some(Note::Click);
@@ -1369,6 +1393,11 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                             Err(e) => Err(e.to_string()),
                         }
                     }
+                    Command::SetFilter(filter) => {
+                        host.filter = filter;
+                        prefs.filter = filter;
+                        prefs.write(dir).map(|()| Outcome::Continue)
+                    }
                     Command::SetIntegerScaling(on) => {
                         host.integer_scaling = on;
                         prefs.integer_scaling = on;
@@ -1484,6 +1513,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                             width: WIDTH,
                             overlays: Vec::new(),
                             scale,
+                            filter: Filter::Original,
                         });
                         Ok(Outcome::Continue)
                     }
@@ -1823,16 +1853,21 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     place = Place {
                         units,
                         shift,
-                        whole: false,
+                        ..Place::default()
                     };
                     WIDTH as i32 + spread
                 }
                 None => {
                     // Pages that can be wide keep their own layout at any size.
                     let own = menu.as_ref().is_some_and(GameMenu::own_layout) && replay.is_none();
-                    place = Place {
-                        whole: host.integer_scaling && !own,
-                        ..Place::default()
+                    place = if own {
+                        Place::default()
+                    } else {
+                        Place {
+                            whole: host.integer_scaling,
+                            filter: host.filter,
+                            ..Place::default()
+                        }
                     };
                     WIDTH as i32
                 }
@@ -1884,7 +1919,9 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             }
             shown = page.take_overlays();
             present(&mut canvas, &pixels, &shown, place)?;
-            dirty = false;
+            // The Display page says at once that a filter did not come up.
+            dirty = no_tubes.get() != host.no_tubes;
+            host.no_tubes = no_tubes.get();
         }
         if !smoke {
             // A replay draws every frame, as the game does.
@@ -1950,6 +1987,52 @@ fn scale_mode(texture: &mut Texture, mode: SDL_ScaleMode) {
     unsafe {
         sdl3::sys::render::SDL_SetTextureScaleMode(texture.raw(), mode);
     }
+}
+
+/// How the plain picture changes size: each game pixel the nearest whole
+/// screen pixels, or all of one size with only their edges blended, which is
+/// what the PoP2 port calls Sharp. A renderer that cannot blend them shows
+/// the first.
+fn plain_mode(filter: Filter) -> SDL_ScaleMode {
+    if filter == Filter::Original {
+        SDL_ScaleMode::NEAREST
+    } else {
+        SDL_ScaleMode::PIXELART
+    }
+}
+
+/// The page on a tube of this size, kept from one picture to the next so
+/// that only the rows that change go to the graphics card.
+fn light_up<'a, 't>(
+    creator: &'a TextureCreator<WindowContext>,
+    lit: &'t mut Option<Texture<'a>>,
+    monitor: &mut Monitor,
+    page: &[u8],
+    tube: &'static Tube,
+    (width, height): (u32, u32),
+) -> Result<&'t Texture<'a>> {
+    let stride = width as usize * 4;
+    let mut rows = monitor.show(page, tube, (width as usize, height as usize));
+    let kept = lit.take().filter(|texture| {
+        let size = texture.query();
+        (size.width, size.height) == (width, height)
+    });
+    let mut texture = match kept {
+        Some(texture) => texture,
+        None => {
+            rows = 0..height as usize;
+            let mut made = creator.create_texture_streaming(PixelFormat::RGBA32, width, height)?;
+            made.set_blend_mode(sdl3::render::BlendMode::None);
+            scale_mode(&mut made, SDL_ScaleMode::NEAREST);
+            made
+        }
+    };
+    if !rows.is_empty() {
+        let part = sdl3::rect::Rect::new(0, rows.start as i32, width, rows.len() as u32);
+        let bytes = &monitor.pixels[rows.start * stride..rows.end * stride];
+        texture.update(part, bytes, stride)?;
+    }
+    Ok(lit.insert(texture))
 }
 
 /// A photo's pixels as a texture, clear where a cut-out is.
@@ -2136,6 +2219,7 @@ struct Place {
     shift: i32,
     /// In whole multiples of its own pixels.
     whole: bool,
+    filter: Filter,
 }
 
 impl Default for Place {
@@ -2144,6 +2228,7 @@ impl Default for Place {
             units: WIDTH,
             shift: 0,
             whole: false,
+            filter: Filter::Sharp,
         }
     }
 }

@@ -39,6 +39,8 @@ mod saves;
 #[cfg(feature = "desktop")]
 mod scroll;
 #[cfg(feature = "desktop")]
+mod tube;
+#[cfg(feature = "desktop")]
 mod ui;
 #[cfg(feature = "desktop")]
 mod viewer;

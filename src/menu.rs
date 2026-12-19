@@ -12,6 +12,7 @@ use crate::{
 };
 use pop1mac::{
     chapters::Chapter,
+    preferences::Filter,
     session::{Mode, Session},
     timing::Speed,
 };
@@ -25,6 +26,9 @@ use std::{borrow::Cow, path::PathBuf};
 #[derive(Default)]
 pub struct Host {
     pub fullscreen: bool,
+    pub filter: Filter,
+    /// The window could not show a tube, so the picture stays plain.
+    pub no_tubes: bool,
     pub integer_scaling: bool,
     /// The picture's size in the window, in pixels.
     pub picture: (u32, u32),
@@ -75,6 +79,7 @@ pub enum Command {
     Music,
     SetSpeed(Speed),
     FullScreen,
+    SetFilter(Filter),
     SetIntegerScaling(bool),
     Challenge,
     Mute,
@@ -177,6 +182,7 @@ enum Item {
     Volume(Slider),
     SoundPage,
     DisplayPage,
+    Filter,
     IntegerScaling,
     FullScreen,
     LevelColours,
@@ -245,6 +251,8 @@ const TOOLS_ROWS: [Rect; 5] = [
 ];
 const LEVEL_COLOURS: [&str; 2] = ["Macintosh", "DOS 1.3-1.4"];
 const POTION_SIZES: [&str; 2] = ["Original", "Proportional"];
+/// The filters, as `Filter::ALL` has them.
+const FILTERS: [&str; 4] = ["Original", "Sharp", "CRT Macintosh", "CRT Arcade"];
 const SPEEDS: [&str; 2] = ["Macintosh", "DOS"];
 
 const ROW: i32 = 22;
@@ -558,6 +566,10 @@ impl GameMenu {
                 let (width, height) = host.picture;
                 let size = format!("{width} x {height}");
                 vec![
+                    Row {
+                        value: Some(FILTERS[host.filter as usize]),
+                        ..Row::new(Item::Filter, "Filter", "")
+                    },
                     Row::new(Item::IntegerScaling, "Integer scaling", size)
                         .checked(host.integer_scaling),
                     back("Back"),
@@ -669,6 +681,7 @@ impl GameMenu {
         match item {
             Item::LevelColours => &LEVEL_COLOURS,
             Item::PotionSize => &POTION_SIZES,
+            Item::Filter => &FILTERS,
             Item::Speed => &SPEEDS,
             _ => &[],
         }
@@ -685,6 +698,7 @@ impl GameMenu {
         match item {
             Item::LevelColours => Some(SetLevelColours(index == 1)),
             Item::PotionSize => Some(SetSmallPotions(index == 1)),
+            Item::Filter => Filter::ALL.get(index).copied().map(SetFilter),
             Item::Speed => Some(SetSpeed(if index == 1 {
                 Speed::Dos
             } else {
@@ -767,7 +781,7 @@ impl GameMenu {
             Item::Peaceful => Some(Peaceful),
             Item::God => Some(God),
             Item::Back => self.back(),
-            Item::LevelColours | Item::PotionSize | Item::Speed => None,
+            Item::LevelColours | Item::PotionSize | Item::Filter | Item::Speed => None,
         }
     }
 
@@ -1272,6 +1286,9 @@ impl GameMenu {
                     "Left/Right 5%   Shift 1%"
                 };
                 canvas.text(hint, right, y, ui::MUTED, Align::Right, None);
+            }
+            if self.page == Page::Display && view.host.no_tubes {
+                canvas.text("CRT unavailable", right, y, ui::ERROR, Align::Right, None);
             }
         }
         if self.page != Page::Menu {
