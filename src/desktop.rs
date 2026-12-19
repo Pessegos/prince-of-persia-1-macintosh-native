@@ -19,7 +19,9 @@ use sdl3::{
     messagebox::{MessageBoxFlag, show_simple_message_box},
     mouse::MouseButton,
     pixels::PixelFormat,
-    sys::render::SDL_RendererLogicalPresentation,
+    render::{Texture, TextureCreator},
+    sys::{render::SDL_RendererLogicalPresentation, surface::SDL_ScaleMode},
+    video::WindowContext,
 };
 use std::{
     error::Error,
@@ -37,9 +39,10 @@ use crate::{
         screenshot_dir, set_icon,
     },
     menu::{self, Command, GameMenu, Host, Page, Slider, View},
+    overlay::{Layer, Overlay},
     pad::{self, Pads},
     saves::{self, SaveBrowser},
-    ui::{Canvas, Overlay},
+    ui::{Canvas, Photo},
     viewer::{self, Replay},
 };
 
@@ -390,16 +393,12 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
         creator.create_texture_streaming(PixelFormat::RGB24, WIDTH as u32, HEIGHT as u32)?;
     // At a scale that is not whole, every game pixel still comes out the
     // same size, with only its edges blended, as in the PoP2 port.
-    // SAFETY: the texture is alive and belongs to this renderer.
-    unsafe {
-        sdl3::sys::render::SDL_SetTextureScaleMode(
-            texture.raw(),
-            sdl3::sys::surface::SDL_ScaleMode::PIXELART,
-        );
-    }
+    scale_mode(&mut texture, SDL_ScaleMode::PIXELART);
     let mut pixels = vec![0; WIDTH * HEIGHT * 3];
     // The picture as the game drew it, before menus and notices.
     let mut clean = pixels.clone();
+    // What the window drew sharp over the page, for F8 to keep too.
+    let mut shown: Vec<Overlay> = Vec::new();
     // Where the page was last drawn: the picture's width, as wide as a wide
     // window for a wide page, and the page's left edge in it.
     let mut place = (WIDTH, 0);
@@ -419,13 +418,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 width as u32,
                 HEIGHT as u32,
             )?;
-            // SAFETY: the texture is alive and belongs to this renderer.
-            unsafe {
-                sdl3::sys::render::SDL_SetTextureScaleMode(
-                    texture.raw(),
-                    sdl3::sys::surface::SDL_ScaleMode::PIXELART,
-                );
-            }
+            scale_mode(&mut texture, SDL_ScaleMode::PIXELART);
             texture_width = width;
         }
         let letterbox = SDL_RendererLogicalPresentation::LETTERBOX;
@@ -437,81 +430,79 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
         canvas.set_draw_color(sdl3::pixels::Color::BLACK);
         canvas.clear();
         canvas.copy(&texture, None, None)?;
-        sharp.retain(|(key, _)| overlays.iter().any(|o| o.photo.rgb.as_ptr() == *key));
+        sharp.retain(|(key, _)| {
+            overlays
+                .iter()
+                .filter_map(Overlay::photo)
+                .any(|photo| photo.rgb.as_ptr() == *key)
+        });
         let (out_w, out_h) = canvas.output_size()?;
         let scale = (out_w as f32 / width as f32).min(out_h as f32 / HEIGHT as f32);
         for overlay in overlays {
-            let photo = &overlay.photo;
             let rect = overlay.rect;
             let (w, h) = (rect.right - rect.left + 1, rect.bottom - rect.top + 1);
             let dst =
                 sdl3::render::FRect::new(rect.left as f32, rect.top as f32, w as f32, h as f32);
-            if overlay.lifted {
-                // Part of this page: made again each time, never kept.
-                let mut made = creator.create_texture_static(
-                    PixelFormat::RGB24,
-                    photo.width as u32,
-                    photo.height as u32,
-                )?;
-                made.update(None, &photo.rgb, photo.width * 3)?;
-                // SAFETY: the texture is alive and belongs to this renderer.
-                unsafe {
-                    sdl3::sys::render::SDL_SetTextureScaleMode(
-                        made.raw(),
-                        sdl3::sys::surface::SDL_ScaleMode::PIXELART,
-                    );
+            let photo = match &overlay.layer {
+                Layer::Photo(photo) => photo,
+                Layer::Lifted(photo) => {
+                    // Part of this page: made again each time, never kept.
+                    let mut made = photo_texture(&creator, photo)?;
+                    scale_mode(&mut made, SDL_ScaleMode::PIXELART);
+                    canvas.copy(&made, None, dst)?;
+                    continue;
                 }
-                canvas.copy(&made, None, dst)?;
-                continue;
-            }
+                Layer::Words(words) => {
+                    // Already the window's own pixels.
+                    let Some(raster) = words.raster(scale) else {
+                        continue;
+                    };
+                    let [r, g, b] = overlay.lit(words.colour);
+                    let rgba: Vec<u8> = raster
+                        .alpha
+                        .iter()
+                        .flat_map(|&alpha| [r, g, b, alpha])
+                        .collect();
+                    let mut made = creator.create_texture_static(
+                        PixelFormat::RGBA32,
+                        raster.width as u32,
+                        raster.height as u32,
+                    )?;
+                    made.update(None, &rgba, raster.width * 4)?;
+                    made.set_blend_mode(sdl3::render::BlendMode::Blend);
+                    scale_mode(&mut made, SDL_ScaleMode::NEAREST);
+                    let dst = sdl3::render::FRect::new(
+                        raster.x as f32 / scale,
+                        raster.y as f32 / scale,
+                        raster.width as f32 / scale,
+                        raster.height as f32 / scale,
+                    );
+                    canvas.copy(&made, None, dst)?;
+                    continue;
+                }
+                Layer::Shade(alpha) => {
+                    canvas.set_blend_mode(sdl3::render::BlendMode::Blend);
+                    canvas.set_draw_color(sdl3::pixels::Color::RGBA(0, 0, 0, *alpha));
+                    canvas.fill_rect(dst)?;
+                    canvas.set_blend_mode(sdl3::render::BlendMode::None);
+                    continue;
+                }
+            };
             let key = photo.rgb.as_ptr();
             if !sharp.iter().any(|(k, _)| *k == key) {
-                let made = match &photo.mask {
-                    Some(mask) => {
-                        let mut made = creator.create_texture_static(
-                            PixelFormat::RGBA32,
-                            photo.width as u32,
-                            photo.height as u32,
-                        )?;
-                        let rgba: Vec<u8> = photo
-                            .rgb
-                            .as_chunks::<3>()
-                            .0
-                            .iter()
-                            .zip(mask.iter())
-                            .flat_map(|(&[r, g, b], &a)| [r, g, b, a])
-                            .collect();
-                        made.update(None, &rgba, photo.width * 4)?;
-                        made.set_blend_mode(sdl3::render::BlendMode::Blend);
-                        made
-                    }
-                    None => {
-                        let mut made = creator.create_texture_static(
-                            PixelFormat::RGB24,
-                            photo.width as u32,
-                            photo.height as u32,
-                        )?;
-                        made.update(None, &photo.rgb, photo.width * 3)?;
-                        made
-                    }
-                };
-                sharp.push((key, made));
+                sharp.push((key, photo_texture(&creator, photo)?));
             }
             let Some((_, made)) = sharp.iter_mut().find(|(k, _)| *k == key) else {
                 continue;
             };
+            // A dialog's veil dims the photos under it.
+            made.set_color_mod(overlay.light, overlay.light, overlay.light);
             if photo.mask.is_some() {
                 // A cut-out comes out at the window's own pixels, each the
                 // nearest of its own, as the PoP2 port resizes its quill.
                 let across = (w as f32 * scale).round().max(1.0);
                 let down = photo.height_at(w as f32 * scale).round().max(1.0);
-                // SAFETY: the texture is alive and belongs to this renderer.
-                unsafe {
-                    sdl3::sys::render::SDL_SetTextureScaleMode(
-                        made.raw(),
-                        sdl3::sys::surface::SDL_ScaleMode::NEAREST,
-                    );
-                }
+                scale_mode(made, SDL_ScaleMode::NEAREST);
                 let dst = sdl3::render::FRect::new(
                     rect.left as f32,
                     rect.top as f32,
@@ -523,14 +514,11 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             }
             // Shrinking averages; growing keeps the pixels square.
             let mode = if w as f32 * scale < photo.width as f32 {
-                sdl3::sys::surface::SDL_ScaleMode::LINEAR
+                SDL_ScaleMode::LINEAR
             } else {
-                sdl3::sys::surface::SDL_ScaleMode::PIXELART
+                SDL_ScaleMode::PIXELART
             };
-            // SAFETY: the texture is alive and belongs to this renderer.
-            unsafe {
-                sdl3::sys::render::SDL_SetTextureScaleMode(made.raw(), mode);
-            }
+            scale_mode(made, mode);
             canvas.copy(made, None, dst)?;
         }
         if !canvas.present() {
@@ -1027,13 +1015,13 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     } else if key == Keycode::F8 {
                         // Shift+F8 does the opposite of the page's "With menus".
                         let (scale, with_menus) = shot_settings(&prefs);
-                        let (picture, width) = if with_menus != shift {
-                            (&pixels, place.0)
+                        let (picture, width, over) = if with_menus != shift {
+                            (&pixels, place.0, &shown[..])
                         } else {
-                            (&clean, WIDTH)
+                            (&clean, WIDTH, &[][..])
                         };
-                        let saved =
-                            save_screenshot(&shots_folder(dir, &prefs), picture, width, scale);
+                        let folder = shots_folder(dir, &prefs);
+                        let saved = save_screenshot(&folder, picture, width, over, scale);
                         if let Err(error) = &saved {
                             log(dir, error);
                         }
@@ -1370,7 +1358,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     Command::Capture => {
                         let (scale, _) = shot_settings(&prefs);
                         let folder = shots_folder(dir, &prefs);
-                        let saved = save_screenshot(&folder, &clean, WIDTH, scale);
+                        let saved = save_screenshot(&folder, &clean, WIDTH, &[], scale);
                         if let Some(gallery) = menu.as_mut().and_then(|open| open.gallery.as_mut())
                         {
                             match &saved {
@@ -1701,8 +1689,8 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             if (typing || naming) && host.controller && host.pad_name.is_some() {
                 menu::name_hint(&mut page, host.pad_style);
             }
-            let overlays = page.take_overlays();
-            present(&mut canvas, &pixels, &overlays)?;
+            shown = page.take_overlays();
+            present(&mut canvas, &pixels, &shown)?;
             dirty = false;
         }
         if !smoke {
@@ -1711,6 +1699,39 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             std::thread::sleep(Duration::from_millis(if stopped { 16 } else { 4 }));
         }
     }
+}
+
+/// How a texture changes size on its way to the window.
+fn scale_mode(texture: &mut Texture, mode: SDL_ScaleMode) {
+    // SAFETY: the texture is alive and belongs to the window's renderer.
+    unsafe {
+        sdl3::sys::render::SDL_SetTextureScaleMode(texture.raw(), mode);
+    }
+}
+
+/// A photo's pixels as a texture, clear where a cut-out is.
+fn photo_texture<'a>(
+    creator: &'a TextureCreator<WindowContext>,
+    photo: &Photo,
+) -> Result<Texture<'a>> {
+    let (width, height) = (photo.width as u32, photo.height as u32);
+    let Some(mask) = &photo.mask else {
+        let mut made = creator.create_texture_static(PixelFormat::RGB24, width, height)?;
+        made.update(None, &photo.rgb, photo.width * 3)?;
+        return Ok(made);
+    };
+    let mut made = creator.create_texture_static(PixelFormat::RGBA32, width, height)?;
+    let rgba: Vec<u8> = photo
+        .rgb
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip(mask.iter())
+        .flat_map(|(&[r, g, b], &a)| [r, g, b, a])
+        .collect();
+    made.update(None, &rgba, photo.width * 4)?;
+    made.set_blend_mode(sdl3::render::BlendMode::Blend);
+    Ok(made)
 }
 
 fn ticks(start: Instant) -> u64 {

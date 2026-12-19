@@ -194,7 +194,7 @@ pub enum Reply {
 enum Focus {
     Tab(usize),
     List,
-    /// The chosen save's name beside the tabs, with its quill.
+    /// The chosen save's name, with its quill.
     Rename,
     Button(usize),
 }
@@ -221,34 +221,47 @@ enum Dialog {
 
 /// The page fills the room above the strip where the game shows its time.
 const PANEL: Rect = Rect::new(16, 8, 623, 375);
-const TABS: [Rect; 2] = [Rect::new(36, 44, 166, 72), Rect::new(176, 44, 306, 72)];
+const TABS: [Rect; 2] = [Rect::new(36, 44, 140, 70), Rect::new(146, 44, 250, 70)];
+/// The line under the tabs.
+const RULE_Y: i32 = 79;
 const LIST_LEFT: i32 = 36;
-const LIST_RIGHT: i32 = 276;
-const LIST_TOP: i32 = 94;
+const LIST_RIGHT: i32 = 266;
+/// The list as narrow as it gets, with the name beside the preview.
+const NARROW_RIGHT: i32 = 234;
+const LIST_TOP: i32 = 90;
 const ROW: i32 = 42;
 const VISIBLE: usize = 5;
+/// Between the list and the preview.
+const GAP: i32 = 16;
+/// The preview's frame, around the room at half the page's size: at twice
+/// that, in the window as it opens, it shows the game's own pixels.
 const PREVIEW: Rect = Rect::new(
-    292,
+    603 - PREVIEW_WIDTH as i32 - 1,
     LIST_TOP,
-    292 + PREVIEW_WIDTH as i32 + 1,
+    603,
     LIST_TOP + PREVIEW_HEIGHT as i32 + 1,
 );
-/// The chosen save's full name and the quill that renames it, beside the
-/// tabs and over the preview.
-const NAME: Rect = Rect::new(318, 44, 603, 72);
+/// How much narrower the preview is in a 16:9 window, which leaves the name
+/// and details beside it the room they have in the PoP2 port.
+const PREVIEW_GIVES: i32 = 28;
+/// How tall the chosen save's name is with the quill that renames it,
+/// whether it takes one line or two.
+const NAME_HEIGHT: i32 = 22;
 /// How far down a long name's second line is.
-const NAME_LINE: i32 = 14;
+const NAME_LINE: i32 = 11;
+/// Where the lettering starts, past the quill.
+const NAME_INDENT: i32 = 24;
 const RENAME_TIP: &str = "Rename save";
 /// How much wider than the classic page the wide page grows, as the PoP2
-/// port's saves page grows up to about 2:1: here a little further, so that
-/// the name beside the preview has room for its lettering.
+/// port's saves page grows up to about 2:1: here a little further.
 pub const WIDE_LIMIT: i32 = 220;
-/// From how much wider (a 2:1 window) the name and details go beside the
+/// From how much wider (a 16:9 window) the name and details go beside the
 /// preview, as on the PoP2 port's wide page; a narrower wide page gives the
-/// list and the name its room instead.
-const BESIDE_FROM: i32 = 160;
-/// Rows between the details beside the preview.
-const DETAIL_LINE: i32 = 18;
+/// list its room instead.
+const BESIDE_FROM: i32 = ui::WIDE_SPREAD;
+/// Rows between the details, under the preview and beside it.
+const DETAIL_LINE: i32 = 12;
+const DETAIL_LINE_BESIDE: i32 = 14;
 const DIALOG: Rect = Rect::centred(400, 166);
 const FIELD: Rect = Rect::new(
     DIALOG.left + 24,
@@ -266,8 +279,6 @@ pub struct SaveBrowser {
     focus: Focus,
     /// The pointer rests on the name, which shows how to rename it.
     over_name: bool,
-    /// The lines the chosen save's name took when last drawn.
-    name_rows: Cell<usize>,
     /// How much wider than the classic page it was last drawn.
     spread: Cell<i32>,
     dialog: Option<Dialog>,
@@ -302,7 +313,6 @@ impl SaveBrowser {
             scroll: 0,
             focus: Focus::List,
             over_name: false,
-            name_rows: Cell::new(1),
             spread: Cell::new(0),
             dialog: None,
             dialog_focus: 1,
@@ -395,18 +405,18 @@ impl SaveBrowser {
     }
 
     fn button_rects(&self) -> Vec<Rect> {
-        let (top, bottom) = (PANEL.bottom - 42, PANEL.bottom - 12);
+        let (top, bottom) = (PANEL.bottom - 40, PANEL.bottom - 12);
         // A wide page keeps the buttons' sizes and moves the actions to its
         // right edge.
         let spread = self.spread.get();
         let mut rects = vec![
-            Rect::new(36, top, 148, bottom),
-            Rect::new(158, top, 270, bottom),
+            Rect::new(36, top, 106, bottom),
+            Rect::new(114, top, 196, bottom),
         ];
         if self.save_mode {
-            rects.push(Rect::new(330, top, 466, bottom).moved(spread));
+            rects.push(Rect::new(348, top, 470, bottom).moved(spread));
         }
-        rects.push(Rect::new(476, top, 603, bottom).moved(spread));
+        rects.push(Rect::new(478, top, 603, bottom).moved(spread));
         rects
     }
 
@@ -425,30 +435,41 @@ impl SaveBrowser {
         self.spread.get() >= BESIDE_FROM
     }
 
-    /// How much wider than the classic list the list is: all of a wide
-    /// page's extra room, until the name goes beside the preview.
-    fn list_growth(&self) -> i32 {
-        if self.beside() { 0 } else { self.spread.get() }
-    }
-
+    /// Past a 16:9 page, the preview first takes back its full size, then
+    /// the list and the name beside the preview share what is left.
     fn list_right(&self) -> i32 {
-        LIST_RIGHT + self.list_growth()
+        let spread = self.spread.get();
+        if self.beside() {
+            NARROW_RIGHT + (spread - BESIDE_FROM - PREVIEW_GIVES).max(0) / 2
+        } else {
+            LIST_RIGHT + spread
+        }
     }
 
     fn preview(&self) -> Rect {
-        PREVIEW.moved(self.list_growth())
+        let left = self.list_right() + GAP;
+        let width = if self.beside() {
+            let gives = PREVIEW_GIVES - (self.spread.get() - BESIDE_FROM);
+            PREVIEW.width() - gives.max(0)
+        } else {
+            PREVIEW.width()
+        };
+        // The frame around the room in its own shape.
+        let room = (width - 1) * PREVIEW_HEIGHT as i32 / PREVIEW_WIDTH as i32;
+        Rect::new(left, PREVIEW.top, left + width, PREVIEW.top + room + 1)
     }
 
-    /// The chosen save's name with its quill: beside the tabs, as wide as
-    /// the page allows, or at the top of the column beside the preview.
+    /// The chosen save's name with its quill: under the preview, or at the
+    /// top of the column beside it.
     fn name_rect(&self) -> Rect {
-        let right = NAME.right + self.spread.get();
-        if self.beside() {
-            let left = self.preview().right + 10;
-            Rect::new(left, LIST_TOP, right, LIST_TOP + NAME.bottom - NAME.top)
+        let preview = self.preview();
+        let (left, top) = if self.beside() {
+            (preview.right + 10, LIST_TOP)
         } else {
-            Rect::new(NAME.left, NAME.top, right, NAME.bottom)
-        }
+            (preview.left, preview.bottom + 1)
+        };
+        let right = PREVIEW.right + self.spread.get();
+        Rect::new(left, top, right, top + NAME_HEIGHT)
     }
 
     /// Dialogs stay in the middle of a wide page.
@@ -715,9 +736,7 @@ impl SaveBrowser {
                 Focus::Tab(_) => (),
             },
             Keycode::Down => match self.focus {
-                Focus::Tab(_) | Focus::Rename if !self.slots.is_empty() => {
-                    self.focus = Focus::List;
-                }
+                Focus::Tab(_) if !self.slots.is_empty() => self.focus = Focus::List,
                 Focus::Tab(_) | Focus::Rename => self.focus = Focus::Button(buttons - 1),
                 Focus::List if self.selected + 1 < self.slots.len() => self.selected += 1,
                 Focus::List => self.focus = Focus::Button(buttons - 1),
@@ -730,12 +749,12 @@ impl SaveBrowser {
             Keycode::Left | Keycode::Right => {
                 let right = key == Keycode::Right;
                 match self.focus {
-                    // The name stands to the right of the tabs and the list.
+                    // The name stands to the right of the list.
                     Focus::Tab(1) | Focus::List if right && self.can_rename() => {
                         self.focus = Focus::Rename;
                     }
                     Focus::Tab(_) => self.focus = Focus::Tab(usize::from(right)),
-                    Focus::Rename if !right => self.focus = Focus::Tab(1),
+                    Focus::Rename if !right => self.focus = Focus::List,
                     Focus::Button(i) => {
                         self.focus = Focus::Button(if right {
                             (i + 1).min(buttons - 1)
@@ -785,7 +804,7 @@ impl SaveBrowser {
             }
             return Reply::None;
         }
-        self.over_name = self.can_rename() && self.name_area().contains(x, y);
+        self.over_name = self.can_rename() && self.name_rect().contains(x, y);
         if self.over_name {
             if click {
                 self.focus = Focus::Rename;
@@ -834,7 +853,8 @@ impl SaveBrowser {
             1 => "1 save".to_string(),
             n => format!("{n} saves"),
         };
-        canvas.text(&count, panel.right - 20, 20, ui::MUTED, Align::Right, None);
+        let at = (panel.right - 20, 22);
+        canvas.small(&count, at, ui::MUTED, Align::Right, None);
         for (i, (rect, label)) in TABS.into_iter().zip(["Save", "Load"]).enumerate() {
             let shown = usize::from(!self.save_mode) == i;
             let focused = self.focus == Focus::Tab(i) && self.dialog.is_none();
@@ -860,16 +880,10 @@ impl SaveBrowser {
                 None,
             );
         }
-        canvas.line((36, 83), (panel.right - 20, 83), ui::RULE);
+        canvas.line((36, RULE_Y), (panel.right - 20, RULE_Y), ui::RULE);
         if self.slots.is_empty() {
-            canvas.text(
-                "No saved games yet",
-                (LIST_LEFT + list_right) / 2,
-                LIST_TOP + 60,
-                ui::MUTED,
-                Align::Centre,
-                None,
-            );
+            let at = ((LIST_LEFT + list_right) / 2, LIST_TOP + 60);
+            canvas.small("No saved games yet", at, ui::MUTED, Align::Centre, None);
         }
         for (index, slot) in self.slots.iter().enumerate() {
             let Some(rect) = self.row_rect(index) else {
@@ -889,46 +903,24 @@ impl SaveBrowser {
                 },
             );
             let name_colour = if chosen { ui::ACTIVE } else { ui::TEXT };
-            canvas.text(
-                &slot.name,
-                rect.left + 10,
-                rect.top + 4,
-                name_colour,
-                Align::Left,
-                Some(rect.width() - 20),
-            );
+            // The name over the level and what is left of the hour.
+            let (left, right) = (rect.left + 8, rect.right - 8);
+            let (first, second) = (rect.top + 8, rect.top + 24);
+            let room = Some(right - left);
+            canvas.small(&slot.name, (left, first), name_colour, Align::Left, room);
             let level = match slot.save {
                 Some(save) => format!("Level {}", save.level),
                 None => "Unavailable".into(),
             };
-            canvas.text(
-                &level,
-                rect.left + 10,
-                rect.top + 21,
-                ui::ACCENT,
-                Align::Left,
-                None,
-            );
-            if self.current.as_ref() == Some(&slot.path) {
-                canvas.text(
-                    "Current",
-                    rect.right - 10,
-                    rect.top + 21,
-                    ui::ACTIVE,
-                    Align::Right,
-                    None,
-                );
+            canvas.small(&level, (left, second), ui::ACCENT, Align::Left, None);
+            let (note, colour) = if self.current.as_ref() == Some(&slot.path) {
+                ("Current".to_string(), ui::ACTIVE)
             } else if let Some(save) = slot.save {
-                let left = format!("{} min", save.minutes_left());
-                canvas.text(
-                    &left,
-                    rect.right - 10,
-                    rect.top + 21,
-                    ui::MUTED,
-                    Align::Right,
-                    None,
-                );
-            }
+                (format!("{} min", save.minutes_left()), ui::MUTED)
+            } else {
+                continue;
+            };
+            canvas.small(&note, (right, second), colour, Align::Right, None);
         }
         if self.scroll > 0 {
             canvas.polygon(
@@ -967,35 +959,14 @@ impl SaveBrowser {
             if self.beside() {
                 self.render_details_beside(canvas, slot);
             } else {
-                let y = preview.bottom + 8;
-                canvas.text(&slot.date, preview.right, y, ui::MUTED, Align::Right, None);
-                if let Some(save) = slot.save {
-                    let details =
-                        format!("{} minutes left   Life {}", save.minutes_left(), save.hp);
-                    canvas.text(resume(save), preview.left, y, ui::MUTED, Align::Left, None);
-                    canvas.text(&details, preview.left, y + 20, ui::MUTED, Align::Left, None);
-                } else {
-                    canvas.text(
-                        "Save unavailable",
-                        preview.left,
-                        y,
-                        ui::ERROR,
-                        Align::Left,
-                        None,
-                    );
-                }
+                self.render_details_below(canvas, slot);
             }
         }
         if !self.status.is_empty() {
             let colour = if self.error { ui::ERROR } else { ui::ACCENT };
-            canvas.text(
-                &self.status,
-                LIST_LEFT,
-                LIST_TOP + VISIBLE as i32 * ROW + 4,
-                colour,
-                Align::Left,
-                Some(list_right - LIST_LEFT),
-            );
+            let at = (LIST_LEFT, LIST_TOP + VISIBLE as i32 * ROW + 6);
+            let room = Some(list_right - LIST_LEFT);
+            canvas.small(&self.status, at, colour, Align::Left, room);
         }
         for (i, (rect, &button)) in self.button_rects().iter().zip(self.buttons()).enumerate() {
             let focused = self.focus == Focus::Button(i) && self.dialog.is_none();
@@ -1017,11 +988,30 @@ impl SaveBrowser {
         }
     }
 
+    /// Under the name, in line with it, as on the PoP2 port's classic page.
+    fn render_details_below(&self, canvas: &mut Canvas<'_>, slot: &Slot) {
+        let name = self.name_rect();
+        let (left, right) = (name.left + NAME_INDENT, name.right);
+        let first = name.bottom + 3;
+        let second = first + DETAIL_LINE;
+        canvas.small(&slot.date, (right, first), ui::MUTED, Align::Right, None);
+        let Some(save) = slot.save else {
+            let at = (left, first);
+            canvas.small("Save unavailable", at, ui::ERROR, Align::Left, None);
+            return;
+        };
+        let minutes = format!("{} minutes left", save.minutes_left());
+        let life = format!("Life {}", save.hp);
+        canvas.small(resume(save), (left, first), ui::MUTED, Align::Left, None);
+        canvas.small(&minutes, (left, second), ui::MUTED, Align::Left, None);
+        canvas.small(&life, (right, second), ui::MUTED, Align::Right, None);
+    }
+
     /// Beside the preview, as on the PoP2 port's wide page: one detail on
     /// each line, the last level with the preview's foot, clear of the name
     /// and of the Rename tip under it, so that pointing moves nothing.
     fn render_details_beside(&self, canvas: &mut Canvas<'_>, slot: &Slot) {
-        let name = self.name_area();
+        let name = self.name_rect();
         let (left, room) = (name.left, name.width());
         let mut lines: Vec<(String, Rgb)> = Vec::new();
         match slot.save {
@@ -1029,11 +1019,10 @@ impl SaveBrowser {
             None => lines.push(("Save unavailable".into(), ui::ERROR)),
         }
         // A date too long for the column gives its time a line of its own.
-        if canvas.text_width(&slot.date) <= room {
+        if canvas.small_width(&slot.date) <= room {
             lines.push((slot.date.clone(), ui::MUTED));
         } else {
-            let mut parts = slot.date.splitn(2, "  ");
-            for part in parts.by_ref().take(2) {
+            for part in slot.date.splitn(2, "  ") {
                 lines.push((part.trim().to_string(), ui::MUTED));
             }
         }
@@ -1041,12 +1030,12 @@ impl SaveBrowser {
             lines.push((format!("{} minutes left", save.minutes_left()), ui::MUTED));
             lines.push((format!("Life {}", save.hp), ui::MUTED));
         }
-        let last = self.preview().bottom - 13;
-        let below_tip = name.bottom + 2 + 17 + 8;
-        let top = (last - (lines.len() as i32 - 1) * DETAIL_LINE).max(below_tip);
+        let last = self.preview().bottom - 6;
+        let below_tip = name.bottom + 2 + 17 + 6;
+        let top = (last - (lines.len() as i32 - 1) * DETAIL_LINE_BESIDE).max(below_tip);
         for (i, (line, colour)) in lines.iter().enumerate() {
-            let y = top + i as i32 * DETAIL_LINE;
-            canvas.text(line, left, y, *colour, Align::Left, Some(room));
+            let at = (left, top + i as i32 * DETAIL_LINE_BESIDE);
+            canvas.small(line, at, *colour, Align::Left, Some(room));
         }
     }
 
@@ -1056,64 +1045,52 @@ impl SaveBrowser {
     /// Drawn last, so the tip stays over the preview.
     fn render_name(&self, canvas: &mut Canvas<'_>) {
         let Some(slot) = self.slot() else {
-            self.name_rows.set(1);
             return;
         };
         let usable = self.can_rename();
         let modal = self.dialog.is_some();
         let name = self.name_rect();
-        let left = if usable {
-            name.left + 30
+        let left = if usable || !self.beside() {
+            name.left + NAME_INDENT
         } else {
-            name.left + 8
+            name.left
         };
-        let room = name.right - 8 - left;
+        let room = name.right - left;
         let lines = name_lines(canvas, &slot.name, room);
-        self.name_rows.set(lines.len());
-        let area = self.name_area();
         let lit = usable && !modal && self.focus == Focus::Rename;
         if lit {
-            canvas.fill(area, ui::ACTIVE_FIELD);
+            canvas.fill(name, ui::ACTIVE_FIELD);
         }
+        let middle = (name.top + name.bottom + 1) as f32 / 2.0;
         if usable && let Some(quill) = rename_quill() {
-            // Level with the middle of the name, one line or two.
             let height = quill.height_at(quill_width(&quill) as f32);
-            let top = (area.top + area.bottom + 1) as f32 / 2.0 - height / 2.0;
-            canvas.cut_out(
-                name.left + 8,
-                top.round() as i32,
-                quill_width(&quill),
-                &quill,
-            );
+            let top = (middle - height / 2.0).round() as i32;
+            canvas.cut_out(name.left + 2, top, quill_width(&quill), &quill);
         }
         let colour = if lit { ui::ACTIVE } else { ui::ACCENT };
+        // Level with the middle of the quill, one line or two.
+        let height = 7 + (lines.len() as i32 - 1) * NAME_LINE;
+        let top = (middle - height as f32 / 2.0).round() as i32;
         for (i, line) in lines.iter().enumerate() {
-            let y = name.top + 8 + i as i32 * NAME_LINE;
-            let end = canvas.text(line, left, y, colour, Align::Left, Some(room));
+            let at = (left, top + i as i32 * NAME_LINE);
             if lit {
-                canvas.line((left, y + 13), (end - 1, y + 13), ui::ACTIVE);
+                canvas.small_underlined(line, at, colour, room);
+            } else {
+                canvas.small(line, at, colour, Align::Left, Some(room));
             }
         }
         if usable && self.over_name && !modal {
-            let width = canvas.text_width(RENAME_TIP) + 16;
-            let tip = Rect::new(
-                name.right - width,
-                area.bottom + 2,
-                name.right,
-                area.bottom + 19,
-            );
+            let width = canvas.small_width(RENAME_TIP) + 16;
+            let top = if self.beside() {
+                name.bottom + 2
+            } else {
+                name.top - 19
+            };
+            let tip = Rect::new(name.right - width, top, name.right, top + 17);
             canvas.fill(tip, ui::SELECTED);
-            let (x, y) = tip.middle();
-            canvas.text_middle(RENAME_TIP, x, y, ui::TEXT, width);
             canvas.lift(tip);
+            canvas.small_middle(RENAME_TIP, tip.middle(), ui::TEXT, width);
         }
-    }
-
-    /// The name with its quill: one line high, or two for a long name.
-    fn name_area(&self) -> Rect {
-        let extra = (self.name_rows.get().clamp(1, 2) as i32 - 1) * NAME_LINE;
-        let name = self.name_rect();
-        Rect::new(name.left, name.top, name.right, name.bottom + extra)
     }
 
     fn render_dialog(&self, canvas: &mut Canvas<'_>, dialog: &Dialog) {
@@ -1202,6 +1179,7 @@ impl SaveBrowser {
         {
             canvas.button(rect, label, i == self.dialog_focus);
         }
+        canvas.lift(dialog_rect);
     }
 }
 
@@ -1257,7 +1235,7 @@ fn quill_width(quill: &Photo) -> i32 {
 /// it two, broken where the two come out most alike, at a space if there
 /// is one, as the PoP2 port breaks it.
 fn name_lines(canvas: &Canvas<'_>, name: &str, room: i32) -> Vec<String> {
-    if canvas.text_width(name) <= room {
+    if canvas.small_width(name) <= room {
         return vec![name.to_string()];
     }
     let breaks: Vec<usize> = name.char_indices().skip(1).map(|(i, _)| i).collect();
@@ -1365,44 +1343,56 @@ mod tests {
         let mut pixels = vec![0; WIDTH * pop1mac::screen::HEIGHT * 3];
         let mut canvas = Canvas::new(&mut pixels, &font, &font);
         let mut page = browser(2, false);
-        let long = "The long climb to the vizier's tower at dawn";
+        let name = page.name_rect();
+        assert_eq!(name.right, 603);
+        let room = name.width() - NAME_INDENT;
+        // The longest name the page lets a player type takes one line.
+        let typed = "W".repeat(NAME_LIMIT);
+        assert_eq!(name_lines(&canvas, &typed, room), [typed]);
+        let long = "The long climb to the vizier's tower at dawn, before the hour is out";
+        let lines = name_lines(&canvas, long, room);
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().all(|line| canvas.small_width(line) <= room));
         page.slots[1].name = long.into();
         page.slots[1].preview = Some(Photo::new(4, 2, vec![90; 24]));
         page.selected = 1;
-        let room = NAME.right - 8 - (NAME.left + 30);
-        let lines = name_lines(&canvas, long, room);
-        assert_eq!(lines, ["The long climb to the", "vizier's tower at dawn"]);
-        assert!(lines.iter().all(|line| canvas.text_width(line) <= room));
-        page.render(&mut canvas);
-        assert_eq!(page.name_rows.get(), 2);
-        canvas.take_overlays();
-        // The second line is part of the name too.
-        page.pointer(NAME.left + 60, NAME.bottom + 8, false);
+        page.pointer(name.left + 60, name.top + 5, false);
         assert!(page.over_name);
         page.render(&mut canvas);
         let overlays = canvas.take_overlays();
-        // The preview's picture fills its frame.
-        let preview = overlays
+        // The preview's picture fills its frame, which ends on the margin.
+        let photo = overlays
             .iter()
-            .position(|o| !o.lifted && o.rect.top == PREVIEW.top + 1)
+            .position(|o| o.photo().is_some_and(|p| p.mask.is_none()))
             .unwrap();
-        let tip = overlays.last().unwrap();
-        assert!(tip.lifted && overlays.len() - 1 > preview);
-        assert!(tip.rect.top < PREVIEW.top && tip.rect.bottom > PREVIEW.top);
-        assert_eq!(
-            tip.rect.width(),
-            canvas.text_width(RENAME_TIP) + 16,
-            "the tip is as wide as its words"
-        );
-        assert_eq!(tip.rect.right, NAME.right);
-        // A short name keeps one line, and its tip stays clear of the preview.
-        page.selected = 0;
-        page.render(&mut canvas);
-        assert_eq!(page.name_rows.get(), 1);
+        assert_eq!(overlays[photo].rect.top, PREVIEW.top + 1);
+        assert_eq!(overlays[photo].rect.right, 602);
+        // The tip goes over it, over the preview's foot, and its words last.
+        let (words, tip) = (&overlays[overlays.len() - 1], &overlays[overlays.len() - 2]);
+        assert!(tip.lifted() && overlays.len() - 2 > photo);
+        assert!(tip.rect.bottom < PREVIEW.bottom && tip.rect.right == name.right);
+        assert!(words.rect.left > tip.rect.left && words.rect.right < tip.rect.right);
+        // Nothing under the preview reaches the buttons or crosses another
+        // line: two of the name's and two of details.
+        let foot = page.button_rects()[0].top;
+        let mut below: Vec<f32> = overlays
+            .iter()
+            .filter_map(|o| match &o.layer {
+                crate::overlay::Layer::Words(words) => Some((o.rect.left, words.y)),
+                _ => None,
+            })
+            .filter(|&(x, y)| x >= name.left && y > name.top as f32 && y < foot as f32)
+            .map(|(_, y)| y)
+            .collect();
+        below.sort_by(f32::total_cmp);
+        below.dedup();
+        assert_eq!(below.len(), 4, "{below:?}");
+        assert!(below.windows(2).all(|pair| pair[1] - pair[0] >= 10.0));
+        assert!(below[3] + 7.0 < foot as f32 - 4.0);
     }
 
     #[test]
-    fn a_wide_page_widens_the_list_then_puts_the_name_beside_the_preview() {
+    fn a_wide_page_puts_the_name_beside_the_preview_and_grows_the_list_after() {
         let font = pop1mac::lettering::ours();
         let page = |units: usize| {
             let (spread, shift) = ui::wide_layout(units as i32, WIDE_LIMIT);
@@ -1421,38 +1411,42 @@ mod tests {
             let overlays = canvas.take_overlays();
             (browser, shift, overlays)
         };
-        // 16:9: the list and the name take the room; the preview keeps its size.
-        let (wide, shift, overlays) = page(711);
-        assert_eq!((wide.spread.get(), shift), (71, 0));
-        assert!(!wide.beside());
-        assert_eq!(wide.list_right(), LIST_RIGHT + 71);
-        assert_eq!(
-            wide.name_rect(),
-            Rect::new(NAME.left, NAME.top, NAME.right + 71, NAME.bottom)
-        );
-        assert_eq!(wide.preview().width(), PREVIEW.width());
-        let photo = |overlays: &[ui::Overlay]| {
+        let photo = |overlays: &[crate::overlay::Overlay]| {
             overlays
                 .iter()
-                .find(|o| o.photo.mask.is_none())
+                .find(|o| o.photo().is_some_and(|p| p.mask.is_none()))
                 .unwrap()
                 .rect
         };
-        assert_eq!(photo(&overlays).left, PREVIEW.left + 71 + 1);
+        // Short of 16:9 the list takes the room and the name stays below.
+        let (wide, _, _) = page(680);
+        assert_eq!((wide.beside(), wide.spread.get()), (false, 40));
+        assert_eq!(wide.list_right(), LIST_RIGHT + 40);
+        assert_eq!(wide.preview(), PREVIEW.moved(40));
+        // 16:9: the name and details stand beside the preview.
+        let (wide, shift, overlays) = page(711);
+        assert_eq!((wide.spread.get(), shift), (71, 0));
+        assert!(wide.beside());
+        let (preview, name) = (wide.preview(), wide.name_rect());
+        assert_eq!(preview.width(), PREVIEW.width() - PREVIEW_GIVES);
+        assert_eq!((name.left, name.top), (preview.right + 10, LIST_TOP));
+        assert_eq!(name.right, 603 + 71);
+        assert!(name.width() >= 120, "{}", name.width());
+        assert_eq!(photo(&overlays).left, preview.left + 1);
         assert_eq!(wide.button_rects().last().unwrap().right, 603 + 71);
-        // 21:9: the page stops growing and stands in the middle; the name
-        // goes beside the full-size preview.
+        // 21:9: the page stops growing and stands in the middle, with the
+        // preview at its full size.
         let (wide, shift, overlays) = page(955);
         assert_eq!(
             (wide.spread.get(), shift),
             (WIDE_LIMIT, (315 - WIDE_LIMIT) / 2)
         );
-        assert!(wide.beside());
-        assert_eq!(wide.preview(), PREVIEW);
-        let name = wide.name_rect();
-        assert_eq!((name.left, name.top), (PREVIEW.right + 10, LIST_TOP));
+        let preview = wide.preview();
+        assert_eq!(preview.width(), PREVIEW.width());
+        assert_eq!(preview.bottom, PREVIEW.bottom);
+        assert!(wide.list_right() > LIST_RIGHT && wide.name_rect().width() > 180);
         // Photos are placed in the window's picture, past the page's margin.
-        assert_eq!(photo(&overlays).left, PREVIEW.left + 1 + shift);
+        assert_eq!(photo(&overlays).left, preview.left + 1 + shift);
         // Dialogs stay in the middle of the page.
         assert_eq!(wide.dialog().middle().0, (WIDTH as i32 + WIDE_LIMIT) / 2);
     }
@@ -1493,7 +1487,8 @@ mod tests {
         // The same name changes nothing.
         assert!(matches!(page.key(Keycode::Return, false), Reply::None));
         assert!(page.dialog.is_none());
-        page.pointer(NAME.left + 40, NAME.top + 10, true);
+        let name = page.name_rect();
+        page.pointer(name.left + 40, name.top + 10, true);
         page.text(" B");
         match page.key(Keycode::Return, false) {
             Reply::Command(Command::Rename(path, name)) => {
@@ -1514,7 +1509,7 @@ mod tests {
         page.pad(Pad::East);
         assert!(!page.typing());
         page.key(Keycode::Left, false);
-        assert_eq!(page.focus, Focus::Tab(1));
+        assert_eq!(page.focus, Focus::List);
     }
 
     #[test]

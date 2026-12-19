@@ -72,62 +72,24 @@ fn short_date(date: &str) -> String {
     }
 }
 
-/// "17 Dec 02:57" as "17/12 02:57", for a narrow label.
-fn numeric_date(date: &str) -> String {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    match date.split_whitespace().collect::<Vec<_>>().as_slice() {
-        [day, month, time] => match MONTHS.iter().position(|m| m == month) {
-            Some(i) => format!("{day}/{:02} {time}", i + 1),
-            None => date.to_string(),
-        },
-        _ => date.to_string(),
-    }
-}
-
-/// The buttons along the bottom between the panel's margins. Short labels
-/// share one width; a longer one gets what its lettering needs, so no
-/// label is ever squeezed or cut.
+/// The buttons along the bottom, each as wide as its label in the small
+/// print needs: what acts on the page on the left, and on pictures and
+/// their folder on the right, as in the PoP2 port.
 fn button_rects(labels: [i32; 5], spread: i32) -> [Rect; 5] {
-    const LEFT: i32 = 36;
-    const RIGHT: i32 = 602;
-    const GAP: i32 = 9;
-    // A wide page's row reaches its right edge.
-    let room = RIGHT + spread - LEFT - GAP * 4;
-    // The most blank columns each side of a label, inside the outline,
-    // that leave every label whole: a wide menu font gets fewer.
-    let need = (4..=10)
-        .rev()
-        .map(|pad| labels.map(|w| w + 2 * pad + 2))
-        .find(|need| need.iter().sum::<i32>() <= room);
-    let mut widths = match need {
-        Some(need) => {
-            let total = |common: i32| need.iter().map(|&n| n.max(common)).sum::<i32>();
-            let mut common = room / 5;
-            while total(common) > room {
-                common -= 1;
-            }
-            need.map(|n| n.max(common))
-        }
-        None => [room / 5; 5],
-    };
-    // The pixels left over go to the first buttons, so the row ends on
-    // the margin.
-    let mut spare = room - widths.iter().sum::<i32>();
-    for width in &mut widths {
-        if spare > 0 {
-            *width += 1;
-            spare -= 1;
-        }
-    }
-    let (top, bottom) = (PANEL.bottom - 42, PANEL.bottom - 12);
-    let mut left = LEFT;
-    widths.map(|width| {
+    const GAP: i32 = 8;
+    let widths = labels.map(|w| (w + 2 * 12).max(64));
+    let (top, bottom) = (PANEL.bottom - 28, PANEL.bottom - 8);
+    let mut left = GRID_LEFT;
+    let mut rects = widths.map(|width| {
         let rect = Rect::new(left, top, left + width, bottom);
         left += width + GAP;
         rect
-    })
+    });
+    let right = PREVIEW.right + spread - rects[4].right;
+    for rect in &mut rects[2..] {
+        *rect = rect.moved(right);
+    }
+    rects
 }
 
 pub enum Reply {
@@ -164,28 +126,30 @@ const BUTTONS: [Button; 5] = [
 
 /// The page fills the room above the strip where the game shows its time.
 const PANEL: Rect = Rect::new(16, 8, 623, 375);
-const REFRESH: Rect = Rect::new(503, 16, 603, 38);
+const REFRESH: Rect = Rect::new(515, 18, 603, 38);
 const SIZES: [Rect; 4] = [
-    Rect::new(84, 46, 122, 68),
-    Rect::new(128, 46, 166, 68),
-    Rect::new(172, 46, 210, 68),
-    Rect::new(216, 46, 254, 68),
+    Rect::new(84, 46, 118, 68),
+    Rect::new(120, 46, 154, 68),
+    Rect::new(156, 46, 190, 68),
+    Rect::new(192, 46, 226, 68),
 ];
-const MENUS: Rect = Rect::new(463, 46, 603, 68);
+const MENUS: Rect = Rect::new(487, 46, 603, 68);
+/// The folder's line, above the pictures.
+const FOLDER_Y: i32 = 75;
 const GRID_LEFT: i32 = 36;
-const GRID_TOP: i32 = 94;
+const GRID_TOP: i32 = 90;
 const COLUMNS: usize = 2;
 const ROWS: usize = 3;
 const CELL: i32 = 104;
-const ROW_HEIGHT: i32 = 80;
+const ROW_HEIGHT: i32 = 82;
 const THUMB: (i32, i32) = (96, 60);
-/// A third column's cells on a wide page, as the PoP2 port's wide page
-/// shows more columns: just wide enough for a date such as "28/11 23:58".
-const WIDE_CELL: i32 = 98;
-/// From how much wider (a 16:9 window) the page has its third column; the
-/// preview gives the little room the column still needs.
+/// From how much wider (a 16:9 window) the page has a third column of
+/// pictures, as the PoP2 port's wide page shows more columns; the preview
+/// gives the little room the column still needs.
 const THIRD_COLUMN_FROM: i32 = ui::WIDE_SPREAD;
-const PREVIEW: Rect = Rect::new(262, 94, 603, 307);
+/// The chosen picture's frame, in the shape of the page: its name and size
+/// go under it, over the buttons.
+const PREVIEW: Rect = Rect::new(258, GRID_TOP, 603, GRID_TOP + 216);
 const DIALOG: Rect = Rect::centred(400, 166);
 
 pub struct Gallery {
@@ -281,16 +245,8 @@ impl Gallery {
         }
     }
 
-    fn cell_width(&self) -> i32 {
-        if self.columns() > COLUMNS {
-            WIDE_CELL
-        } else {
-            CELL
-        }
-    }
-
     fn grid_width(&self) -> i32 {
-        self.columns() as i32 * self.cell_width()
+        self.columns() as i32 * CELL
     }
 
     /// Lay the page out `spread` units wider than the classic one, and read
@@ -302,20 +258,15 @@ impl Gallery {
         }
     }
 
-    /// A picture's frame in its cell, no larger than on the classic page.
-    fn thumb(&self) -> (i32, i32) {
-        let width = (self.cell_width() - 8).min(THUMB.0);
-        (width, width * THUMB.1 / THUMB.0)
-    }
-
     /// The picture at the right edge, as large as on the classic page, or
-    /// a little narrower beside a third column.
+    /// narrower beside a third column, in the same shape.
     fn preview(&self) -> Rect {
         let right = PREVIEW.right + self.spread.get();
         let beside =
             GRID_LEFT + self.grid_width() + (PREVIEW.left - GRID_LEFT - COLUMNS as i32 * CELL);
         let left = beside.max(right - PREVIEW.width());
-        Rect::new(left, PREVIEW.top, right, PREVIEW.bottom)
+        let height = (right - left - 1) * HEIGHT as i32 / WIDTH as i32;
+        Rect::new(left, PREVIEW.top, right, PREVIEW.top + height + 1)
     }
 
     fn dialog(&self) -> Rect {
@@ -532,10 +483,9 @@ impl Gallery {
         let row = (index / columns)
             .checked_sub(self.scroll)
             .filter(|&r| r < ROWS)?;
-        let left = GRID_LEFT + (index % columns) as i32 * self.cell_width();
+        let left = GRID_LEFT + (index % columns) as i32 * CELL;
         let top = GRID_TOP + row as i32 * ROW_HEIGHT;
-        let (width, height) = self.thumb();
-        Some(Rect::new(left, top, left + width + 1, top + height + 1))
+        Some(Rect::new(left, top, left + THUMB.0 + 1, top + THUMB.1 + 1))
     }
 
     fn dialog_buttons(&self) -> [Rect; 2] {
@@ -607,7 +557,7 @@ impl Gallery {
         self.spread.set(spread);
         let (refresh, menus, preview) =
             (REFRESH.moved(spread), MENUS.moved(spread), self.preview());
-        let (columns, cell) = (self.columns(), self.cell_width());
+        let columns = self.columns();
         let grid_right = GRID_LEFT + self.grid_width();
         canvas.panel(Rect::new(
             PANEL.left,
@@ -620,9 +570,10 @@ impl Gallery {
             1 => "1 PNG".to_string(),
             n => format!("{n} PNG"),
         };
-        canvas.text(&count, refresh.left - 12, 22, ui::MUTED, Align::Right, None);
-        canvas.button(refresh, "Refresh", self.lit(Focus::Refresh));
-        canvas.text("Size", 36, 52, ui::MUTED, Align::Left, None);
+        let at = (refresh.left - 12, 25);
+        canvas.small(&count, at, ui::MUTED, Align::Right, None);
+        canvas.small_button(refresh, "Refresh", self.lit(Focus::Refresh), true);
+        canvas.small("Size", (36, 54), ui::MUTED, Align::Left, None);
         for (i, rect) in SIZES.into_iter().enumerate() {
             let chosen = self.scale == i + 1;
             let lit = self.lit(Focus::Size(i));
@@ -637,11 +588,12 @@ impl Gallery {
                     ui::ROW_EDGE
                 },
             );
-            let (x, y) = rect.middle();
-            canvas.text_middle(&format!("{}x", i + 1), x, y, ui::TEXT, rect.width() - 6);
+            let label = format!("{}x", i + 1);
+            canvas.small_middle(&label, rect.middle(), ui::TEXT, rect.width() - 6);
         }
         let size = format!("{} x {}", WIDTH * self.scale, HEIGHT * self.scale);
-        canvas.text(&size, SIZES[3].right + 14, 52, ui::MUTED, Align::Left, None);
+        let at = (SIZES[3].right + 12, 54);
+        canvas.small(&size, at, ui::MUTED, Align::Left, None);
         canvas.rectangle(
             menus,
             if self.lit(Focus::Menus) {
@@ -656,17 +608,13 @@ impl Gallery {
             },
         );
         canvas.check(menus.left + 10, menus.top + 6, self.with_menus);
-        canvas.text(
-            "With menus",
-            menus.left + 28,
-            52,
-            ui::TEXT,
-            Align::Left,
-            None,
-        );
+        let at = (menus.left + 28, 54);
+        canvas.small("With menus", at, ui::TEXT, Align::Left, None);
         let path = self.folder.to_string_lossy().replace('\\', "/");
-        let path = canvas.fit(&path, 567 + spread, Cut::Middle);
-        canvas.text(&path, 36, 76, ui::MUTED, Align::Left, None);
+        let room = PREVIEW.right + spread - GRID_LEFT;
+        let path = canvas.small_fit(&path, room, Cut::Middle);
+        let at = (GRID_LEFT, FOLDER_Y);
+        canvas.small(&path, at, ui::MUTED, Align::Left, Some(room));
 
         let first = self.scroll * columns;
         for index in first..(first + ROWS * columns).min(self.shots.len()) {
@@ -686,38 +634,14 @@ impl Gallery {
             let inside = Rect::new(rect.left + 1, rect.top + 1, rect.right - 1, rect.bottom - 1);
             self.picture(canvas, shot, inside);
             let colour = if chosen { ui::ACTIVE } else { ui::MUTED };
-            // "17/12 19:37" where "17 Dec 19:37" would not fit.
-            let date = if canvas.text_width(&shot.date) <= cell - 6 {
-                shot.date.clone()
-            } else {
-                numeric_date(&shot.date)
-            };
-            canvas.text(
-                &date,
-                rect.left,
-                rect.bottom + 4,
-                colour,
-                Align::Left,
-                Some(cell - 6),
-            );
+            let at = (rect.left, rect.bottom + 4);
+            canvas.small(&shot.date, at, colour, Align::Left, Some(CELL - 6));
         }
         if self.shots.is_empty() {
-            canvas.text(
-                "No screenshots yet",
-                (GRID_LEFT + grid_right) / 2,
-                GRID_TOP + 60,
-                ui::MUTED,
-                Align::Centre,
-                None,
-            );
-            canvas.text(
-                "Take one with F8",
-                (GRID_LEFT + grid_right) / 2,
-                GRID_TOP + 82,
-                ui::MUTED,
-                Align::Centre,
-                None,
-            );
+            let (x, y) = ((GRID_LEFT + grid_right) / 2, GRID_TOP + 60);
+            for (line, y) in [("No screenshots yet", y), ("Take one with F8", y + 16)] {
+                canvas.small(line, (x, y), ui::MUTED, Align::Centre, None);
+            }
         }
         // The scroll bar beside the pictures.
         let rows = self.rows();
@@ -747,53 +671,33 @@ impl Gallery {
                 preview.bottom - 1,
             );
             self.picture(canvas, shot, inside);
-            let y = preview.bottom + 6;
+            // Its name, and its size and weight under it, as in the PoP2 port.
+            let name = canvas.small_fit(&shot.name, preview.width(), Cut::Middle);
+            let at = (preview.left, preview.bottom + 6);
+            let room = Some(preview.width());
+            canvas.small(&name, at, ui::ACCENT, Align::Left, room);
             let kb = shot.bytes.div_ceil(1024);
-            // The name comes first: the details give way to it, the weight
-            // before the size, before it is ever cut.
-            let mut options = match &shot.photo {
-                Some(photo) => vec![
-                    format!("{} x {}   {kb} KB", photo.width, photo.height),
-                    format!("{}x{}  {kb} KB", photo.width, photo.height),
-                    format!("{} x {}", photo.width, photo.height),
-                ],
-                None => vec![format!("{kb} KB")],
+            let details = match &shot.photo {
+                Some(photo) => format!("{} x {}   {kb} KB", photo.width, photo.height),
+                None => format!("{kb} KB"),
             };
-            options.push(String::new());
-            let line = preview.right - preview.left;
-            let room = |details: &str| line - canvas.text_width(details) - 12;
-            let details = options
-                .iter()
-                .find(|d| canvas.text_width(&shot.name) <= room(d))
-                .unwrap_or(&options[0])
-                .clone();
-            let name = canvas.fit(&shot.name, room(&details), Cut::Middle);
-            canvas.text(&name, preview.left, y, ui::ACCENT, Align::Left, None);
-            canvas.text(&details, preview.right, y, ui::MUTED, Align::Right, None);
+            let at = (preview.left, preview.bottom + 19);
+            canvas.small(&details, at, ui::MUTED, Align::Left, None);
         }
         if !self.status.is_empty() {
             let colour = if self.error { ui::ERROR } else { ui::ACCENT };
-            canvas.text(
-                &self.status,
-                36,
-                PANEL.bottom - 62,
-                colour,
-                Align::Left,
-                Some(preview.left - 48),
-            );
+            // Under the pictures, over the buttons.
+            let at = (GRID_LEFT, PANEL.bottom - 41);
+            let room = Some(preview.left - GRID_LEFT - 2);
+            canvas.small(&self.status, at, colour, Align::Left, room);
         }
         self.buttons.set(button_rects(
-            BUTTONS.map(|button| canvas.text_width(self.label(button))),
+            BUTTONS.map(|button| canvas.small_width(self.label(button))),
             spread,
         ));
         for (i, (rect, button)) in self.button_rects().into_iter().zip(BUTTONS).enumerate() {
-            let label = self.label(button);
-            canvas.button(rect, label, self.lit(Focus::Button(i)));
-            if !self.enabled(button) {
-                let (x, y) = rect.middle();
-                canvas.rectangle(rect, ui::ROW, ui::ROW_EDGE_SOFT);
-                canvas.text_middle(label, x, y, ui::MUTED, rect.width() - 12);
-            }
+            let lit = self.lit(Focus::Button(i));
+            canvas.small_button(rect, self.label(button), lit, self.enabled(button));
         }
         if self.confirm {
             self.render_confirm(canvas);
@@ -818,9 +722,8 @@ impl Gallery {
                 canvas.photo(Rect::new(left, top, left + w - 1, top + h - 1), photo);
             }
             None => {
-                let (x, y) = rect.middle();
                 let text = if shot.broken { "Unreadable" } else { "" };
-                canvas.text_middle(text, x, y, ui::ERROR, width - 8);
+                canvas.small_middle(text, rect.middle(), ui::ERROR, width - 8);
             }
         }
     }
@@ -862,6 +765,7 @@ impl Gallery {
         {
             canvas.button(rect, label, i == self.dialog_focus);
         }
+        canvas.lift(dialog);
     }
 }
 
@@ -891,27 +795,27 @@ mod tests {
 
     fn png(folder: &Path, name: &str) {
         let rgb = vec![90u8; WIDTH * HEIGHT * 3];
-        let saved = host::save_screenshot(folder, &rgb, WIDTH, 1).unwrap();
+        let saved = host::save_screenshot(folder, &rgb, WIDTH, &[], 1).unwrap();
         std::fs::rename(folder.join(saved), folder.join(name)).unwrap();
     }
 
     #[test]
-    fn the_bottom_buttons_give_every_label_its_whole_width() {
-        for labels in [[42, 52, 98, 118, 106], [47, 57, 105, 123, 111], [0; 5]] {
-            let rects = button_rects(labels, 0);
-            assert_eq!((rects[0].left, rects[4].right), (36, 602));
+    fn the_bottom_buttons_give_every_label_its_room_in_two_groups() {
+        for (labels, spread) in [([30, 37, 69, 83, 75], 0), ([33, 40, 74, 87, 78], 71)] {
+            let rects = button_rects(labels, spread);
+            assert_eq!((rects[0].left, rects[4].right), (36, 603 + spread));
             for (rect, label) in rects.iter().zip(labels) {
-                assert!(rect.width() > label + 8, "{rect:?} {label}");
+                assert!(rect.width() >= label + 24, "{rect:?} {label}");
+                assert!(rect.bottom < PANEL.bottom && rect.top > PREVIEW.bottom + 26);
             }
-            for pair in rects.windows(2) {
-                assert_eq!(pair[1].left - pair[0].right, 9);
+            for pair in [0, 2, 3] {
+                assert_eq!(rects[pair + 1].left - rects[pair].right, 8);
             }
+            assert!(rects[2].left - rects[1].right > 8);
         }
-        // Labels of one length share one width.
-        let rects = button_rects([42, 42, 98, 118, 106], 0);
-        assert!(rects[0].width().abs_diff(rects[1].width()) <= 1);
-        assert_eq!(numeric_date("17 Dec 02:57"), "17/12 02:57");
-        assert_eq!(numeric_date("3 Jan 10:00"), "3/01 10:00");
+        // Short labels share one width.
+        let rects = button_rects([30, 37, 69, 83, 75], 0);
+        assert_eq!(rects[0].width(), rects[1].width());
     }
 
     #[test]
@@ -934,12 +838,48 @@ mod tests {
         assert_eq!(preview.right, PREVIEW.right + ui::WIDE_SPREAD);
         assert!(preview.left > gallery.cell(2).unwrap().right);
         assert!(preview.width() > PREVIEW.width() * 9 / 10);
-        // A date fits under each picture.
+        // The frame keeps the picture's shape, and a date fits under each.
+        assert_eq!(
+            preview.bottom - preview.top - 1,
+            (preview.width() - 1) * 5 / 8
+        );
         let font = pop1mac::lettering::ours();
-        assert!(i32::from(font.width("28/11 23:58")) <= gallery.cell_width() - 6);
+        let date = f32::from(font.width("28 Nov 23:58")) * crate::overlay::SMALL;
+        assert!(date <= (CELL - 6) as f32, "{date}");
         // Keys move by the columns shown.
         gallery.key(Keycode::Down, false);
         assert_eq!(gallery.selected, 3);
+    }
+
+    #[test]
+    fn the_small_print_stays_on_the_page_at_every_window_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let long = "a folder with a name as long as any".repeat(4);
+        let folder = dir.path().join(&long[..120]);
+        std::fs::create_dir(&folder).unwrap();
+        png(&folder, &format!("{}.png", &long[..60]));
+        let mut gallery = Gallery::new(folder, 2, false, true);
+        gallery.fail(&long);
+        let font = pop1mac::lettering::ours();
+        for (units, spread) in [(640, 0), (711, ui::WIDE_SPREAD)] {
+            gallery.set_spread(spread);
+            let mut pixels = vec![0; units * HEIGHT * 3];
+            let mut canvas =
+                Canvas::wide(&mut pixels, units, 0, WIDTH as i32 + spread, &font, &font);
+            gallery.render(&mut canvas);
+            for overlay in canvas.take_overlays() {
+                let crate::overlay::Layer::Words(words) = &overlay.layer else {
+                    continue;
+                };
+                // From the game's own size to a 4K screen.
+                for window in [1.0, 2.0, 2.25, 2.7, 3.6, 5.4] {
+                    let raster = words.raster(window).unwrap();
+                    let right = (raster.x + raster.width as i32) as f32 / window;
+                    let edge = (PREVIEW.right + spread + 2) as f32;
+                    assert!(right <= edge && raster.x >= 0, "{right} at {window}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -1033,7 +973,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut rgb = vec![0u8; WIDTH * HEIGHT * 3];
         rgb[..3].copy_from_slice(&[200, 100, 50]);
-        let name = host::save_screenshot(dir.path(), &rgb, WIDTH, 3).unwrap();
+        let name = host::save_screenshot(dir.path(), &rgb, WIDTH, &[], 3).unwrap();
         let (w, h, read) = host::load_png(&dir.path().join(name)).unwrap();
         assert_eq!((w, h), (WIDTH * 3, HEIGHT * 3));
         assert_eq!(&read[..9], &[200, 100, 50, 200, 100, 50, 200, 100, 50]);

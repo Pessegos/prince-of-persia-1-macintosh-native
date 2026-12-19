@@ -28,21 +28,21 @@ const SHOWN: &str = "cutscenes shown";
 
 /// The page fills the room above the strip where the game shows its time.
 const PANEL: Rect = Rect::new(16, 8, 623, 375);
-const BACK: Rect = Rect::new(519, 13, 603, 37);
+const BACK: Rect = Rect::new(535, 14, 603, 34);
 const COLUMNS: usize = 4;
 const LEFT: i32 = 36;
 const TOP: i32 = 42;
 const CARD_WIDTH: i32 = 132;
-const CARD_HEIGHT: i32 = 104;
+const CARD_HEIGHT: i32 = 100;
 const COLUMN_PITCH: i32 = 145;
-const ROW_PITCH: i32 = 111;
+const ROW_PITCH: i32 = 110;
 /// The classic page's rows; a wide page's cards may need fewer.
 const ROWS: i32 = 3;
 /// Inside a card: the cover, 16 by 9 as in the PoP2 port, and below it a
 /// band for two lines of its title.
 const COVER_WIDTH: usize = 128;
 const COVER_HEIGHT: usize = 72;
-const LINE: i32 = 14;
+const LINE: i32 = 11;
 const FACE: Rgb = [0x25; 3];
 const BAND_CHOSEN: Rgb = [0x49, 0x3c, 0x25];
 const VEIL: Rgb = [0x10; 3];
@@ -398,7 +398,7 @@ impl Viewer {
             PANEL.bottom,
         ));
         canvas.heading("Cutscene Viewer", 36, 20, ui::ACCENT, Align::Left);
-        canvas.button(self.back_rect(), self.back, self.on_back);
+        canvas.small_button(self.back_rect(), self.back, self.on_back, true);
         for (index, card) in self.cards.iter().enumerate() {
             self.render_card(canvas, index, card);
         }
@@ -445,16 +445,18 @@ impl Viewer {
         if stage * 2 >= STAGES {
             let colour = if chosen { ui::ACCENT } else { ui::TEXT };
             let title = card.chapter.title();
-            match lines(title, room, |text| canvas.text_width(text)) {
+            match lines(title, room, |text| canvas.small_width(text)) {
                 Some((first, second)) => {
-                    canvas.text_middle(first, x, y - LINE / 2, colour, room);
-                    canvas.text_middle(second, x, y + LINE / 2, colour, room);
+                    // Two lines as high as the band's middle allows.
+                    let y = y - LINE / 2;
+                    canvas.small_middle(first, (x, y), colour, room);
+                    canvas.small_middle(second, (x, y + LINE), colour, room);
                 }
-                None => canvas.text_middle(title, x, y, colour, room),
+                None => canvas.small_middle(title, (x, y), colour, room),
             }
         } else {
             let label = format!("Chapter {}", card.chapter.number());
-            canvas.text_middle(&label, x, y, ui::MUTED, room);
+            canvas.small_middle(&label, (x, y), ui::MUTED, room);
         }
         let mut edge = if chosen {
             ui::ACCENT

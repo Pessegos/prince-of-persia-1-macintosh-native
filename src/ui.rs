@@ -2,6 +2,7 @@
 //! at its own 640 by 400 size, in the neutral grey and gold of the PoP2 port.
 //! In a window wider than the game, as in the PoP2 port, some pages are drawn
 //! wider over a picture as wide as the window.
+use crate::overlay::{Layer, Overlay, SMALL, Words};
 use pop1mac::{
     font::Font,
     screen::{HEIGHT, VIEW, WIDTH},
@@ -204,6 +205,13 @@ impl Photo {
         sy.min(self.height - 1) * self.width + sx.min(self.width - 1)
     }
 
+    /// The colour on pixel x, y of a copy `width` by `height`, and how solid.
+    pub fn sample(&self, x: usize, y: usize, width: usize, height: usize) -> (Rgb, u8) {
+        let at = self.nearest(x, y, width, height);
+        let colour = std::array::from_fn(|i| self.rgb[at * 3 + i]);
+        (colour, self.mask.as_ref().map_or(255, |mask| mask[at]))
+    }
+
     /// `reduced`, kept for the next time the page is drawn.
     fn reduced_kept(&self, width: usize, height: usize) -> Rc<[u8]> {
         let mut kept = self.reductions.borrow_mut();
@@ -255,16 +263,6 @@ impl Photo {
     }
 }
 
-/// A photo the window draws over the page at its own resolution.
-#[derive(Clone)]
-pub struct Overlay {
-    pub rect: Rect,
-    pub photo: Photo,
-    /// A part of the page itself brought over the photos below it, made
-    /// afresh each time the page is drawn.
-    pub lifted: bool,
-}
-
 pub struct Canvas<'a> {
     pixels: &'a mut [u8],
     /// Pixels across the picture: the game's 640, or a wide window's.
@@ -273,7 +271,7 @@ pub struct Canvas<'a> {
     origin: i32,
     /// How wide the page is: the classic 640, or a wide page's.
     width: i32,
-    /// Photos to draw sharp over the finished page.
+    /// What the window draws sharp over the finished page.
     overlays: Vec<Overlay>,
     /// The lettering of rows, values and buttons.
     pub font: &'a Font,
@@ -340,43 +338,34 @@ impl<'a> Canvas<'a> {
         let height = (rect.bottom - rect.top + 1).max(1) as usize;
         let small = photo.reduced_kept(width, height);
         self.picture(rect.left, rect.top, width, &small);
-        self.overlays.push(Overlay {
-            rect,
-            photo: photo.clone(),
-            lifted: false,
-        });
+        self.overlays
+            .push(Overlay::new(rect, Layer::Photo(photo.clone())));
     }
 
     /// Show a cut-out `width` wide in its own shape with its top left at
     /// x, y: sampled on the page, and sharp over it in the window.
     pub fn cut_out(&mut self, x: i32, y: i32, width: i32, photo: &Photo) {
-        let Some(mask) = &photo.mask else {
+        if photo.mask.is_none() {
             return;
-        };
+        }
         let w = width.max(1) as usize;
         let h = (photo.height_at(w as f32).round() as usize).max(1);
         for row in 0..h {
             for column in 0..w {
-                let at = photo.nearest(column, row, w, h);
-                if mask[at] != 0 {
-                    let colour = [
-                        photo.rgb[at * 3],
-                        photo.rgb[at * 3 + 1],
-                        photo.rgb[at * 3 + 2],
-                    ];
+                let (colour, solid) = photo.sample(column, row, w, h);
+                if solid != 0 {
                     self.point(x + column as i32, y + row as i32, colour);
                 }
             }
         }
-        self.overlays.push(Overlay {
-            rect: Rect::new(x, y, x + w as i32 - 1, y + h as i32 - 1),
-            photo: photo.clone(),
-            lifted: false,
-        });
+        self.overlays.push(Overlay::new(
+            Rect::new(x, y, x + w as i32 - 1, y + h as i32 - 1),
+            Layer::Photo(photo.clone()),
+        ));
     }
 
-    /// Bring what the page shows in `rect` over the photos already on it,
-    /// so a tip or a notice drawn over a photo stays in sight.
+    /// Bring what the page shows in `rect` over the photos and small print
+    /// already on it, so a tip or a dialog drawn over them stays in sight.
     pub fn lift(&mut self, rect: Rect) {
         let rect = Rect::new(
             rect.left.max(-self.origin),
@@ -400,11 +389,15 @@ impl<'a> Canvas<'a> {
             rgb.extend_from_slice(&self.pixels[at..at + width * 3]);
         }
         let height = rgb.len() / (width * 3);
-        self.overlays.push(Overlay {
+        self.overlays.push(Overlay::new(
             rect,
-            photo: Photo::new(width, height, rgb),
-            lifted: true,
-        });
+            Layer::Lifted(Photo::new(width, height, rgb)),
+        ));
+    }
+
+    /// Black at `alpha` over everything drawn so far in `rect`.
+    pub fn shade(&mut self, rect: Rect, alpha: u8) {
+        self.overlays.push(Overlay::new(rect, Layer::Shade(alpha)));
     }
 
     /// Rows from the top of a strike of the menu lettering to the top of
@@ -419,18 +412,24 @@ impl<'a> Canvas<'a> {
         -self.origin
     }
 
-    /// The photos to draw sharp over the page, placed in the picture.
+    /// What to draw sharp over the page, placed in the picture.
     pub fn take_overlays(&mut self) -> Vec<Overlay> {
         let mut overlays = std::mem::take(&mut self.overlays);
         for overlay in &mut overlays {
             overlay.rect = overlay.rect.moved(self.origin);
+            if let Layer::Words(words) = &mut overlay.layer {
+                words.x += self.origin as f32;
+            }
         }
         overlays
     }
 
+    /// A veil over the whole page. Whatever is drawn over it next must be
+    /// lifted over the photos and small print under it.
     pub fn dim(&mut self, alpha: u8) {
-        // A veil over the whole page leaves every photo below it reduced.
-        self.overlays.clear();
+        for overlay in &mut self.overlays {
+            overlay.dim(alpha);
+        }
         for pixel in self.pixels.as_chunks_mut::<3>().0 {
             *pixel = darken(*pixel, alpha);
         }
@@ -617,9 +616,114 @@ impl<'a> Canvas<'a> {
         left + width
     }
 
-    /// `text` as it fits in `room` pixels of the menu lettering.
-    pub fn fit(&self, text: &str, room: i32, cut: Cut) -> String {
-        fit(self.font, text, room, cut)
+    /// Lettering the window draws at its own resolution, `scale` units to
+    /// each of the font's pixels, with the top of its capitals at `y`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn words(
+        &mut self,
+        text: &str,
+        x: f32,
+        y: f32,
+        colour: Rgb,
+        align: Align,
+        scale: f32,
+        room: f32,
+    ) {
+        let mut ink = Vec::new();
+        self.font.ink(text, |gx, gy| ink.push((gx, gy)));
+        let (Some(left), Some(right)) = (
+            ink.iter().map(|&(gx, _)| gx).min(),
+            ink.iter().map(|&(gx, _)| gx).max(),
+        ) else {
+            return;
+        };
+        // Roughly where they are, for what is drawn over them.
+        let start = match align {
+            Align::Left => x,
+            Align::Centre => x - (left + right) as f32 * scale / 2.0,
+            Align::Right => x - right as f32 * scale,
+        };
+        let height = f32::from(self.font.height());
+        let rect = Rect::new(
+            (start + left as f32 * scale).floor() as i32,
+            (y - self.cap as f32 * scale).floor() as i32,
+            (start + right as f32 * scale).ceil() as i32,
+            (y + (height - self.cap as f32) * scale).ceil() as i32,
+        );
+        self.overlays.push(Overlay::new(
+            rect,
+            Layer::Words(Words {
+                ink,
+                cap: self.cap,
+                x,
+                y,
+                align,
+                colour,
+                scale,
+                room,
+            }),
+        ));
+    }
+
+    /// How wide `text` is in the small print.
+    pub fn small_width(&self, text: &str) -> i32 {
+        (self.text_width(text) as f32 * SMALL).ceil() as i32
+    }
+
+    /// `text` as it fits in `room` units of the small print.
+    pub fn small_fit(&self, text: &str, room: i32, cut: Cut) -> String {
+        fit(self.font, text, (room as f32 / SMALL) as i32, cut)
+    }
+
+    /// Small print with the top of its capitals at `y`, its end cut when it
+    /// is wider than `room`.
+    pub fn small(
+        &mut self,
+        text: &str,
+        (x, y): (i32, i32),
+        colour: Rgb,
+        align: Align,
+        room: Option<i32>,
+    ) {
+        let text = match room {
+            Some(room) => self.small_fit(text, room, Cut::End),
+            None => text.to_string(),
+        };
+        let room = room.map_or(f32::INFINITY, |room| room as f32);
+        self.words(&text, x as f32, y as f32, colour, align, SMALL, room);
+    }
+
+    /// Small print from `x` with a line under it, as a link in a page.
+    pub fn small_underlined(&mut self, text: &str, at: (i32, i32), colour: Rgb, room: i32) {
+        let before = self.overlays.len();
+        self.small(text, at, colour, Align::Left, Some(room));
+        if let Some(overlay) = self.overlays.get_mut(before)
+            && let Layer::Words(words) = &mut overlay.layer
+        {
+            let last = words.ink.iter().map(|&(gx, _)| gx).max().unwrap_or(0);
+            let row = words.cap + 14;
+            // Clear of the tails of letters such as g, and in one piece.
+            words.ink.retain(|&(_, gy)| gy != row);
+            words.ink.extend((0..=last).map(|gx| (gx, row)));
+        }
+    }
+
+    /// Small print whose capitals are centred on x, y.
+    pub fn small_middle(&mut self, text: &str, (x, y): (i32, i32), colour: Rgb, room: i32) {
+        let mut bottom = self.cap;
+        self.font.ink("H", |_, gy| bottom = bottom.max(gy));
+        let caps = (bottom + 1 - self.cap) as f32 * SMALL;
+        let text = self.small_fit(text, room, Cut::End);
+        let top = y as f32 + 0.5 - caps / 2.0;
+        self.words(
+            &text,
+            x as f32,
+            top,
+            colour,
+            Align::Centre,
+            SMALL,
+            room as f32,
+        );
     }
 
     /// Lettering whose capitals are centred on `y`.
@@ -647,6 +751,19 @@ impl<'a> Canvas<'a> {
         );
         let (x, y) = rect.middle();
         self.text_middle(label, x, y, TEXT, rect.width() - 12);
+    }
+
+    /// A button with its label in the small print, muted while it has
+    /// nothing to act on.
+    pub fn small_button(&mut self, rect: Rect, label: &str, selected: bool, usable: bool) {
+        let (fill, edge) = match (usable, selected) {
+            (false, _) => (ROW, ROW_EDGE_SOFT),
+            (true, true) => (SELECTED, ACCENT),
+            (true, false) => (ROW, ROW_EDGE),
+        };
+        self.rectangle(rect, fill, edge);
+        let colour = if usable { TEXT } else { MUTED };
+        self.small_middle(label, rect.middle(), colour, rect.width() - 8);
     }
 
     /// A 6 by 11 arrow pointing left (-1) or right (1) from its tip at `x`.
@@ -853,13 +970,31 @@ mod tests {
         let overlays = canvas.take_overlays();
         assert_eq!(overlays.len(), 2);
         assert_eq!(overlays[0].rect, Rect::new(10, 20, 13, 23));
-        assert!(!overlays[0].lifted && overlays[1].lifted);
-        assert_eq!((overlays[1].photo.width, overlays[1].photo.height), (19, 9));
+        assert!(overlays[0].photo().is_some() && overlays[1].lifted());
+        assert_eq!(overlays[1].rect, Rect::new(12, 22, 30, 30));
         drop(canvas);
         let at = |x: usize, y: usize| &pixels[(y * WIDTH + x) * 3..][..3];
         assert_eq!(at(10, 20), [200, 100, 50]);
         // The clear corner leaves the page as it was.
         assert_eq!(at(13, 23), [0, 0, 0]);
+    }
+
+    #[test]
+    fn a_dialogs_veil_dims_what_the_window_draws_and_lifting_covers_it() {
+        let font = pop1mac::lettering::ours();
+        let mut pixels = vec![0; WIDTH * HEIGHT * 3];
+        let mut canvas = Canvas::new(&mut pixels, &font, &font);
+        canvas.small("Level 3", (100, 50), TEXT, Align::Left, None);
+        canvas.small("...", (100, 200), TEXT, Align::Left, None);
+        canvas.dim(140);
+        // Small print spreads no further than its own size.
+        canvas.lift(Rect::new(0, 62, 639, 190));
+        canvas.lift(Rect::new(90, 40, 110, 60));
+        let overlays = canvas.take_overlays();
+        assert_eq!(overlays.len(), 3);
+        assert_eq!(overlays[0].light, 115);
+        assert!(overlays[0].rect.right <= 100 + canvas.small_width("Level 3"));
+        assert!(overlays[2].lifted() && overlays[2].light == 255);
     }
 
     #[test]

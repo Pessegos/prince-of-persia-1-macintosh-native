@@ -1,5 +1,6 @@
 //! What the window needs from the system: size, aspect, icon, pointer, and a
 //! log for errors that have no console to go to.
+use crate::overlay::{Overlay, compose};
 use pop1mac::screen::{HEIGHT, WIDTH};
 use sdl3::video::Window;
 use std::{
@@ -120,11 +121,13 @@ pub fn enlarged(rgb: &[u8], width: usize, scale: usize) -> Vec<u8> {
 }
 
 /// Save a picture as tall as the game's and `width` wide (640, or a wide
-/// page's) as a PNG, `scale` times larger, and return its file name.
+/// page's) as a PNG, `scale` times larger with what the window shows over
+/// it, and return its file name.
 pub fn save_screenshot(
     folder: &Path,
     rgb: &[u8],
     width: usize,
+    overlays: &[Overlay],
     scale: usize,
 ) -> Result<String, String> {
     use sdl3::sys::{pixels::SDL_PIXELFORMAT_RGB24, surface};
@@ -141,7 +144,7 @@ pub fn save_screenshot(
     let c_path =
         std::ffi::CString::new(path.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
     let scale = scale.clamp(1, 4);
-    let mut picture = enlarged(rgb, width, scale);
+    let mut picture = compose(rgb, width, overlays, scale);
     let (width, height) = ((width * scale) as i32, (HEIGHT * scale) as i32);
     // SAFETY: the surface borrows `picture`, which outlives it, and is
     // destroyed before returning.

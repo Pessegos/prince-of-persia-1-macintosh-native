@@ -1777,15 +1777,13 @@ pub fn toast(canvas: &mut Canvas<'_>, text: &str) {
     let plate_top = room - 2 - plate_height;
     let x = canvas.left() + 8;
     let plate = Rect::new(x - 4, plate_top, x + width + 4, room - 3);
-    for y in plate.top..=plate.bottom {
-        for column in plate.left..=plate.right {
-            canvas.blend(column, y, ui::BLACK, 128);
-        }
-    }
+    // Over everything, photos and small print too, which show through it.
+    canvas.shade(plate, 128);
     let y = plate_top + (plate_height - height) / 2 + canvas.cap();
-    canvas.text(text, x + 1, y + 1, ui::BLACK, Align::Left, None);
-    canvas.text(text, x, y, ui::TOAST, Align::Left, None);
-    canvas.lift(plate);
+    for (by, colour) in [(1, ui::BLACK), (0, ui::TOAST)] {
+        let (x, y) = ((x + by) as f32, (y + by) as f32);
+        canvas.words(text, x, y, colour, Align::Left, 1.0, width as f32);
+    }
 }
 
 /// A notice of the window's, such as the sound or a controller, as the
@@ -1815,11 +1813,13 @@ fn notice_at(canvas: &mut Canvas<'_>, text: &str, top: i32) {
     canvas.rectangle(rect, ui::PANEL, ui::PANEL_EDGE);
     let (x, y) = rect.middle();
     canvas.text_middle(text, x, y, ui::ACCENT, width);
+    canvas.lift(rect);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::overlay::{Layer, compose};
 
     #[test]
     fn volume_keys_move_to_the_next_five_or_a_single_percent() {
@@ -1894,8 +1894,11 @@ mod tests {
         let text = "Saved screenshot as PoP1 2026-12-18 18.15.37.png";
         toast(&mut canvas, text);
         let overlays = canvas.take_overlays();
-        let plate = overlays.last().unwrap();
-        assert!(plate.lifted, "the toast stays over the photo");
+        // The plate goes over the photo, and the words and their shadow over it.
+        let [.., plate, shadow, words] = &overlays[..] else {
+            panic!("{} overlays", overlays.len());
+        };
+        assert!(matches!(plate.layer, Layer::Shade(128)));
         let height = i32::from(font.height());
         assert_eq!(
             plate.rect,
@@ -1906,18 +1909,21 @@ mod tests {
                 381
             )
         );
+        assert!(words.rect.left >= 8 && shadow.rect.right <= plate.rect.right);
         drop(canvas);
-        // Half dark under the words, and the page as it was above.
-        let at = |x: usize, y: usize| pixels[(y * w + x) * 3];
-        assert_eq!(at(150, 380), 100);
-        assert_eq!(at(150, 300), 200);
+        // Half dark under the words, over the page and the photo alike.
+        let shown = compose(&pixels, w, &overlays, 1);
+        let at = |x: usize, y: usize| shown[(y * w + x) * 3];
+        assert_eq!((at(150, 381), at(5, 381)), (100, 25));
+        assert_eq!((at(150, 300), at(5, 310)), (200, 50));
         // It keeps to the window's left edge where a wide page stands in
         // the middle of it, and the controller's hint to the page's middle.
         let mut pixels = vec![200; 955 * h * 3];
         let mut canvas = Canvas::wide(&mut pixels, 955, 47, 860, &font, &font);
         canvas.photo(Rect::new(-40, 300, 59, 383), &photo);
         toast(&mut canvas, text);
-        assert_eq!(canvas.take_overlays().last().unwrap().rect.left, 4);
+        let overlays = canvas.take_overlays();
+        assert_eq!(overlays[overlays.len() - 3].rect.left, 4);
         name_hint(&mut canvas, Style::default());
         drop(canvas);
         let row = &pixels[280 * 955 * 3..][..955 * 3];
