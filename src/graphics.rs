@@ -159,6 +159,83 @@ pub struct Sprite {
     pub pixels: Vec<u8>,
 }
 
+impl Sprite {
+    /// The shape at three fifths of its size, rounded up, in its own
+    /// colours. Its darkest colour is the outline, too thin to survive: the
+    /// rest shrinks alone and gets a new outline, one pixel wide. The
+    /// registration point stays as it was.
+    pub(crate) fn reduced(&self, palette: &Palette) -> Self {
+        const SAMPLES: usize = 16;
+        let rgb = |index: u8| palette[usize::from(index)].map(i32::from);
+        let mut colours = self.pixels.clone();
+        colours.sort_unstable();
+        colours.dedup();
+        colours.retain(|&c| c != TRANSPARENT);
+        let outline = colours
+            .iter()
+            .copied()
+            .min_by_key(|&c| rgb(c).iter().sum::<i32>());
+        let Some(outline) = outline.filter(|_| self.width > 2 && self.height > 2) else {
+            return self.clone();
+        };
+        colours.retain(|&c| c != outline);
+
+        let (width, height) = ((self.width * 3).div_ceil(5), (self.height * 3).div_ceil(5));
+        // Where the middle of a sample falls in the original, inside both outlines.
+        let source = |pixel: usize, sample: usize, small: usize, large: usize| {
+            1 + (2 * (pixel * SAMPLES + sample) + 1) * (large - 2) / (2 * SAMPLES * (small - 2))
+        };
+        let mut pixels = vec![TRANSPARENT; width * height];
+        for y in 1..height - 1 {
+            for x in 1..width - 1 {
+                let (mut count, mut total) = (0, [0; 3]);
+                for sample in 0..SAMPLES * SAMPLES {
+                    let row = source(y - 1, sample / SAMPLES, height, self.height);
+                    let col = source(x - 1, sample % SAMPLES, width, self.width);
+                    let colour = self.pixels[row * self.width + col];
+                    if colour != TRANSPARENT && colour != outline {
+                        count += 1;
+                        for (sum, part) in total.iter_mut().zip(rgb(colour)) {
+                            *sum += part;
+                        }
+                    }
+                }
+                // A little under half keeps the thin neck of a bottle.
+                if count as usize * 20 < SAMPLES * SAMPLES * 9 {
+                    continue;
+                }
+                let distance = |c: u8| -> i64 {
+                    rgb(c)
+                        .iter()
+                        .zip(total)
+                        .map(|(part, sum)| i64::from(part * count - sum).pow(2))
+                        .sum()
+                };
+                if let Some(nearest) = colours.iter().copied().min_by_key(|&c| distance(c)) {
+                    pixels[y * width + x] = nearest;
+                }
+            }
+        }
+        let filled: Vec<usize> = (0..pixels.len())
+            .filter(|&i| pixels[i] != TRANSPARENT)
+            .collect();
+        for i in filled {
+            for beside in [i - 1, i + 1, i - width, i + width] {
+                if pixels[beside] == TRANSPARENT {
+                    pixels[beside] = outline;
+                }
+            }
+        }
+        Self {
+            width,
+            height,
+            x: self.x,
+            y: self.y,
+            pixels,
+        }
+    }
+}
+
 /// Read a QuickDraw colour table, keeping the high byte of each RGB component.
 pub fn palette(clut: &[u8]) -> Result<Palette, String> {
     palette_bytes(clut).map(|(high, _)| high)
@@ -351,6 +428,41 @@ fn decode_shape(data: &[u8], budget: &mut usize) -> Result<Sprite, &'static str>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reduced_shape_keeps_its_colours_and_a_thin_outline() {
+        let mut palette = [[0; 3]; 256];
+        palette[3] = [200, 0, 0];
+        palette[4] = [0, 200, 0];
+        // Ten by ten: a black outline around a red half and a green half.
+        let pixels = (0..100).map(|i| match (i % 10, i / 10) {
+            (0 | 9, _) | (_, 0 | 9) => 2,
+            (1..=4, _) => 3,
+            _ => 4,
+        });
+        let sprite = Sprite {
+            width: 10,
+            height: 10,
+            x: 4,
+            y: 7,
+            pixels: pixels.collect(),
+        };
+        let small = sprite.reduced(&palette);
+        assert_eq!((small.width, small.height, small.x, small.y), (6, 6, 4, 7));
+        // The outline meets only at the sides, so the corners stay clear.
+        let edge = [255, 2, 2, 2, 2, 255];
+        let middle = [2, 3, 3, 4, 4, 2];
+        assert_eq!(
+            small.pixels,
+            [edge, middle, middle, middle, middle, edge].concat()
+        );
+        // Nothing to shrink.
+        let blank = Sprite {
+            pixels: vec![TRANSPARENT; 100],
+            ..sprite
+        };
+        assert_eq!(blank.reduced(&palette).width, 10);
+    }
 
     #[test]
     fn dos_level_colours_change_only_the_stone_of_six_levels() {

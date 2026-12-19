@@ -24,6 +24,7 @@ use std::path::PathBuf;
 pub struct Host {
     pub fullscreen: bool,
     pub level_colours: bool,
+    pub small_potions: bool,
     pub controller: bool,
     pub muted: bool,
     /// Master, music and sound volumes in percent.
@@ -83,6 +84,8 @@ pub enum Command {
     Peaceful,
     God,
     SetLevelColours(bool),
+    /// Flasks at the second game's scale (true) or the Mac's.
+    SetSmallPotions(bool),
     /// The chosen keys or buttons changed.
     Bindings,
     /// Open the saved games, to save (true) or to load.
@@ -160,6 +163,7 @@ enum Item {
     SoundPage,
     FullScreen,
     LevelColours,
+    PotionSize,
     Screenshots,
     Speed,
     Challenge,
@@ -222,6 +226,7 @@ const TOOLS_ROWS: [Rect; 4] = [
     Rect::new(20, 156, 292, 186),
 ];
 const LEVEL_COLOURS: [&str; 2] = ["Macintosh", "DOS 1.3-1.4"];
+const POTION_SIZES: [&str; 2] = ["Original", "Proportional"];
 const SPEEDS: [&str; 2] = ["Macintosh", "DOS"];
 
 const ROW: i32 = 22;
@@ -498,6 +503,10 @@ impl GameMenu {
                     value: Some(LEVEL_COLOURS[usize::from(host.level_colours)]),
                     ..Row::new(Item::LevelColours, "Level colours", "")
                 },
+                Row {
+                    value: Some(POTION_SIZES[usize::from(host.small_potions)]),
+                    ..Row::new(Item::PotionSize, "Potion size", "")
+                },
                 Row::new(Item::Screenshots, "Screenshots", "F2"),
                 Row {
                     value: Some(SPEEDS[usize::from(session.speed() == Speed::Dos)]),
@@ -541,7 +550,7 @@ impl GameMenu {
 
     fn headings(&self) -> &'static [(usize, &'static str)] {
         match self.page {
-            Page::Options => &[(0, "Sound"), (2, "Display"), (5, "Game")],
+            Page::Options => &[(0, "Sound"), (2, "Display"), (6, "Game")],
             Page::Sound => &[(0, "Volume"), (4, "Playback")],
             _ => &[],
         }
@@ -630,6 +639,7 @@ impl GameMenu {
     fn choices(item: Item) -> &'static [&'static str] {
         match item {
             Item::LevelColours => &LEVEL_COLOURS,
+            Item::PotionSize => &POTION_SIZES,
             Item::Speed => &SPEEDS,
             _ => &[],
         }
@@ -645,6 +655,7 @@ impl GameMenu {
         self.dropdown = None;
         match item {
             Item::LevelColours => Some(SetLevelColours(index == 1)),
+            Item::PotionSize => Some(SetSmallPotions(index == 1)),
             Item::Speed => Some(SetSpeed(if index == 1 {
                 Speed::Dos
             } else {
@@ -730,7 +741,7 @@ impl GameMenu {
             Item::Peaceful => Some(Peaceful),
             Item::God => Some(God),
             Item::Back => self.back(),
-            Item::LevelColours | Item::Speed => None,
+            Item::LevelColours | Item::PotionSize | Item::Speed => None,
         }
     }
 
@@ -1841,7 +1852,7 @@ mod tests {
         assert_eq!(panel.bottom - panel.top, 36 + 242 + 14);
         assert_eq!(menu.row_rect(0, 11).top, panel.top + 36);
         menu.show(Page::Options);
-        let rows = 8;
+        let rows = 9;
         let panel = menu.panel(rows);
         assert!(panel.top >= 0 && panel.bottom <= 384);
         let back = menu.row_rect(rows - 1, rows);

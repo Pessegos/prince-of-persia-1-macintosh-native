@@ -355,6 +355,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     set_icon(&window);
     let mut host = Host {
         level_colours: prefs.level_colours,
+        small_potions: prefs.small_potions,
         controller: prefs.controller,
         muted: prefs.muted,
         volumes: prefs.volumes,
@@ -591,6 +592,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     let bytes = assets::load(dir)?;
     let mut data = GameData::decode(&Assets::parse(&bytes)?)?;
     data.level_colours = prefs.level_colours;
+    data.small_potions = prefs.small_potions;
     let mut screen = Screen::new(data.palette);
     let mut files = Files { dir, current: None };
     let scores = HighScores::read(&dir.join("HIGH")).unwrap_or_else(|e| {
@@ -1285,6 +1287,12 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                         host.level_colours = on;
                         data.level_colours = on;
                         prefs.level_colours = on;
+                        prefs.write(dir).map(|()| Outcome::Continue)
+                    }
+                    Command::SetSmallPotions(on) => {
+                        host.small_potions = on;
+                        data.small_potions = on;
+                        prefs.small_potions = on;
                         prefs.write(dir).map(|()| Outcome::Continue)
                     }
                     Command::Bindings => {
