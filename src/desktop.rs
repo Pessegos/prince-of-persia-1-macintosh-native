@@ -639,14 +639,15 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             Err(error) => report(canvas.window(), &error),
         }
     }
-    // F1 opens the game menu over the frozen game. It letters in the PoP2
-    // port's menu face when that game is imported here, else in our own.
-    let menu_font = {
+    // F1 opens the game menu over the frozen game. It letters in the second
+    // game's menu face when the player's CD gave it or the PoP2 port is set
+    // up here, else in our own.
+    let menu_font = pop1mac::lettering::imported(dir).unwrap_or_else(|| {
         let chosen = prefs.get("pop2 folder").map(PathBuf::from);
         let program = std::env::current_exe().ok();
         let candidates = pop1mac::lettering::pop2_candidates(chosen.as_deref(), program.as_deref());
         pop1mac::lettering::menu(&candidates).0
-    };
+    });
     let mut menu: Option<GameMenu> = None;
     // F3 opens the development map over the frozen game.
     let mut painter = devmap::Painter::new(&creator, &menu_font);

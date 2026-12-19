@@ -1,6 +1,6 @@
 //! Import the Mac 1.0 game into a single, reproducible local file.
 use crate::{
-    hfs,
+    hfs, lettering,
     resource::{self, Resources},
 };
 use sha2::{Digest, Sha256};
@@ -74,12 +74,12 @@ fn read(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn replace(dir: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn replace(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
     fs::create_dir_all(dir)?;
     let mut pending = tempfile::NamedTempFile::new_in(dir)?;
     pending.write_all(bytes)?;
     pending.as_file().sync_all()?;
-    pending.persist(dir.join(FILE_NAME))?;
+    pending.persist(dir.join(name))?;
     Ok(())
 }
 
@@ -91,11 +91,27 @@ pub fn import(image: &Path, dir: &Path) -> Result<(), String> {
     let bytes = read_image(image)?;
     let tail = &bytes[bytes.len().saturating_sub(512)..];
     let files = hfs::files(&bytes).map_err(|e| hfs::explain(&bytes, tail, &e))?;
-    let bytes = encode(&files)?;
-    verify(&bytes).map_err(|_| {
+    let game = encode(&files)?;
+    verify(&game).map_err(|_| {
         "This copy of Prince of Persia is not the supported Macintosh 1.0 version. It may be another edition, a demo or a changed copy.".to_string()
     })?;
-    replace(dir, &bytes).map_err(|e| format!("{}: {e}", dir.display()))
+    replace(dir, FILE_NAME, &game).map_err(|e| format!("{}: {e}", dir.display()))?;
+    // The CD Collection also holds the second game, whose lettering the
+    // menus use. They have a face of their own, so the game never needs it.
+    if let Some(strike) = menu_font(&files) {
+        let _ = replace(dir, lettering::FILE_NAME, strike);
+    }
+    Ok(())
+}
+
+/// The second game's menu font, if it is on the disk too.
+fn menu_font(files: &[hfs::File]) -> Option<&[u8]> {
+    files.iter().find_map(|file| {
+        let strike = *resource::parse(&file.resource)
+            .ok()?
+            .get(&lettering::POP2)?;
+        lettering::pop2_face(strike).is_ok().then_some(strike)
+    })
 }
 
 /// The whole image, or what is wrong with one too large to hold the game.
@@ -198,14 +214,48 @@ mod tests {
     fn keeps_an_existing_import_on_failure() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("Jogos de ação").join("PoP1Mac");
-        replace(&dir, b"first").unwrap();
-        replace(&dir, b"second").unwrap();
+        replace(&dir, FILE_NAME, b"first").unwrap();
+        replace(&dir, FILE_NAME, b"second").unwrap();
         let invalid = root.path().join("Wrong.ISO");
         fs::write(&invalid, [0; 2048]).unwrap();
         assert!(import(&invalid, &dir).is_err());
         assert_eq!(fs::read(dir.join(FILE_NAME)).unwrap(), b"second");
         assert!(load(&dir).is_err());
         assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+    }
+
+    /// A resource fork with one font in it.
+    fn font_fork(strike: &[u8]) -> Vec<u8> {
+        let size = strike.len() as u32;
+        let mut fork = Vec::new();
+        for n in [16, 20 + size, 4 + size, 50, size] {
+            fork.extend(n.to_be_bytes());
+        }
+        fork.extend(strike);
+        fork.extend([0; 24]);
+        fork.extend([0, 28, 0, 50, 0, 0]);
+        fork.extend(lettering::POP2.0);
+        fork.extend([0, 0, 0, 10]);
+        fork.extend(lettering::POP2.1.to_be_bytes());
+        fork.extend([255, 255, 0, 0, 0, 0, 0, 0, 0, 0]);
+        fork
+    }
+
+    #[test]
+    fn finds_the_second_games_menu_font_wherever_it_is() {
+        let file = |resource| hfs::File {
+            parent: 8,
+            name: "Prince".into(),
+            data: Vec::new(),
+            resource,
+        };
+        let strike = lettering::tests::strike(16);
+        let plain = || file(crate::resource::tests::fixture());
+        let other = || file(font_fork(&lettering::tests::strike(12)));
+        let files = [file(b"broken".to_vec()), plain(), other()];
+        assert!(menu_font(&files).is_none());
+        let files = [plain(), other(), file(font_fork(&strike))];
+        assert_eq!(menu_font(&files), Some(&strike[..]));
     }
 
     #[test]

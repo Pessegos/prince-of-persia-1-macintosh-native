@@ -1,6 +1,6 @@
 //! Lettering for the port's own menus: a bold serif face drawn for this
-//! project, or the PoP2 port's menu face when that game is already imported
-//! on the same computer.
+//! project, or the second game's menu face, when the player's CD Collection
+//! holds it or the PoP2 port is already set up on the same computer.
 use crate::{font::Font, resource};
 use std::path::{Path, PathBuf};
 
@@ -866,8 +866,28 @@ pub fn ours() -> Font {
     Font::from_strike(bitmap, stride, ASCENT, &glyphs, SPACE)
 }
 
-/// The menu face of the PoP2 port's imported game: NFNT 23331 of its
-/// Prince resource fork.
+/// The second game's menu font, in its Prince resource fork.
+pub const POP2: ([u8; 4], i16) = (*b"NFNT", 23331);
+
+/// Where an import from the CD Collection keeps that font.
+pub const FILE_NAME: &str = "Menu font.nfnt";
+
+/// The second game's menu face, from its font resource.
+pub fn pop2_face(strike: &[u8]) -> Result<Font, String> {
+    let mut font = Font::decode(strike)?;
+    if font.height() != HEIGHT as i16 || font.ascent() != ASCENT {
+        return Err("Unexpected PoP2 menu font".into());
+    }
+    font.keep_case();
+    Ok(font)
+}
+
+/// The menu face an import from the CD Collection left in `dir`.
+pub fn imported(dir: &Path) -> Option<Font> {
+    pop2_face(&std::fs::read(dir.join(FILE_NAME)).ok()?).ok()
+}
+
+/// The menu face of the PoP2 port's imported game.
 pub fn pop2(path: &Path) -> Result<Font, String> {
     const LIMIT: u64 = 16 << 20;
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -876,14 +896,9 @@ pub fn pop2(path: &Path) -> Result<Font, String> {
     }
     let resources = resource::parse(&bytes)?;
     let strike = resources
-        .get(&(*b"NFNT", 23331))
+        .get(&POP2)
         .ok_or("The PoP2 menu font is missing")?;
-    let mut font = Font::decode(strike)?;
-    if font.height() != HEIGHT as i16 || font.ascent() != ASCENT {
-        return Err("Unexpected PoP2 menu font".into());
-    }
-    font.keep_case();
-    Ok(font)
+    pop2_face(strike)
 }
 
 /// Where the PoP2 port keeps its imported game: `assets/Prince.rsrc` in the
@@ -947,8 +962,30 @@ pub fn menu(candidates: &[PathBuf]) -> (Font, Option<PathBuf>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A font resource as high as the second game's, with an A and the
+    /// missing character.
+    pub fn strike(height: u16) -> Vec<u8> {
+        let mut words = vec![0x9000, 65, 65, 8, 0, 0, 8, height, 8 + height];
+        words.extend([ASCENT as u16, 5, 0, 1]);
+        words.resize(words.len() + usize::from(height), 0xff00);
+        words.extend([0, 4, 8, 0x0005, 0x0006]);
+        words.into_iter().flat_map(u16::to_be_bytes).collect()
+    }
+
+    #[test]
+    fn an_import_lends_its_menu_face_and_a_wrong_one_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(imported(dir.path()).is_none());
+        std::fs::write(dir.path().join(FILE_NAME), strike(16)).unwrap();
+        assert_eq!(imported(dir.path()).unwrap().width("A"), 5);
+        for wrong in [strike(12), b"not a font".to_vec()] {
+            std::fs::write(dir.path().join(FILE_NAME), wrong).unwrap();
+            assert!(imported(dir.path()).is_none());
+        }
+    }
 
     #[test]
     fn every_glyph_is_rectangular_and_inside_the_strike() {
