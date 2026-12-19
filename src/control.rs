@@ -69,11 +69,16 @@ pub struct Extras {
     /// during a brake or another step became a run when Shift was let go.
     /// A tapped one-button jump waits in the same way, even through a turn.
     pub queued_presses: bool,
-    /// An arrow pressed while the Prince stands still moves him at the next
-    /// tick of the 60 Hz clock, as moves from rest start at the key press in
-    /// the PoP2 port. The Mac waits for the next picture, up to six ticks
-    /// later. The game's clock counts pictures, so its time is unchanged.
+    /// A key that moves the Prince from rest, with or without the sword out,
+    /// moves him at the next tick of the 60 Hz clock, as moves from rest
+    /// start at the key press in the PoP2 port. The Mac waits for the next
+    /// picture, up to seven ticks later. The game's clock counts pictures,
+    /// so its time is unchanged.
     pub prompt_start: bool,
+    /// The next move follows a finished one at once, as in the PoP2 port.
+    /// The Mac shows the Prince standing for a picture in between, and takes
+    /// the first stride of a run before it repeats a standing jump.
+    pub chained_moves: bool,
 }
 
 impl Extras {
@@ -84,6 +89,7 @@ impl Extras {
         early_run_jump: true,
         queued_presses: true,
         prompt_start: true,
+        chained_moves: true,
     };
 
     /// A new player's choices: all but the early running jump.
@@ -311,6 +317,8 @@ pub struct Controls {
     /// That press came with this step.
     leapt: bool,
     stepped: bool,
+    /// He is climbing up, or has just climbed and not stood yet.
+    climbing: bool,
     sheathed_in: Option<u8>,
     catch_delay: u8,
     pub(crate) hang_bump: bool,
@@ -435,8 +443,8 @@ impl Controls {
         input
     }
 
-    /// An arrow in `input` that the controls have not taken in yet. A key
-    /// held since its last use is not new.
+    /// A key in `input` that the controls have not taken in yet. A key held
+    /// since its last use is not new.
     pub(crate) fn fresh(&self, input: Input) -> bool {
         let input = input.chord();
         let sideways = !(input.left && input.right);
@@ -446,9 +454,26 @@ impl Controls {
             (sideways && input.right, self.keys.back),
             (vertical && input.up, self.keys.up),
             (vertical && input.down, self.keys.down),
+            (input.shift, self.keys.shift),
+            (input.draw, self.draw),
         ]
         .iter()
         .any(|&(pressed, key)| pressed && key == Key::Free)
+    }
+
+    /// Whether `input` would start a move now, decided on a copy.
+    pub(crate) fn starts(&self, state: &State<'_>, input: Input) -> bool {
+        let mut trial = self.clone();
+        trial.decide(state, input).is_some() || trial.offset_x != 0
+    }
+
+    /// Whether a move that has just ended may lead straight into the next.
+    /// As in the PoP2 port, the Prince stands for a moment after a climb.
+    /// Near a guard the Mac's order stays: his distance dates from before
+    /// the move, and it decides whether the Prince turns or draws.
+    pub(crate) fn may_chain(&self) -> bool {
+        let near = |enemy: Opponent| (-24..104).contains(&enemy.distance);
+        !self.climbing && !self.opponent.is_some_and(near)
     }
 
     pub fn decide(&mut self, state: &State<'_>, input: Input) -> Option<u8> {
@@ -509,6 +534,7 @@ impl Controls {
             self.leap = None;
         }
         if matches!(s.action, 4 | 5) {
+            self.climbing = false;
             self.keys = self.cleared_directions();
             return None;
         }
@@ -565,6 +591,7 @@ impl Controls {
     }
 
     fn standing(&mut self, s: &State<'_>, held: Input) -> Option<u8> {
+        self.climbing = false;
         if held.shift
             && self.keys.shift == Key::Pending
             && let Some(seq) = self.collect(s)
@@ -657,7 +684,13 @@ impl Controls {
             return Some(self.step(s));
         }
         if held.left && !held.shift {
-            return self.run(s);
+            let run = self.run(s);
+            // Up and the arrow held through a standing jump repeat it. The
+            // Mac gets there after the first stride of a run.
+            if s.extras.chained_moves && held.up && run == Some(1) {
+                return self.jump();
+            }
+            return run;
         }
         None
     }
@@ -863,6 +896,7 @@ impl Controls {
         let ledge = s.relative(0, 1);
         let up = held.up || (s.extras.queued_presses && self.keys.up == Key::Pending);
         if self.catch_delay == 0 && up {
+            self.climbing = true;
             self.keys = Keys {
                 shift: Key::Used,
                 up: Key::Used,
@@ -1393,7 +1427,7 @@ mod tests {
     }
 
     #[test]
-    fn only_an_arrow_not_yet_taken_in_is_fresh() {
+    fn only_a_key_not_yet_taken_in_is_fresh() {
         let level = level(&[]);
         let state = standing(&level);
         let mut controls = Controls::default();
@@ -1404,11 +1438,80 @@ mod tests {
             ..RIGHT
         };
         assert!(!controls.fresh(both));
-        assert!(!controls.fresh(CTRL));
+        assert!(controls.fresh(CTRL));
         assert_eq!(controls.decide(&state, DOWN), Some(50));
         assert!(!controls.fresh(DOWN));
         controls.decide(&state, Input::default());
         assert!(controls.fresh(DOWN));
+    }
+
+    #[test]
+    fn a_key_starts_a_step_only_when_it_moves_the_prince() {
+        let level = level(&[]);
+        let shift = Input {
+            shift: true,
+            ..Input::default()
+        };
+        let rest = State {
+            extras: Extras::ALL,
+            ..standing(&level)
+        };
+        let controls = Controls::default();
+        for key in [RIGHT, DOWN, CTRL, CAREFUL] {
+            assert!(controls.starts(&rest, key), "{key:?}");
+        }
+        // Shift by itself only picks things up, and there is nothing here.
+        assert!(!controls.starts(&rest, shift));
+        let guard = en_garde(&level, Extras::ALL);
+        let mut controls = Controls::default();
+        controls.opponent = Some(Opponent {
+            distance: 40,
+            frame: 158,
+        });
+        for key in [RIGHT, DOWN, shift] {
+            assert!(controls.starts(&guard, key), "{key:?}");
+        }
+        // The middle of a strike takes nothing new.
+        let striking = State {
+            frame: 153,
+            action: 1,
+            ..guard
+        };
+        assert!(!controls.starts(&striking, RIGHT));
+    }
+
+    #[test]
+    fn a_standing_jump_held_through_its_landing_repeats_without_a_stride() {
+        let level = level(&[]);
+        for extras in [Extras::default(), Extras::ALL] {
+            let state = State {
+                extras,
+                ..standing(&level)
+            };
+            let mut controls = Controls::default();
+            assert_eq!(controls.decide(&state, DIAGONAL), Some(3));
+            let next = if extras.chained_moves { 3 } else { 1 };
+            assert_eq!(controls.decide(&state, DIAGONAL), Some(next));
+        }
+    }
+
+    #[test]
+    fn a_climb_or_a_guard_close_by_keeps_the_standing_pose() {
+        let level = level(&[]);
+        let mut controls = Controls::default();
+        assert!(controls.may_chain());
+        controls.climbing = true;
+        assert!(!controls.may_chain());
+        // Once he has stood, the climb is over.
+        controls.decide(&standing(&level), Input::default());
+        assert!(controls.may_chain());
+        for (distance, chains) in [(150, true), (60, false), (-10, false), (-40, true)] {
+            controls.opponent = Some(Opponent {
+                distance,
+                frame: 158,
+            });
+            assert_eq!(controls.may_chain(), chains, "{distance}");
+        }
     }
 
     #[test]

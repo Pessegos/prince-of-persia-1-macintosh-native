@@ -383,7 +383,7 @@ impl Session {
             if !self
                 .pacer
                 .ready_tick(self.ticks, self.game.player.sword, self.speed)
-                && !(self.prompt_start(input) && self.pacer.hurry(self.ticks))
+                && !(self.prompt_start(data, input) && self.pacer.hurry(self.ticks))
             {
                 return Ok(false);
             }
@@ -392,10 +392,10 @@ impl Session {
     }
 
     /// A move from rest starts without waiting for its picture.
-    fn prompt_start(&self, input: Input) -> bool {
+    fn prompt_start(&self, data: &GameData, input: Input) -> bool {
         self.mode == Mode::Playing
             && self.trial.as_ref().is_none_or(|trial| !trial.prompt())
-            && self.game.ready_to_start(input)
+            && self.game.ready_to_start(data, input)
     }
 
     /// Tab runs one picture and stays paused. Return true when the sound
@@ -1134,7 +1134,7 @@ mod tests {
         session.mode = Mode::Demo;
         session.game.extras = Extras::ALL;
         session.game.player.frame = 15;
-        assert!(!session.prompt_start(right));
+        assert!(!session.prompt_start(&data, right));
     }
 
     #[test]

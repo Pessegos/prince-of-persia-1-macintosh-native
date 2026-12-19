@@ -472,47 +472,29 @@ impl Game {
         Ok(())
     }
 
+    /// Let the controls pick the Prince's next move. True if they did.
     fn choose(
         &mut self,
         data: &GameData,
         input: Input,
         audio_busy: bool,
         events: &mut Vec<Event>,
-    ) -> Result<(), String> {
-        let p = &mut self.player;
-        if p.frame == 109 && self.opening_cue > 0 {
+    ) -> Result<bool, String> {
+        if self.player.frame == 109 && self.opening_cue > 0 {
             self.controls.buffer(input);
             if audio_busy {
-                return Ok(());
+                return Ok(false);
             }
             if self.opening_cue == 2 {
                 self.sounds.push(5025);
             }
             self.opening_cue -= 1;
-            return Ok(());
+            return Ok(false);
         }
-        let state = State {
-            frame: p.frame,
-            action: p.action,
-            left: p.left,
-            x: p.x,
-            y: p.y,
-            foot_x: p.foot(&data.animations),
-            bounds: p.bounds(data, guard_bank(self.number)),
-            row: p.row,
-            room: p.room,
-            sword: p.sword,
-            armed: self.has_sword,
-            exit_open: self.environment.exit_open,
-            level: &self.level,
-            // The demonstration replays the Mac's own moves.
-            extras: if self.number == 0 {
-                Extras::default()
-            } else {
-                self.extras
-            },
-        };
-        let selection = self.controls.decide(&state, input);
+        let mut controls = std::mem::take(&mut self.controls);
+        let selection = controls.decide(&self.state(data), input);
+        self.controls = controls;
+        let p = &mut self.player;
         if self.controls.hang_bump {
             events.push(Event::Sound(5008));
         }
@@ -554,7 +536,7 @@ impl Game {
                 _ => (),
             }
         }
-        Ok(())
+        Ok(selection.is_some())
     }
 
     fn consume(&mut self) {
@@ -664,18 +646,54 @@ impl Game {
         self.controls.reset();
     }
 
-    /// The Prince stands still and `input` has a new arrow, so with the
-    /// prompt start the next step need not wait for its picture.
-    pub fn ready_to_start(&self, input: Input) -> bool {
+    /// The Prince stands still, or on guard, and a new key in `input` moves
+    /// him, so with the prompt start the next step need not wait for its
+    /// picture.
+    pub fn ready_to_start(&self, data: &GameData, input: Input) -> bool {
         let p = &self.player;
+        let rest = if p.sword {
+            matches!(p.frame, 158 | 170 | 171)
+        } else {
+            p.frame == 15
+        };
         self.number != 0
             && self.extras.prompt_start
             && self.status == Status::Playing
             && p.room != 0
             && p.hp > 0
-            && p.frame == 15
-            && !p.sword
+            && rest
             && self.controls.fresh(input)
+            && self.controls.starts(&self.state(data), input)
+    }
+
+    /// What the controls need to know to choose the Prince's next move.
+    fn state<'a>(&'a self, data: &GameData) -> State<'a> {
+        let p = &self.player;
+        State {
+            frame: p.frame,
+            action: p.action,
+            left: p.left,
+            x: p.x,
+            y: p.y,
+            foot_x: p.foot(&data.animations),
+            bounds: p.bounds(data, guard_bank(self.number)),
+            row: p.row,
+            room: p.room,
+            sword: p.sword,
+            armed: self.has_sword,
+            exit_open: self.environment.exit_open,
+            level: &self.level,
+            // The demonstration replays the Mac's own moves.
+            extras: self.active_extras(),
+        }
+    }
+
+    fn active_extras(&self) -> Extras {
+        if self.number == 0 {
+            Extras::default()
+        } else {
+            self.extras
+        }
     }
 
     pub fn show_retry_prompt(&self) -> bool {
@@ -968,6 +986,7 @@ impl Game {
                 p.select(&data.animations, 52)?;
             }
         }
+        let pose = p.frame;
         if p.hp > 0 {
             self.choose(data, input, audio_busy, &mut events)?;
         }
@@ -985,6 +1004,30 @@ impl Game {
             self.combat.blocker().or_else(|| self.story.blocker()),
             &mut events,
         )?;
+        // The last move brought him to rest: take the next one now, so the
+        // standing pose does not show between the two.
+        if self.active_extras().chained_moves
+            && pose != 15
+            && self.player.frame == 15
+            && self.player.hp > 0
+            && !self.player.sword
+            && self.controls.may_chain()
+            && self.choose(data, input, audio_busy, &mut events)?
+        {
+            let world = Terrain {
+                data,
+                level: &self.level,
+                guard_bank: guard_bank(self.number),
+                floating: self.floating > 0,
+            };
+            self.physics.advance_with_guard(
+                &world,
+                &mut self.player,
+                input.shift,
+                self.combat.blocker().or_else(|| self.story.blocker()),
+                &mut events,
+            )?;
+        }
         if events.contains(&Event::Sound(5009)) {
             self.controls.caught();
         }
@@ -1165,6 +1208,29 @@ mod tests {
                 game.step(&data, Input::default()).unwrap();
             }
             assert_eq!(game.flash_colour(), None);
+        }
+    }
+
+    #[test]
+    fn a_finished_move_leads_into_the_next_without_a_standing_pose() {
+        // Every sequence here plays the same script, so a turn shows 33.
+        let data = fixture(&[33, 15, 15]);
+        for (extras, turn, shown) in [
+            (Extras::default(), true, 15),
+            (Extras::ALL, false, 15),
+            (Extras::ALL, true, 33),
+        ] {
+            let mut game = Game::new(&data).unwrap();
+            game.extras = extras;
+            assert_eq!(game.player.frame, 33);
+            let input = Input {
+                left: turn && !game.player.left,
+                right: turn && game.player.left,
+                ..Input::default()
+            };
+            game.step(&data, input).unwrap();
+            assert_eq!(game.player.frame, shown, "{extras:?} {turn}");
+            assert_eq!(game.steps, 1);
         }
     }
 
