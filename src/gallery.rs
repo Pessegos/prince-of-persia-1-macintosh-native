@@ -418,6 +418,7 @@ impl Gallery {
         }
         let last = self.shots.len().saturating_sub(1);
         let columns = self.columns();
+        let before = self.selected;
         let header = |gallery: &Self| Focus::Size(gallery.scale - 1);
         match key {
             Keycode::Escape => return Reply::Back,
@@ -480,8 +481,18 @@ impl Gallery {
             Keycode::PageDown => self.selected = (self.selected + ROWS * columns).min(last),
             _ => (),
         }
+        self.left(before);
         self.settle();
         Reply::None
+    }
+
+    /// Once another picture than `before` is chosen, the message makes way
+    /// for that one's size and weight.
+    fn left(&mut self, before: usize) {
+        if self.selected != before {
+            self.status.clear();
+            self.error = false;
+        }
     }
 
     fn cell(&self, index: usize) -> Option<Rect> {
@@ -540,7 +551,8 @@ impl Gallery {
         if let Some(index) = (self.scroll * self.columns()..self.shots.len())
             .find(|&i| self.cell(i).is_some_and(|r| r.contains(x, y)))
         {
-            self.selected = index;
+            let before = std::mem::replace(&mut self.selected, index);
+            self.left(before);
             self.focus = Focus::Grid;
             self.settle();
             return Reply::None;
@@ -682,20 +694,24 @@ impl Gallery {
             let at = (preview.left, preview.bottom + 6);
             let room = Some(preview.width());
             canvas.small(&name, at, ui::ACCENT, Align::Left, room);
-            let kb = shot.bytes.div_ceil(1024);
-            let details = match &shot.photo {
-                Some(photo) => format!("{} x {}   {kb} KB", photo.width, photo.height),
-                None => format!("{kb} KB"),
-            };
-            let at = (preview.left, preview.bottom + 19);
-            canvas.small(&details, at, ui::MUTED, Align::Left, None);
+            if self.status.is_empty() {
+                let kb = shot.bytes.div_ceil(1024);
+                let details = match &shot.photo {
+                    Some(photo) => format!("{} x {}   {kb} KB", photo.width, photo.height),
+                    None => format!("{kb} KB"),
+                };
+                let at = (preview.left, preview.bottom + 19);
+                canvas.small(&details, at, ui::MUTED, Align::Left, None);
+            }
         }
         if !self.status.is_empty() {
+            // In the place of the size and weight, as in the PoP2 port. One
+            // too long keeps both its ends: an error's reason comes last.
             let colour = if self.error { ui::ERROR } else { ui::ACCENT };
-            // Under the pictures, over the buttons.
-            let at = (GRID_LEFT, PANEL.bottom - 41);
-            let room = Some(preview.left - GRID_LEFT - 2);
-            canvas.small(&spaced(&self.status), at, colour, Align::Left, room);
+            let room = preview.width();
+            let status = canvas.small_fit(&spaced(&self.status), room, Cut::Middle);
+            let at = (preview.left, preview.bottom + 19);
+            canvas.small(&status, at, colour, Align::Left, Some(room));
         }
         self.buttons.set(button_rects(
             BUTTONS.map(|button| canvas.small_width(self.label(button))),
@@ -886,6 +902,59 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_message_fits_whole_under_the_picture_until_another_is_chosen() {
+        let dir = tempfile::tempdir().unwrap();
+        png(dir.path(), "PoP1_2026-12-28_20.48.56.png");
+        let name = "PoP1_2026-12-28_20.48.56_88.png";
+        png(dir.path(), name);
+        let mut gallery = Gallery::new(dir.path().to_path_buf(), 1, false, true);
+        let font = pop1mac::lettering::ours();
+        // The words that start under the picture, below its name.
+        let under = |gallery: &mut Gallery, spread: i32| {
+            gallery.set_spread(spread);
+            let units = WIDTH + spread as usize;
+            let mut pixels = vec![0; units * HEIGHT * 3];
+            let mut canvas = Canvas::wide(&mut pixels, units, 0, units as i32, &font, &font);
+            gallery.render(&mut canvas);
+            let preview = gallery.preview();
+            let saved = canvas.small_width(&format!("Saved {}", spaced(name)));
+            assert!(saved <= preview.width(), "{saved} in {}", preview.width());
+            let place = Rect::new(
+                preview.left - 1,
+                preview.bottom + 15,
+                preview.right + 4,
+                preview.bottom + 30,
+            );
+            let overlays = canvas.take_overlays();
+            let lines = overlays.iter().filter(|overlay| {
+                matches!(overlay.layer, crate::overlay::Layer::Words(_))
+                    && place.contains(overlay.rect.left, overlay.rect.top)
+            });
+            lines
+                .map(|overlay| overlay.rect.width())
+                .collect::<Vec<_>>()
+        };
+        let size = under(&mut gallery, 0);
+        assert_eq!(size.len(), 1);
+        for spread in [0, ui::WIDE_SPREAD] {
+            gallery.refresh(None, Some(name), &format!("Saved {name}"));
+            let saved = under(&mut gallery, spread);
+            assert!(saved.len() == 1 && saved[0] > 2 * size[0], "{saved:?}");
+            // Staying on the picture keeps it; another one's size takes over.
+            gallery.key(Keycode::Tab, false);
+            assert!(!gallery.status.is_empty());
+            gallery.focus = Focus::Grid;
+            gallery.key(Keycode::Right, false);
+            gallery.key(Keycode::Left, false);
+            assert!(gallery.status.is_empty());
+        }
+        gallery.fail("no room");
+        let other = gallery.cell(1 - gallery.selected).unwrap();
+        gallery.pointer(other.left + 2, other.top + 2, true);
+        assert!(gallery.status.is_empty() && !gallery.error);
     }
 
     #[test]
