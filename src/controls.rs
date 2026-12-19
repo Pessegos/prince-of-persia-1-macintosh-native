@@ -9,6 +9,7 @@ use crate::{
     drawn::{self, Glow, PadView, Part, Plan, SHARES, Spot},
     menu::{Command, Host},
     pad,
+    scroll::Scroll,
     ui::{self, Align, Canvas, Rect, Rgb, Target},
 };
 use sdl3::{
@@ -38,9 +39,21 @@ const BUTTONS: [Rect; 2] = [
     Rect::new(MIDDLE + 10, 343, PANEL.right - 40, 373),
 ];
 
+/// The controller's list.
 const SLOT_TOP: i32 = PANEL.top + 58;
 const SLOT_ROW: i32 = 20;
+/// The keyboard's list shows this many rows of its own at a time. An action's
+/// other keys share one cell, which opens into two for the second of them.
+const KEY_LIST: Rect = Rect::new(PANEL.left + 14, 64, 562, 303);
+const KEY_ROWS: i32 = 10;
+const KEY_ROW: i32 = 24;
+const MAIN_KEY: (i32, i32) = (250, 352);
+const OTHER_KEYS: (i32, i32) = (360, 560);
+const OTHERS: [(i32, i32); 2] = [(360, 458), (462, 560)];
+const TRACK: Rect = Rect::new(570, 77, 574, 287);
 const HINT: i32 = 320;
+const FIXED_KEY: &str = "Fixed key. Use Other keys";
+const FIXED_BUTTON: &str = "Fixed button. Use Button 2";
 /// What ends a wait for a key: its first key again, or none.
 const ANSWERS: [Rect; 2] = [Rect::new(120, 314, 360, 334), Rect::new(370, 314, 520, 334)];
 /// Where `pointed` numbers them, past every slot.
@@ -77,6 +90,14 @@ enum Item {
     Back,
 }
 
+/// What there is beside the keyboard's list, to scroll it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Beside {
+    Up,
+    Down,
+    Track,
+}
+
 /// The choices as they were before each change, until the page closes.
 struct Past<T>(Vec<(T, usize)>);
 
@@ -105,8 +126,12 @@ pub struct Controls {
     focus: usize,
     /// The chosen slot waits for its new key or button.
     listening: bool,
-    /// A line for the list, such as what a change did.
+    /// A line for the list, such as what a change did, and whether it says
+    /// that one could not be made.
     note: String,
+    refused: bool,
+    /// Where the keyboard's list is.
+    scroll: Scroll,
     keys_before: Past<Keys>,
     buttons_before: Past<Buttons>,
     held: Held,
@@ -166,6 +191,28 @@ impl Controls {
     fn fixed(&self) -> bool {
         self.slot()
             .is_some_and(|(act, slot)| self.locked(act, slot))
+    }
+
+    /// An action as the list names it. The keyboard's has less room.
+    fn label(&self, act: Act) -> &'static str {
+        match act {
+            Act::Grab if self.device == Device::Keyboard => "Grab / Step",
+            _ => act.label(),
+        }
+    }
+
+    fn say(&mut self, words: impl Into<String>) {
+        self.note = words.into();
+        self.refused = false;
+    }
+
+    /// Say why the chosen slot never changes.
+    fn say_fixed(&mut self) -> Reply {
+        self.say(match self.device {
+            Device::Keyboard => FIXED_KEY,
+            Device::Controller => FIXED_BUTTON,
+        });
+        Reply::None
     }
 
     pub fn listening_keys(&self) -> bool {
@@ -247,8 +294,80 @@ impl Controls {
         changed && self.follows()
     }
 
-    /// Whether something held may move at any moment.
+    // -- The keyboard's list ----------------------------------------------
+
+    /// Whether the list that scrolls shows.
+    fn lists_keys(&self) -> bool {
+        self.changing && self.device == Device::Keyboard
+    }
+
+    /// The list from its top, with the chosen slot's row in sight.
+    fn open(&mut self) {
+        self.changing = true;
+        self.scroll = Scroll::bouncing(ACTS.len() as i32 * KEY_ROW, KEY_ROWS * KEY_ROW);
+        self.bring();
+        self.scroll.settle();
+    }
+
+    /// Bring the chosen slot's row into sight. Defaults and Back are always.
+    fn bring(&mut self) {
+        if self.lists_keys() && self.focus < self.count() {
+            let top = (self.focus / KEY_SLOTS) as i32 * KEY_ROW;
+            self.scroll.reveal(top, top + KEY_ROW);
+        }
+    }
+
+    /// The rows that are whole where the list is going.
+    fn rows_ahead(&self) -> std::ops::RangeInclusive<usize> {
+        let to = self.scroll.target();
+        let (first, last) = ((to + KEY_ROW - 1) / KEY_ROW, to / KEY_ROW + KEY_ROWS - 1);
+        first as usize..=last as usize
+    }
+
+    /// Move the list itself. The chosen slot stays among the rows in sight.
+    fn move_list(&mut self, change: impl FnOnce(&mut Scroll)) {
+        let before = self.scroll.target();
+        change(&mut self.scroll);
+        if self.scroll.target() == before {
+            return;
+        }
+        self.note.clear();
+        if self.focus < self.count() {
+            let ahead = self.rows_ahead();
+            let row = (self.focus / KEY_SLOTS).clamp(*ahead.start(), *ahead.end());
+            self.focus = row * KEY_SLOTS + self.focus % KEY_SLOTS;
+        }
+    }
+
+    /// Glide `notches` of the wheel up, a row each.
+    pub fn wheel(&mut self, notches: f32) {
+        if self.lists_keys() && !self.listening && !self.holding() {
+            self.move_list(|list| list.by(-notches * KEY_ROW as f32));
+        }
+    }
+
+    /// The pointer holds the list's bar.
+    pub fn holding(&self) -> bool {
+        self.scroll.held()
+    }
+
+    /// The left button came up, or the list stops being there to hold.
+    pub fn release(&mut self) {
+        if self.holding() {
+            self.move_list(|list| list.let_go_on(KEY_ROW));
+        }
+    }
+
+    /// Glide on to `now`. True when the page needs drawing.
+    pub fn animate(&mut self, now: std::time::Instant) -> bool {
+        self.lists_keys() && self.scroll.animate(now)
+    }
+
+    /// Whether the page moves, or something held may move it at any moment.
     pub fn moving(&self) -> bool {
+        if self.lists_keys() {
+            return self.scroll.moving();
+        }
         let resting = self.view.leans == [(0, 0); 2] && self.view.triggers.iter().all(|t| t.0 == 0);
         self.shows_pad() && !resting
     }
@@ -324,6 +443,9 @@ impl Controls {
             }
             (true, None) => self.count() + button.unwrap_or(0),
         };
+        if self.changing {
+            self.open();
+        }
     }
 
     fn back(&mut self) -> Reply {
@@ -331,6 +453,7 @@ impl Controls {
         if !self.changing {
             return Reply::Back;
         }
+        self.release();
         self.changing = false;
         let items = self.items().iter();
         self.focus = items.clone().position(|&i| i == Item::Change).unwrap_or(0);
@@ -361,6 +484,7 @@ impl Controls {
             Keycode::Tab => {
                 self.note.clear();
                 self.focus = (self.focus + if shift { count - 1 } else { 1 }) % count;
+                self.bring();
             }
             _ if self.changing => return self.list_key(key, host),
             Keycode::Left | Keycode::Right | Keycode::Up | Keycode::Down => self.move_to(key),
@@ -424,15 +548,15 @@ impl Controls {
             Keycode::Up | Keycode::Down => {
                 let rows = self.acts().len();
                 let (row, column) = if on_button {
-                    // Defaults is under the first slots and Back the last.
-                    (rows, (self.focus - count) * (slots - 1))
+                    // Defaults is under the first slots and Back the others.
+                    (rows, self.focus - count)
                 } else {
                     (self.focus / slots, self.focus % slots)
                 };
                 let by = if key == Keycode::Up { rows } else { 1 };
                 let row = (row + by) % (rows + 1);
                 self.focus = if row == rows {
-                    count + usize::from(column * 2 >= slots)
+                    count + column.min(1)
                 } else {
                     row * slots + column
                 };
@@ -440,6 +564,7 @@ impl Controls {
             _ => return Reply::None,
         }
         self.note.clear();
+        self.bring();
         Reply::None
     }
 
@@ -456,48 +581,57 @@ impl Controls {
                 }
                 Item::Switch => Reply::Command(Command::Controller),
                 Item::Change => {
-                    self.changing = true;
                     self.focus = 0;
+                    self.open();
                     Reply::None
                 }
                 Item::Back => self.back(),
             };
         }
         match self.slot() {
-            Some((act, slot)) => {
+            Some(_) if self.fixed() => self.say_fixed(),
+            Some(_) => {
+                self.release();
                 self.note.clear();
-                // A fixed one already says so under the list.
-                self.listening = !self.locked(act, slot);
+                self.listening = true;
                 Reply::None
             }
-            None if self.focus == self.count() => self.change(host, |host, device| {
-                match device {
-                    Device::Keyboard => host.keys = Keys::default(),
-                    Device::Controller => host.buttons = Buttons::default(),
-                }
-                Ok(None)
-            }),
+            None if self.focus == self.count() => {
+                let done = match self.device {
+                    Device::Keyboard => "Default keys restored",
+                    Device::Controller => "Default buttons restored",
+                };
+                self.change(host, done, |host, device| {
+                    match device {
+                        Device::Keyboard => host.keys = Keys::default(),
+                        Device::Controller => host.buttons = Buttons::default(),
+                    }
+                    Ok(None)
+                })
+            }
             None => self.back(),
         }
     }
 
     // -- Changes ----------------------------------------------------------
 
-    /// Change the choices and keep them as they were, for Ctrl+Z.
+    /// Change the choices and keep them as they were, for Ctrl+Z. `done` says
+    /// what it did when no other action is part of it.
     fn change(
         &mut self,
         host: &mut Host,
+        done: &str,
         change: impl FnOnce(&mut Host, Device) -> Result<Option<Taken>, Refused>,
     ) -> Reply {
         let (keys, buttons) = (host.keys.clone(), host.buttons.clone());
-        self.note.clear();
+        self.say(done);
         if let Ok(Some(taken)) = change(host, self.device) {
-            let from = taken.from.label();
-            self.note = if taken.swapped {
+            let from = self.label(taken.from);
+            self.say(if taken.swapped {
                 format!("Swapped with {from}")
             } else {
                 format!("Taken from {from}")
-            };
+            });
         }
         if keys != host.keys {
             self.keys_before.keep(keys, self.focus);
@@ -513,7 +647,10 @@ impl Controls {
         let Some((act, slot)) = self.slot() else {
             return Reply::None;
         };
-        self.change(host, |host, device| {
+        if self.fixed() {
+            return self.say_fixed();
+        }
+        self.change(host, "", |host, device| {
             match device {
                 Device::Keyboard => host.keys.clear(act, slot),
                 Device::Controller => host.buttons.clear(act, slot),
@@ -528,7 +665,10 @@ impl Controls {
         let Some((act, slot)) = self.slot() else {
             return Reply::None;
         };
-        self.change(host, |host, device| match device {
+        if self.fixed() {
+            return self.say_fixed();
+        }
+        self.change(host, "Default restored", |host, device| match device {
             Device::Keyboard => host.keys.restore(act, slot),
             Device::Controller => host.buttons.restore(act, slot),
         })
@@ -558,11 +698,12 @@ impl Controls {
             }),
         };
         let Some(focus) = focus else {
-            self.note = "Nothing to undo".into();
+            self.say("Nothing to undo");
             return Reply::None;
         };
         self.focus = focus;
-        self.note = "Change undone".into();
+        self.bring();
+        self.say("Change undone");
         Reply::Command(Command::Bindings)
     }
 
@@ -599,27 +740,81 @@ impl Controls {
         };
         self.listening = false;
         let mut refused = false;
-        let reply = self.change(host, |host, _| {
+        let reply = self.change(host, "", |host, _| {
             let set = set(host, act, slot);
             refused = set.is_err();
             set
         });
         if refused {
-            self.note = format!("{name} cannot be chosen");
+            self.say(format!("{name} cannot be chosen"));
+            self.refused = true;
         }
         reply
     }
 
     // -- The pointer ------------------------------------------------------
 
-    fn slot_rect(&self, row: usize, slot: usize) -> Rect {
-        let (left, pitch, width) = match self.device {
-            Device::Keyboard => (PANEL.right - 22 - 312, 106, 99),
-            Device::Controller => (PANEL.left + 250, 150, 140),
+    /// Where a row of the open list is now.
+    fn row_top(&self, row: usize) -> i32 {
+        match self.device {
+            Device::Keyboard => KEY_LIST.top + row as i32 * KEY_ROW - self.scroll.offset(),
+            Device::Controller => SLOT_TOP + row as i32 * SLOT_ROW,
+        }
+    }
+
+    fn button_rect(&self, row: usize, slot: usize) -> Rect {
+        let (left, top) = (PANEL.left + 250 + slot as i32 * 150, self.row_top(row));
+        Rect::new(left, top, left + 140, top + SLOT_ROW - 2)
+    }
+
+    /// A key's cell, if it shows: the second of the other keys has none until
+    /// there is one, or one of the two is chosen.
+    fn key_rect(&self, keys: &Keys, row: usize, slot: usize) -> Option<Rect> {
+        let top = self.row_top(row);
+        let chosen = self.focus / KEY_SLOTS == row && !self.focus.is_multiple_of(KEY_SLOTS);
+        let opened = chosen || keys.get(ACTS[row], 2).is_some();
+        let (left, right) = match slot {
+            0 => MAIN_KEY,
+            _ if opened => OTHERS[slot - 1],
+            1 => OTHER_KEYS,
+            _ => return None,
         };
-        let left = left + slot as i32 * pitch;
-        let top = SLOT_TOP + row as i32 * SLOT_ROW;
-        Rect::new(left, top, left + width, top + SLOT_ROW - 2)
+        Some(Rect::new(left, top, right, top + KEY_ROW - 4))
+    }
+
+    /// The slot at a point of the keyboard's list. A cell that is about to
+    /// open into two already answers as both.
+    fn key_at(&self, x: i32, y: i32) -> Option<usize> {
+        if !KEY_LIST.contains(x, y) {
+            return None;
+        }
+        let row = (0..ACTS.len()).find(|&row| {
+            let top = self.row_top(row);
+            (top..=top + KEY_ROW - 4).contains(&y)
+        })?;
+        let slot = if (MAIN_KEY.0..=MAIN_KEY.1).contains(&x) {
+            0
+        } else if (OTHERS[1].0..=OTHERS[1].1).contains(&x) {
+            2
+        } else if (OTHERS[0].0..OTHERS[1].0).contains(&x) {
+            1
+        } else {
+            return None;
+        };
+        Some(row * KEY_SLOTS + slot)
+    }
+
+    fn beside(&self, x: i32, y: i32) -> Option<Beside> {
+        let reach = TRACK.left - 6..=TRACK.right + 6;
+        if !self.lists_keys() || self.listening || !reach.contains(&x) {
+            return None;
+        }
+        match y {
+            _ if !(KEY_LIST.top..=KEY_LIST.bottom).contains(&y) => None,
+            _ if y < TRACK.top => Some(Beside::Up),
+            _ if y > TRACK.bottom => Some(Beside::Down),
+            _ => Some(Beside::Track),
+        }
     }
 
     fn item_rect(item: Item) -> Rect {
@@ -644,13 +839,36 @@ impl Controls {
             let rects: Vec<_> = self.items().iter().map(|&i| Self::item_rect(i)).collect();
             return at(&rects);
         }
-        let slots = self.slots();
-        (0..self.count())
-            .find(|&i| self.slot_rect(i / slots, i % slots).contains(x, y))
-            .or_else(|| Some(self.count() + at(&BUTTONS)?))
+        let slot = match self.device {
+            Device::Keyboard => self.key_at(x, y),
+            Device::Controller => (0..self.count()).find(|&i| {
+                self.button_rect(i / BUTTON_SLOTS, i % BUTTON_SLOTS)
+                    .contains(x, y)
+            }),
+        };
+        slot.or_else(|| Some(self.count() + at(&BUTTONS)?))
     }
 
     pub fn pointer(&mut self, x: i32, y: i32, click: bool, host: &mut Host) -> Reply {
+        if self.holding() && !click {
+            self.move_list(|list| list.drag(TRACK, y));
+            return Reply::None;
+        }
+        if let Some(beside) = self.beside(x, y).filter(|_| click) {
+            match beside {
+                Beside::Up => self.wheel(1.0),
+                Beside::Down => self.wheel(-1.0),
+                Beside::Track if self.scroll.on_bar(TRACK, y) => {
+                    self.move_list(|list| list.grab(TRACK, y));
+                }
+                // The bar is most of its track: what is free is past one end.
+                Beside::Track => {
+                    let below = y > TRACK.middle().1;
+                    self.move_list(|list| list.glide_to_end(below));
+                }
+            }
+            return Reply::None;
+        }
         let hit = self.hit(x, y);
         if self.listening {
             if !click {
@@ -666,9 +884,18 @@ impl Controls {
         let Some(hit) = hit else {
             return Reply::None;
         };
+        // A row on its way past must not pull the list back to it.
+        let passing = self.lists_keys()
+            && self.scroll.moving()
+            && hit < self.count()
+            && !self.rows_ahead().contains(&(hit / KEY_SLOTS));
+        if passing && !click {
+            return Reply::None;
+        }
         if hit != self.focus {
             self.focus = hit;
             self.note.clear();
+            self.bring();
         }
         if click {
             self.activate(host)
@@ -784,9 +1011,9 @@ impl Controls {
             ("Game menu", &[Act::Menu]),
         ];
         let jumps: [(&str, &[Act]); 3] = [
-            ("Jump left", &[Act::JumpLeft]),
-            ("Jump right", &[Act::JumpRight]),
-            ("Jump forward", &[Act::JumpForward]),
+            ("Jump Left", &[Act::JumpLeft]),
+            ("Jump Right", &[Act::JumpRight]),
+            ("Jump Forward", &[Act::JumpForward]),
         ];
         legend.extend(jumps.iter().filter(|(_, acts)| bound(acts[0]).count() > 0));
         let rows = legend.len().div_ceil(2) as i32;
@@ -937,19 +1164,43 @@ impl Controls {
     }
 
     fn render_list(&self, canvas: &mut Canvas<'_>, host: &Host) {
-        let keys = self.device == Device::Keyboard;
-        let header = PANEL.top + 38;
         let left = PANEL.left + 40;
+        let header = PANEL.top + if self.lists_keys() { 33 } else { 38 };
         canvas.text("Action", left, header, ui::MUTED, Align::Left, None);
-        for slot in 0..self.slots() {
-            let (x, _) = self.slot_rect(0, slot).middle();
-            let kind = if keys { "Key" } else { "Button" };
-            let words = format!("{kind} {}", slot + 1);
-            canvas.text(&words, x, header, ui::MUTED, Align::Centre, None);
+        let centre = |(left, right): (i32, i32)| (left + right) / 2;
+        let headings = match self.device {
+            Device::Keyboard => [
+                ("Main key", centre(MAIN_KEY)),
+                ("Other keys", centre(OTHER_KEYS)),
+            ],
+            Device::Controller => [
+                ("Button 1", self.button_rect(0, 0).middle().0),
+                ("Button 2", self.button_rect(0, 1).middle().0),
+            ],
+        };
+        for (words, x) in headings {
+            canvas.text(words, x, header, ui::MUTED, Align::Centre, None);
         }
-        let room = self.slot_rect(0, 0).left - left - 8;
+        if self.lists_keys() {
+            // Only the rows move, and only within their own room.
+            canvas.clip(Some(KEY_LIST));
+            self.render_rows(canvas, host, left, MAIN_KEY.0);
+            canvas.clip(None);
+            self.render_bar(canvas);
+        } else {
+            self.render_rows(canvas, host, left, self.button_rect(0, 0).left);
+        }
+        self.render_hint(canvas, host);
+        for (i, label) in ["Defaults", "Back"].into_iter().enumerate() {
+            canvas.button(BUTTONS[i], label, self.focus == self.count() + i);
+        }
+    }
+
+    /// Every action from `left`, short of its slots at `right`, and its slots.
+    fn render_rows(&self, canvas: &mut Canvas<'_>, host: &Host, left: i32, right: i32) {
+        let keys = self.device == Device::Keyboard;
         for (row, &act) in self.acts().iter().enumerate() {
-            let y = SLOT_TOP + row as i32 * SLOT_ROW + 5;
+            let y = self.row_top(row) + if keys { 6 } else { 5 };
             canvas.rectangle(
                 Rect::new(left - 18, y, left - 10, y + 8),
                 act.colour(),
@@ -970,45 +1221,47 @@ impl Controls {
             } else {
                 ui::ERROR
             };
-            canvas.text(act.label(), left, y, colour, Align::Left, Some(room));
+            let room = Some(right - left - 8);
+            canvas.text(self.label(act), left, y, colour, Align::Left, room);
             for slot in 0..self.slots() {
-                self.render_slot(canvas, host, row, slot);
+                let rect = match self.device {
+                    Device::Keyboard => self.key_rect(&host.keys, row, slot),
+                    Device::Controller => Some(self.button_rect(row, slot)),
+                };
+                if let Some(rect) = rect {
+                    self.render_slot(canvas, host, rect, (row, slot));
+                }
             }
-        }
-        self.render_hint(canvas, host);
-        for (i, label) in ["Defaults", "Back"].into_iter().enumerate() {
-            canvas.button(BUTTONS[i], label, self.focus == self.count() + i);
         }
     }
 
-    fn render_slot(&self, canvas: &mut Canvas<'_>, host: &Host, row: usize, slot: usize) {
+    /// The bar beside the keyboard's list, between two arrows that light while
+    /// there is more that way.
+    fn render_bar(&self, canvas: &mut Canvas<'_>) {
+        let x = (TRACK.left + TRACK.right) / 2;
+        let ahead = self.rows_ahead();
+        let arrow = |canvas: &mut Canvas<'_>, (tip, base): (i32, i32), more: bool| {
+            let colour = if more { ui::ACCENT } else { ui::ROW_EDGE_SOFT };
+            canvas.polygon(&[(x - 4, base), (x + 4, base), (x, tip)], colour, None);
+        };
+        let top = KEY_LIST.top + 1;
+        arrow(canvas, (top, top + 5), *ahead.start() > 0);
+        let bottom = KEY_LIST.bottom - 4;
+        arrow(canvas, (bottom, bottom - 5), *ahead.end() + 1 < ACTS.len());
+        self.scroll.render(canvas, TRACK);
+    }
+
+    fn render_slot(
+        &self,
+        canvas: &mut Canvas<'_>,
+        host: &Host,
+        rect: Rect,
+        (row, slot): (usize, usize),
+    ) {
         let act = self.acts()[row];
-        let rect = self.slot_rect(row, slot);
+        let keys = self.device == Device::Keyboard;
         let chosen = self.focus == row * self.slots() + slot;
         let listening = chosen && self.listening;
-        let fill = if listening {
-            ui::LISTENING
-        } else if chosen {
-            ui::SELECTED
-        } else {
-            ui::ROW
-        };
-        let edge = if chosen {
-            ui::ACCENT
-        } else {
-            ui::ROW_EDGE_SOFT
-        };
-        canvas.rectangle(rect, fill, edge);
-        let (x, y) = rect.middle();
-        let room = rect.width() - 4;
-        if listening {
-            return canvas.text_middle("Press...", x, y, ui::ACCENT, room);
-        }
-        let colour = if self.locked(act, slot) {
-            ui::MUTED
-        } else {
-            ui::TEXT
-        };
         let (name, icon) = match self.device {
             Device::Keyboard => (host.keys.get(act, slot).map(bindings::key_name), None),
             Device::Controller => {
@@ -1020,8 +1273,36 @@ impl Controls {
                 )
             }
         };
+        let fill = if listening {
+            ui::LISTENING
+        } else if chosen {
+            ui::SELECTED
+        } else {
+            ui::ROW
+        };
+        // A slot without a key is only a dash, until it is chosen.
+        if chosen || !keys {
+            let edge = if chosen {
+                ui::ACCENT
+            } else {
+                ui::ROW_EDGE_SOFT
+            };
+            canvas.rectangle(rect, fill, edge);
+        } else if name.is_some() {
+            canvas.fill(rect, fill);
+        }
+        let (x, y) = rect.middle();
+        let room = rect.width() - 4;
+        if listening {
+            return canvas.text_middle("Press...", x, y, ui::ACCENT, room);
+        }
+        let colour = if self.locked(act, slot) {
+            ui::MUTED
+        } else {
+            ui::TEXT
+        };
         let Some(name) = name else {
-            return canvas.text_middle("-", x, y, ui::MUTED, room);
+            return canvas.text_middle("-", x, y, ui::EMPTY, room);
         };
         let Some(icon) = icon else {
             return canvas.text_middle(&name, x, y, colour, room);
@@ -1044,42 +1325,57 @@ impl Controls {
         if let (Some((act, slot)), true) = (self.slot(), self.listening_keys()) {
             let first = match Keys::default().get(act, slot) {
                 Some(code) => format!("F6  Restore {}", bindings::key_name(code)),
-                None => "F6  Leave empty".into(),
+                None => "F6  Default (empty)".into(),
             };
-            canvas.button(ANSWERS[0], &first, false);
+            canvas.rectangle(ANSWERS[0], ui::ROW, ui::ROW_EDGE);
+            let (x, y) = ANSWERS[0].middle();
+            canvas.text_middle(&first, x, y, ui::ACCENT, ANSWERS[0].width() - 12);
             canvas.button(ANSWERS[1], "Esc  Cancel", false);
             return;
         }
+        let said = if self.refused { ui::ERROR } else { ui::ACCENT };
+        let undo = if self.can_undo() && !host.by_pad {
+            "Ctrl-Z: undo"
+        } else {
+            ""
+        };
+        if keys && !self.note.is_empty() {
+            if undo.is_empty() || self.refused {
+                return line(canvas, &self.note, HINT, said);
+            }
+            // Undo is most useful right after a change.
+            const GAP: i32 = 24;
+            let width = canvas.text_width(&self.note) + GAP;
+            let x = MIDDLE - (width + canvas.text_width(undo)) / 2;
+            canvas.text(&self.note, x, HINT, said, Align::Left, None);
+            canvas.text(undo, x + width, HINT, ui::MUTED, Align::Left, None);
+            return;
+        }
         if !keys {
-            let words = "The D-pad and the left stick always move and jump";
-            line(canvas, words, HINT - 22, ui::MUTED);
+            let (words, colour) = if self.note.is_empty() {
+                (
+                    "The D-pad and the left stick always move and jump",
+                    ui::MUTED,
+                )
+            } else {
+                (self.note.as_str(), said)
+            };
+            line(canvas, words, HINT - 22, colour);
         }
         if self.listening {
             let start = Pad::Button(Button::Start).label(host.pad_style);
             let words = format!("Press a button     {start}: cancel");
             return line(canvas, &words, HINT, ui::ACCENT);
         }
-        let undo = if self.can_undo() && !host.by_pad {
-            "     Ctrl-Z: undo"
-        } else {
-            ""
+        let does = match self.slot() {
+            Some(_) if self.fixed() && keys => FIXED_KEY,
+            Some(_) if self.fixed() => FIXED_BUTTON,
+            _ if host.by_pad => return Self::render_pad_hint(canvas, host.pad_style),
+            Some(_) => "Enter: edit     Del: clear",
+            None => "Enter: select",
         };
-        if !self.note.is_empty() {
-            return line(canvas, &format!("{}{undo}", self.note), HINT, ui::ACCENT);
-        }
-        if self.fixed() {
-            let words = if keys {
-                "This key always stays. Choose others beside it"
-            } else {
-                "This button always stays. Choose another beside it"
-            };
-            return line(canvas, words, HINT, ui::MUTED);
-        }
-        if host.by_pad {
-            return Self::render_pad_hint(canvas, host.pad_style);
-        }
-        let words = format!("Enter: change     Del: clear     F6: default{undo}");
-        line(canvas, &words, HINT, ui::MUTED);
+        let gap = if undo.is_empty() { "" } else { "     " };
+        line(canvas, &format!("{does}{gap}{undo}"), HINT, ui::MUTED);
     }
 
     /// What the four face buttons do in the list, beside their pictures.
@@ -1199,11 +1495,12 @@ mod tests {
     use super::*;
 
     fn list(device: Device) -> Controls {
-        Controls {
+        let mut page = Controls {
             device,
-            changing: true,
             ..Controls::default()
-        }
+        };
+        page.open();
+        page
     }
 
     fn press(page: &mut Controls, host: &mut Host, keys: &[Keycode]) {
@@ -1268,8 +1565,10 @@ mod tests {
         press(&mut page, &mut host, &[Keycode::Right]);
         assert_eq!(page.focus, 2, "there is nothing further right");
         press(&mut page, &mut host, &[Keycode::Up]);
-        assert_eq!(page.focus, defaults + 1);
-        press(&mut page, &mut host, &[Keycode::Left]);
+        assert_eq!(page.focus, defaults + 1, "Back is under the other keys");
+        press(&mut page, &mut host, &[Keycode::Up]);
+        assert_eq!(page.focus, defaults - 2);
+        press(&mut page, &mut host, &[Keycode::Down, Keycode::Left]);
         assert_eq!(page.focus, defaults);
         press(&mut page, &mut host, &[Keycode::Down]);
         assert_eq!(page.focus, 0);
@@ -1309,6 +1608,7 @@ mod tests {
         press(&mut page, &mut host, &[Keycode::Return, Keycode::Return]);
         assert_eq!(host.keys, Keys::default());
         assert_eq!(page.keys_before.0.len(), 1);
+        assert_eq!(page.note, "Default keys restored");
         page.undo(&mut host);
         assert_eq!(host.keys.get(Act::Grab, 0), None);
     }
@@ -1321,12 +1621,14 @@ mod tests {
         page.bind_key(Scancode::F6, &mut host);
         assert!(!page.listening);
         assert_eq!(host.keys, Keys::default());
+        assert_eq!(page.note, "Default restored");
         press(&mut page, &mut host, &[Keycode::Return]);
         page.bind_key(Scancode::Escape, &mut host);
         assert!(!page.listening && host.keys == Keys::default());
         press(&mut page, &mut host, &[Keycode::Return]);
         page.bind_key(Scancode::LAlt, &mut host);
         assert!(page.note.ends_with("cannot be chosen"), "{}", page.note);
+        assert!(page.refused);
         // With the pointer: one of the two answers, or a click anywhere else.
         host.keys.clear(Act::Left, 0);
         press(&mut page, &mut host, &[Keycode::Return]);
@@ -1349,6 +1651,7 @@ mod tests {
         press(&mut page, &mut host, &[Keycode::Return, Keycode::Delete]);
         assert!(!page.listening && page.fixed());
         assert_eq!(host.buttons, Buttons::default());
+        assert_eq!(page.note, FIXED_BUTTON);
         page.focus = 0;
         let does = |page: &Controls, button| page.pad_key(button).map(|key| key.0);
         assert_eq!(does(&page, Button::West), Some(Keycode::Delete));
@@ -1365,6 +1668,151 @@ mod tests {
         press(&mut page, &mut host, &[Keycode::Return]);
         page.bind_pad(Pad::Button(Button::West), &mut host);
         assert_eq!(page.note, "Swapped with Sword / Strike");
+    }
+
+    /// Let the list come to rest.
+    fn rest(page: &mut Controls) {
+        let start = std::time::Instant::now();
+        for frame in 0..300 {
+            page.animate(start + std::time::Duration::from_millis(frame * 8));
+        }
+        assert!(!page.moving());
+    }
+
+    const LAST: usize = ACTS.len() - KEY_ROWS as usize;
+
+    #[test]
+    fn the_keys_scroll_to_the_chosen_row_and_defaults_stays_in_place() {
+        let (mut page, mut host) = (list(Device::Keyboard), Host::default());
+        press(
+            &mut page,
+            &mut host,
+            &[Keycode::Down; KEY_ROWS as usize - 1],
+        );
+        assert_eq!((page.scroll.target(), page.moving()), (0, false));
+        press(&mut page, &mut host, &[Keycode::Down]);
+        assert_eq!(page.scroll.target(), KEY_ROW);
+        assert!(page.moving() && page.scroll.offset() == 0, "it glides");
+        press(&mut page, &mut host, &[Keycode::Down, Keycode::Down]);
+        assert_eq!(page.focus, page.count(), "Defaults");
+        assert_eq!(page.scroll.target(), LAST as i32 * KEY_ROW);
+        press(&mut page, &mut host, &[Keycode::Down]);
+        assert_eq!((page.focus, page.scroll.target()), (0, 0));
+        // Undo brings back the row it changed, and the other list's is there
+        // at once.
+        page.focus = page.count() - KEY_SLOTS + 1;
+        press(&mut page, &mut host, &[Keycode::Return]);
+        page.bind_key(Scancode::G, &mut host);
+        page.focus = 0;
+        page.bring();
+        page.undo(&mut host);
+        assert_eq!(page.scroll.target(), LAST as i32 * KEY_ROW);
+        press(&mut page, &mut host, &[Keycode::PageDown]);
+        assert!(!page.moving());
+        press(&mut page, &mut host, &[Keycode::PageUp]);
+        assert_eq!(page.slot().map(|s| s.0), ACTS.last().copied());
+        assert_eq!(page.scroll.offset(), LAST as i32 * KEY_ROW);
+        assert!(!page.moving());
+    }
+
+    #[test]
+    fn the_wheel_moves_the_keys_bounces_at_the_end_and_keeps_the_choice_in_sight() {
+        let (mut page, mut host) = (list(Device::Keyboard), Host::default());
+        page.focus = 1;
+        page.wheel(-1.0);
+        assert_eq!((page.scroll.target(), page.focus), (KEY_ROW, KEY_SLOTS + 1));
+        // The rows passing under a still pointer do not pull it back.
+        let first = (MAIN_KEY.0 + 5, KEY_LIST.top + 5);
+        page.pointer(first.0, first.1, false, &mut host);
+        assert_eq!(page.scroll.target(), KEY_ROW);
+        page.wheel(-5.0);
+        assert_eq!(page.scroll.target(), LAST as i32 * KEY_ROW);
+        rest(&mut page);
+        assert_eq!(page.scroll.offset(), LAST as i32 * KEY_ROW);
+        let focus = page.focus;
+        page.wheel(-1.0);
+        page.animate(std::time::Instant::now());
+        assert!(page.scroll.offset() > LAST as i32 * KEY_ROW, "it bounces");
+        rest(&mut page);
+        assert_eq!(page.focus, focus);
+        // Nothing moves while a slot waits, nor the controller's list.
+        press(&mut page, &mut host, &[Keycode::Return]);
+        page.wheel(1.0);
+        assert!(page.listening && !page.moving());
+        let mut pad = list(Device::Controller);
+        pad.wheel(-1.0);
+        assert!(!pad.moving() && pad.focus == 0);
+    }
+
+    #[test]
+    fn the_bar_and_its_arrows_move_the_keys() {
+        let (mut page, mut host) = (list(Device::Keyboard), Host::default());
+        let x = TRACK.middle().0;
+        let end = LAST as i32 * KEY_ROW;
+        page.pointer(x, TRACK.bottom + 4, true, &mut host);
+        assert_eq!((page.scroll.target(), page.holding()), (KEY_ROW, false));
+        page.pointer(x, TRACK.top - 4, true, &mut host);
+        assert_eq!(page.scroll.target(), 0);
+        rest(&mut page);
+        page.pointer(x, TRACK.bottom - 2, true, &mut host);
+        assert_eq!((page.scroll.target(), page.holding()), (end, false));
+        rest(&mut page);
+        // The bar follows the pointer, wherever it goes, and rests on a row.
+        page.pointer(x, TRACK.middle().1, true, &mut host);
+        assert!(page.holding());
+        page.pointer(0, TRACK.middle().1 - 12, false, &mut host);
+        assert!((1..end).contains(&page.scroll.offset()));
+        page.pointer(0, 0, false, &mut host);
+        assert!(page.scroll.offset() < 0 && page.scroll.target() == 0);
+        page.release();
+        assert!(!page.holding() && page.moving());
+        rest(&mut page);
+        assert_eq!(page.scroll.offset(), 0);
+        assert_eq!(page.pointed(x, TRACK.middle().1), None);
+        // A wait, or leaving the list, takes the bar from the pointer.
+        for key in [Keycode::Return, Keycode::Escape, Keycode::PageDown] {
+            let mut page = list(Device::Keyboard);
+            page.pointer(x, TRACK.middle().1, true, &mut host);
+            assert!(page.holding());
+            press(&mut page, &mut host, &[key]);
+            let focus = page.focus;
+            page.pointer(x, TRACK.bottom, false, &mut host);
+            assert!(!page.holding() && page.focus == focus, "{key:?}");
+        }
+    }
+
+    #[test]
+    fn other_keys_are_one_cell_until_there_are_two_or_one_is_chosen() {
+        let (mut page, mut host) = (list(Device::Keyboard), Host::default());
+        let down = Act::Down as usize;
+        let rects = |page: &Controls, host: &Host, row| {
+            [1, 2].map(|slot| {
+                let rect = page.key_rect(&host.keys, row, slot);
+                rect.map(|r| (r.left, r.right))
+            })
+        };
+        let two = OTHERS.map(Some);
+        host.keys.clear(Act::Up, 2);
+        let up = Act::Up as usize;
+        assert_eq!(rects(&page, &host, up), [Some(OTHER_KEYS), None]);
+        assert_eq!(rects(&page, &host, down), two, "Down has both");
+        // The pointer opens it, on the half it is over, and the middle of the
+        // wide cell stays the first.
+        let y = page.row_top(up) + 5;
+        for (x, slot) in [(OTHERS[1].1 - 3, 2), (OTHERS[0].1 + 2, 1), (OTHERS[0].0, 1)] {
+            page.pointer(x, y, false, &mut host);
+            assert_eq!(page.focus, up * KEY_SLOTS + slot);
+            assert_eq!(rects(&page, &host, up), two);
+        }
+        page.pointer(OTHERS[1].0, y, true, &mut host);
+        page.bind_key(Scancode::G, &mut host);
+        assert_eq!(host.keys.get(Act::Up, 2), Some(Scancode::G));
+        // A fixed key points there instead.
+        page.focus = (ACTS.len() - 2) * KEY_SLOTS;
+        assert!(page.fixed());
+        press(&mut page, &mut host, &[Keycode::Return]);
+        assert!(!page.listening);
+        assert_eq!(page.note, FIXED_KEY);
     }
 
     #[test]

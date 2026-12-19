@@ -18,6 +18,7 @@ const fn hex(value: u32) -> Rgb {
 pub const ACCENT: Rgb = hex(0xf4d873);
 pub const TEXT: Rgb = hex(0xeeeeee);
 pub const MUTED: Rgb = hex(0x999999);
+pub const EMPTY: Rgb = hex(0x5a5a5a);
 pub const MUTED_LIGHT: Rgb = hex(0xb9b9b9);
 pub const PANEL: Rgb = hex(0x181818);
 pub const PANEL_EDGE: Rgb = hex(0x858585);

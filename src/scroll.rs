@@ -3,8 +3,16 @@
 use crate::ui::{self, Canvas, Rect};
 use std::time::Instant;
 
-/// How quickly the spring settles, as in the PoP2 port.
+/// How quickly the spring settles, as in the PoP2 port: on its way, pushed
+/// past an end, and on its way back from there.
 const FREQUENCY: f32 = 24.0;
+const PUSHED: f32 = 14.0;
+const RETURNING: f32 = 10.0;
+/// The farthest past an end, and the farthest one turn of the wheel aims.
+const PAST: f32 = 40.0;
+const AIM: f32 = 28.0;
+/// How fast the wheel sends off a list already at its end.
+const KICK: f32 = 110.0;
 /// The bar is never shorter than this.
 const SHORTEST: f32 = 16.0;
 /// How far from the bar the pointer still takes hold of it.
@@ -23,9 +31,23 @@ pub struct Scroll {
     moved: Option<Instant>,
     /// How far down the bar the pointer holds it.
     grip: Option<f32>,
+    /// Whether it goes a little past its ends and bounces back, and how far
+    /// past one it is being pushed.
+    bounces: bool,
+    edge: f32,
 }
 
 impl Scroll {
+    /// A list that bounces at its ends, as Change keys in the PoP2 port.
+    pub fn bouncing(length: i32, shown: i32) -> Self {
+        Self {
+            length,
+            shown,
+            bounces: true,
+            ..Self::default()
+        }
+    }
+
     /// The farthest the list goes.
     fn most(&self) -> f32 {
         (self.length - self.shown).max(0) as f32
@@ -48,9 +70,23 @@ impl Scroll {
         self.target.round() as i32
     }
 
+    /// Whether it is on its way somewhere or follows the pointer.
+    pub fn moving(&self) -> bool {
+        self.target() != self.offset() || self.edge != 0.0 || self.held()
+    }
+
     /// Glide this much farther down, or up.
     pub fn by(&mut self, distance: f32) {
-        self.target = (self.target + distance).clamp(0.0, self.most());
+        let wanted = self.target + distance;
+        self.target = wanted.clamp(0.0, self.most());
+        self.edge = 0.0;
+        if self.bounces && wanted != self.target && self.most() > 0.0 {
+            let way = distance.signum();
+            if (self.at - self.target).abs() < 0.5 {
+                self.velocity = way * KICK.max(way * self.velocity);
+            }
+            self.edge = way * distance.abs().min(AIM);
+        }
     }
 
     /// Glide as little as brings `top..bottom` into the part that shows.
@@ -61,12 +97,23 @@ impl Scroll {
         } else {
             self.target.max(bottom)
         };
-        self.target = target.clamp(0.0, self.most());
+        let target = target.clamp(0.0, self.most());
+        if target != self.target {
+            self.edge = 0.0;
+        }
+        self.target = target;
+    }
+
+    /// Glide to one end.
+    pub fn glide_to_end(&mut self, last: bool) {
+        self.edge = 0.0;
+        self.target = if last { self.most() } else { 0.0 };
     }
 
     /// Be where it was going, at once.
     pub fn settle(&mut self) {
         self.at = self.target;
+        self.edge = 0.0;
         self.velocity = 0.0;
         self.moved = None;
     }
@@ -79,12 +126,23 @@ impl Scroll {
 
     /// Glide on to `now`. True while it moves.
     pub fn animate(&mut self, now: Instant) -> bool {
+        if self.held() {
+            return false;
+        }
         let distance = self.target - self.at;
-        if distance.abs() < 0.025 && self.velocity.abs() < 0.1 {
+        if self.edge == 0.0 && distance.abs() < 0.025 && self.velocity.abs() < 0.1 {
             let moving = self.moved.is_some();
             self.settle();
             return moving;
         }
+        let distance = distance + self.edge;
+        let frequency = if self.edge != 0.0 {
+            PUSHED
+        } else if (0.0..=self.most()).contains(&self.at) {
+            FREQUENCY
+        } else {
+            RETURNING
+        };
         // The first picture already moves.
         let seconds = self.moved.map_or(1.0 / 60.0, |before| {
             now.saturating_duration_since(before).as_secs_f32()
@@ -92,10 +150,19 @@ impl Scroll {
         self.moved = Some(now);
         // Exact motion keeps its speed when the wheel turns back and
         // whatever the time between two pictures.
-        let decay = (-FREQUENCY * seconds).exp();
-        let change = (self.velocity - FREQUENCY * distance) * seconds;
-        self.at = (self.target + (change - distance) * decay).clamp(0.0, self.most());
-        self.velocity = (self.velocity - FREQUENCY * change) * decay;
+        let decay = (-frequency * seconds).exp();
+        let change = (self.velocity - frequency * distance) * seconds;
+        let at = self.target + self.edge + (change - distance) * decay;
+        self.velocity = (self.velocity - frequency * change) * decay;
+        // Most of the way there it turns back.
+        if self.edge != 0.0 && (at - self.target) / self.edge >= 0.6 {
+            self.edge = 0.0;
+        }
+        let past = if self.bounces { PAST } else { 0.0 };
+        self.at = at.clamp(-past, self.most() + past);
+        if self.at != at {
+            self.velocity = 0.0;
+        }
         true
     }
 
@@ -107,7 +174,8 @@ impl Scroll {
         }
         let height = (track.bottom - track.top + 1) as f32;
         let bar = (height * self.shown as f32 / self.length as f32).max(SHORTEST);
-        Some((track.top as f32 + (height - bar) * self.at / most, bar))
+        let at = self.at.clamp(0.0, most);
+        Some((track.top as f32 + (height - bar) * at / most, bar))
     }
 
     /// Whether the pointer is on the bar's track or near enough to take it.
@@ -115,6 +183,12 @@ impl Scroll {
         self.most() > 0.0
             && (track.left - REACH..=track.right + REACH).contains(&x)
             && (track.top..=track.bottom).contains(&y)
+    }
+
+    /// Whether `y` is on the bar itself, not above or below it.
+    pub fn on_bar(&self, track: Rect, y: i32) -> bool {
+        self.bar(track)
+            .is_some_and(|(top, bar)| (top..=top + bar).contains(&(y as f32)))
     }
 
     /// Take hold of the bar, or bring its middle to the pointer first.
@@ -138,8 +212,14 @@ impl Scroll {
         };
         let room = ((track.bottom - track.top + 1) as f32 - bar).max(1.0);
         let down = (y - track.top) as f32 - grip;
-        self.target = (down / room * self.most()).clamp(0.0, self.most());
+        let wanted = down / room * self.most();
+        self.target = wanted.clamp(0.0, self.most());
         self.settle();
+        if self.bounces {
+            // Past an end it follows the pointer less and less.
+            let past = wanted - self.target;
+            self.at += past * 0.4 / (1.0 + past.abs() / (2.5 * PAST));
+        }
     }
 
     /// Whether the pointer holds the bar.
@@ -149,6 +229,14 @@ impl Scroll {
 
     pub fn let_go(&mut self) {
         self.grip = None;
+    }
+
+    /// Let go of the bar, and glide to the nearest of the rows.
+    pub fn let_go_on(&mut self, row: i32) {
+        if self.grip.take().is_some() {
+            let row = row as f32;
+            self.target = ((self.target / row).round() * row).clamp(0.0, self.most());
+        }
     }
 
     pub fn render(&self, canvas: &mut Canvas<'_>, track: Rect) {
@@ -252,5 +340,51 @@ mod tests {
         // A press beside the bar brings its middle there.
         list.grab(TRACK, 150);
         assert_eq!(list.offset(), 400);
+    }
+
+    #[test]
+    fn one_that_bounces_goes_past_its_ends_and_comes_back() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        for down in [false, true] {
+            let mut list = Scroll::bouncing(1000, 200);
+            let (end, way) = if down { (800, 1) } else { (0, -1) };
+            list.by((end * 2) as f32);
+            list.settle();
+            assert!(!list.moving());
+            list.by((way * 24) as f32);
+            assert!(list.moving() && list.target() == end);
+            let mut far = 0;
+            for frame in 0..120 {
+                list.animate(at(frame * 16));
+                let past = (list.offset() - end) * way;
+                assert!((0..=PAST as i32).contains(&past), "{past}");
+                far = far.max(past);
+            }
+            assert!((10..=28).contains(&far), "{far}");
+            assert!(list.offset() == end && !list.moving());
+            assert!(!list.animate(at(5000)));
+        }
+        // One with nothing to scroll stays put, as do the others.
+        let mut short = Scroll::bouncing(100, 200);
+        short.by(50.0);
+        assert!(!short.moving());
+        let mut other = list();
+        other.by(-50.0);
+        assert!(!other.moving() && !other.animate(start));
+    }
+
+    #[test]
+    fn a_held_bar_pulls_past_the_end_and_settles_on_a_row() {
+        let mut list = Scroll::bouncing(1000, 200);
+        list.grab(TRACK, 60);
+        list.drag(TRACK, 10);
+        assert!((-40..0).contains(&list.offset()), "{}", list.offset());
+        assert!(!list.animate(Instant::now()), "the pointer holds it");
+        list.drag(TRACK, 71);
+        assert_eq!(list.offset(), 55);
+        list.let_go_on(24);
+        assert_eq!((list.target(), list.held()), (48, false));
+        assert!(list.animate(Instant::now()));
     }
 }

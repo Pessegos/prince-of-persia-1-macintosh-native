@@ -354,6 +354,7 @@ impl GameMenu {
             Page::Saves => self.saves.as_mut().is_some_and(|s| s.animate(now)),
             Page::Shots => self.gallery.as_mut().is_some_and(|g| g.animate(now)),
             Page::Cutscenes => self.viewer.as_mut().is_some_and(|v| v.animate(now)),
+            Page::Controls => self.controls.animate(now),
             _ => false,
         }
     }
@@ -930,6 +931,9 @@ impl GameMenu {
         if let Some(shots) = self.gallery.as_mut().filter(|_| self.page == Page::Shots) {
             shots.wheel(notches);
         }
+        if self.page == Page::Controls {
+            self.controls.wheel(notches);
+        }
     }
 
     pub fn listening_keys(&self) -> bool {
@@ -1100,6 +1104,7 @@ impl GameMenu {
         match self.page {
             Page::Saves => self.saves.as_ref().is_some_and(SaveBrowser::holding),
             Page::Shots => self.gallery.as_ref().is_some_and(Gallery::holding),
+            Page::Controls => self.controls.holding(),
             _ => false,
         }
     }
@@ -1113,6 +1118,7 @@ impl GameMenu {
         if let Some(shots) = &mut self.gallery {
             shots.release();
         }
+        self.controls.release();
     }
 
     /// The left button came up at x, y, at the end of a double click or not.

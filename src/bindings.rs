@@ -70,9 +70,9 @@ impl Act {
             Act::Time => "Show time left",
             Act::Pause => "Pause",
             Act::Menu => "Game menu",
-            Act::JumpForward => "Jump forward",
-            Act::JumpLeft => "Jump left",
-            Act::JumpRight => "Jump right",
+            Act::JumpForward => "Jump Forward",
+            Act::JumpLeft => "Jump Left",
+            Act::JumpRight => "Jump Right",
         }
     }
 
