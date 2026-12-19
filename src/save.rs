@@ -45,9 +45,10 @@ impl Options {
 }
 
 /// The speed choice lives in its own one-byte file, so OPTS keeps the
-/// Macintosh layout.
+/// Macintosh layout. A player who never chose one gets the DOS pace, the
+/// PoP2 port's own.
 pub fn read_speed(path: &Path) -> Result<Speed, String> {
-    decode_speed(&read_file::<1>(path)?.unwrap_or([0]))
+    decode_speed(&read_file::<1>(path)?.unwrap_or([1]))
 }
 
 pub fn write_speed(path: &Path, speed: Speed) -> Result<(), String> {
@@ -440,12 +441,14 @@ mod tests {
     }
 
     #[test]
-    fn speed_defaults_to_the_mac_and_survives_a_relaunch() {
+    fn speed_defaults_to_dos_and_a_choice_survives_a_relaunch() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("SPEED");
-        assert_eq!(read_speed(&path).unwrap(), Speed::Macintosh);
-        write_speed(&path, Speed::Dos).unwrap();
         assert_eq!(read_speed(&path).unwrap(), Speed::Dos);
+        for speed in [Speed::Macintosh, Speed::Dos] {
+            write_speed(&path, speed).unwrap();
+            assert_eq!(read_speed(&path).unwrap(), speed);
+        }
         std::fs::write(&path, [7]).unwrap();
         assert!(read_speed(&path).is_err());
         assert!(write_speed(&path, Speed::Macintosh).is_err());
