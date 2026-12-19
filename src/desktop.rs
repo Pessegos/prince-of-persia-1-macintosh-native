@@ -39,10 +39,11 @@ use crate::{
         screenshot_dir, set_icon,
     },
     menu::{self, Command, GameMenu, Host, Page, Slider, View},
+    menu_sound::{self, MenuSound, Note},
     overlay::{Layer, Overlay},
     pad::{self, Pads},
     saves::{self, SaveBrowser},
-    ui::{Canvas, Photo},
+    ui::{Answers, Canvas, Photo, Target},
     viewer::{self, Replay},
 };
 
@@ -362,6 +363,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
         small_potions: prefs.small_potions,
         controller: prefs.controller,
         muted: prefs.muted,
+        menu_sounds: prefs.menu_sounds,
         volumes: prefs.volumes,
         keys: Keys::read(&prefs),
         buttons: Buttons::read(&prefs),
@@ -667,6 +669,13 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     let mut covers = None;
     let mut replay: Option<Replay> = None;
     let mut film_sound = false;
+    // The menus' own sounds, and what the pointer was over when last heard.
+    let mut chimes = MenuSound::new(|| {
+        let channel = stream.as_ref().filter(|_| !smoke);
+        let channel = channel.and_then(|_| open_audio(&sdl).ok())?;
+        channel.resume().is_ok().then_some(channel)
+    });
+    let mut hovered = None;
     if let Some(stream) = &stream {
         prime_audio(stream)?;
         stream.resume()?;
@@ -745,6 +754,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             if let Some(view) = map.as_mut()
                 && !passes_map(&event)
             {
+                let mut key_pressed = None;
                 let outcome = match event {
                     Event::MouseMotion { x, y, .. } | Event::MouseButtonDown { x, y, .. } => {
                         pointer.moved();
@@ -757,6 +767,13 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                         );
                         let output = canvas.output_size()?;
                         let (x, y) = output_point(canvas.window().size(), output, x, y);
+                        let target = view.pointed(output, x, y);
+                        if let Some(note) = pointer_note(click, hovered, target)
+                            && focus
+                        {
+                            chimes.play(note, &prefs);
+                        }
+                        hovered = target;
                         view.pointer(output, x, y, click)
                     }
                     Event::Window {
@@ -779,6 +796,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                             Keycode::Left | Keycode::Right | Keycode::Up | Keycode::Down
                         ) =>
                     {
+                        key_pressed = Some((key, view.focused()));
                         view.key(key, keymod.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD))
                     }
                     _ => None,
@@ -825,6 +843,12 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                         }
                     }
                 }
+                if let Some((key, before)) = key_pressed {
+                    let after = map.as_ref().and_then(DevMap::focused);
+                    if let Some(note) = key_note(key, before, after) {
+                        chimes.play(note, &prefs);
+                    }
+                }
                 if map.is_none() {
                     painter.release();
                     canvas.set_logical_size(
@@ -838,6 +862,9 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             }
             let mut action = None;
             let mut press = None;
+            // What the menus make of it, and a volume the pointer took hold of.
+            let mut note = None;
+            let mut grabbed = None;
             let naming = menu.as_ref().is_some_and(GameMenu::naming);
             match event {
                 Event::Quit { .. }
@@ -850,6 +877,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     ..
                 } if !smoke => {
                     focus = false;
+                    chimes.stop();
                     if let Some(open) = &mut menu {
                         open.release();
                     }
@@ -971,8 +999,14 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     let click = matches!(event, Event::MouseButtonDown { .. });
                     if let Some(open) = &mut menu {
                         // A wide page starts some way into the window.
-                        let x = i32::from(x) - place.1;
-                        action = open.pointer(&session, &mut host, x, y.into(), click);
+                        let (x, y) = (i32::from(x) - place.1, y.into());
+                        if open.held().is_none() {
+                            let target = open.pointed(&session, &host, x, y);
+                            note = pointer_note(click, hovered, target).filter(|_| focus);
+                            hovered = target;
+                        }
+                        action = open.pointer(&session, &mut host, x, y, click);
+                        grabbed = open.held().filter(|_| click);
                     } else if !click {
                         continue;
                     } else if inside_game(x, y) && !session.paused && session.mode != Mode::Playing
@@ -1047,6 +1081,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                             None => notice = Some(Notice::toast(shot_toast(&saved))),
                         }
                     } else if key == Keycode::F2 && !typing && !naming {
+                        note = Some(Note::Click);
                         if menu.as_ref().is_some_and(GameMenu::showing_gallery) {
                             action = Some(Command::Close);
                         } else {
@@ -1054,6 +1089,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                         }
                     } else if key == Keycode::F3 && !typing && !naming {
                         // F3 opens the Developer Tools, as in the PoP2 port.
+                        note = Some(Note::Click);
                         if menu.as_ref().is_some_and(|open| open.page == Page::Tools) {
                             action = Some(Command::Close);
                         } else {
@@ -1079,6 +1115,10 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                             _ => (),
                         }
                     } else if naming {
+                        // Space is a letter here, and the arrows move in the name.
+                        if matches!(key, Keycode::Return | Keycode::KpEnter) {
+                            note = Some(Note::Click);
+                        }
                         if let Some(open) = &mut menu {
                             action = open.key(key, shift, &session, &mut host);
                         }
@@ -1089,13 +1129,20 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     } else if let Some(open) = &mut menu {
                         // The game menu's own key leads back to the menu
                         // from its pages and closes it from the menu.
-                        action = if scancode.and_then(|code| host.keys.action(code))
-                            == Some(Act::Menu)
-                        {
-                            open.menu_key()
+                        let page = open.page;
+                        if scancode.and_then(|code| host.keys.action(code)) == Some(Act::Menu) {
+                            action = open.menu_key();
+                            if action.is_some() || open.page != page {
+                                note = Some(Note::Click);
+                            }
                         } else {
-                            open.key(key, shift, &session, &mut host)
-                        };
+                            let before = open.focused(&session, &host);
+                            action = open.key(key, shift, &session, &mut host);
+                            note = key_note(key, before, open.focused(&session, &host));
+                        }
+                        if open.page != page {
+                            chimes.stop();
+                        }
                     } else if let Some(code) = scancode {
                         press = Some(Press::Key(code, keymod));
                     } else {
@@ -1173,6 +1220,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     pad::spend(&mut spent_pads, pad);
                 } else if act == Some(Act::Menu) {
                     action = Some(Command::Show(Page::Menu));
+                    note = Some(Note::Click);
                 } else if act == Some(Act::Pause) {
                     action = Some(Command::Pause);
                 } else if matches!(press, Press::Key(Scancode::Tab, _)) && !session.in_trial() {
@@ -1217,6 +1265,11 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 } else {
                     press.latch(&mut pending, &host.keys, &host.buttons);
                 }
+            }
+            // Heard before what it does, which may take a moment or ask.
+            note = note.filter(|_| action.as_ref().is_none_or(|a| a.enabled(&session)));
+            if let Some(note) = note {
+                chimes.play(note, &prefs);
             }
             if let Some(action) = action {
                 if let Some(stream) = &stream {
@@ -1330,6 +1383,20 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                             "Sound on"
                         };
                         notice = Some(Notice::new(text.into()));
+                        chimes.hush();
+                        if let Some(note) = note {
+                            chimes.play(note, &prefs);
+                        }
+                        prefs.write(dir).map(|()| Outcome::Continue)
+                    }
+                    Command::MenuSounds => {
+                        host.menu_sounds = !host.menu_sounds;
+                        prefs.menu_sounds = host.menu_sounds;
+                        // Turned on, its own press is the first one heard.
+                        chimes.hush();
+                        if let Some(note) = note {
+                            chimes.play(note, &prefs);
+                        }
                         prefs.write(dir).map(|()| Outcome::Continue)
                     }
                     Command::Map => {
@@ -1432,6 +1499,13 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                             host.muted = false;
                             prefs.muted = false;
                         }
+                        let gain = heard_at(slider, &prefs, &session);
+                        // One just taken hold of starts its sample below.
+                        if menu.as_ref().is_none_or(|open| open.held().is_none()) {
+                            chimes.key(slider, gain, &data);
+                        } else if grabbed.is_none() {
+                            chimes.drag(slider, gain, &data);
+                        }
                         prefs.write(dir).map(|()| Outcome::Continue)
                     }
                     _ => files.command(&action, &data, &mut session),
@@ -1460,7 +1534,19 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 last = ticks(start);
                 pending = Input::default();
             }
+            if let Some(slider) = grabbed {
+                let gain = heard_at(slider, &prefs, &session);
+                chimes.volume(slider, true, gain, &data);
+            }
             dirty = true;
+        }
+        if menu.is_none() && map.is_none() {
+            hovered = None;
+            chimes.stop();
+        }
+        if chimes.due() && !repeat.holding() && !volume_key_held(&pump) {
+            let gain = heard_at(Slider::Sound, &prefs, &session);
+            chimes.volume(Slider::Sound, true, gain, &data);
         }
 
         // Coming back to the window should not drop the player into a jump
@@ -1608,11 +1694,11 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
         if !smoke && let Err(e) = viewer::keep(&mut prefs, dir, session.chapters) {
             report(canvas.window(), &e);
         }
-        if menu
-            .as_mut()
-            .is_some_and(|open| open.animate(Instant::now()))
-        {
-            dirty = true;
+        if let Some(open) = &mut menu {
+            dirty |= open.animate(Instant::now());
+            if open.opens_chapter() {
+                chimes.play(Note::Reveal, &prefs);
+            }
         }
         // A direction held on a controller moves through a menu again and
         // again, as a held key does.
@@ -1749,6 +1835,55 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             std::thread::sleep(Duration::from_millis(if stopped { 16 } else { 4 }));
         }
     }
+}
+
+/// What the menus make of the pointer, as in the PoP2 port: a press, or a
+/// move onto something else that can be pressed. A slider is heard by itself.
+fn pointer_note(click: bool, from: Option<Target>, to: Option<Target>) -> Option<Note> {
+    let target = to?;
+    if click {
+        (target.answers != Answers::Drag).then_some(Note::Click)
+    } else {
+        (to != from).then_some(Note::Hover)
+    }
+}
+
+/// The same for a key, from what it found chosen and what it left so.
+fn key_note(key: Keycode, before: Option<Target>, after: Option<Target>) -> Option<Note> {
+    match key {
+        Keycode::Return | Keycode::KpEnter | Keycode::Space => {
+            (before?.answers == Answers::Press).then_some(Note::Click)
+        }
+        Keycode::F3 => Some(Note::Click),
+        Keycode::Up
+        | Keycode::Down
+        | Keycode::Left
+        | Keycode::Right
+        | Keycode::Tab
+        | Keycode::Home
+        | Keycode::End
+        | Keycode::PageUp
+        | Keycode::PageDown => (after.is_some() && after != before).then_some(Note::Hover),
+        _ => None,
+    }
+}
+
+/// How loud a volume's sample plays, as the game would play it now.
+fn heard_at(slider: Slider, prefs: &Preferences, session: &Session) -> f32 {
+    menu_sound::loudness(slider, prefs, (session.sounds, session.music))
+}
+
+/// Whether a key that sets a volume is down.
+fn volume_key_held(pump: &sdl3::EventPump) -> bool {
+    let keyboard = pump.keyboard_state();
+    [
+        Scancode::Left,
+        Scancode::Right,
+        Scancode::Home,
+        Scancode::End,
+    ]
+    .into_iter()
+    .any(|code| keyboard.is_scancode_pressed(code))
 }
 
 /// How a texture changes size on its way to the window.
@@ -2229,6 +2364,39 @@ mod tests {
         latch(&mut keys, Scancode::Left, &bound);
         latch(&mut keys, Scancode::LShift, &bound);
         assert!(keys.left && keys.shift && !keys.up);
+    }
+
+    #[test]
+    fn menus_sound_for_a_press_and_for_a_move_onto_something_else() {
+        let button = |item| Some(Target::new(0, item));
+        let answers = |answers| {
+            Some(Target {
+                answers,
+                ..Target::new(0, 9)
+            })
+        };
+        let (slider, picture) = (answers(Answers::Drag), answers(Answers::Click));
+        let (hover, click) = (Some(Note::Hover), Some(Note::Click));
+        assert_eq!(pointer_note(false, None, button(1)), hover);
+        assert_eq!(pointer_note(false, button(1), button(1)), None);
+        assert_eq!(pointer_note(false, button(1), slider), hover);
+        assert_eq!(pointer_note(false, button(1), None), None);
+        assert_eq!(pointer_note(true, button(1), button(1)), click);
+        assert_eq!(pointer_note(true, None, picture), click);
+        assert_eq!(pointer_note(true, slider, slider), None);
+        assert_eq!(pointer_note(true, None, None), None);
+        for key in [Keycode::Return, Keycode::KpEnter, Keycode::Space] {
+            assert_eq!(key_note(key, button(1), None), click);
+            assert_eq!(key_note(key, None, button(1)), None);
+            assert_eq!(key_note(key, slider, slider), None);
+            assert_eq!(key_note(key, picture, picture), None);
+        }
+        assert_eq!(key_note(Keycode::Down, button(1), button(2)), hover);
+        assert_eq!(key_note(Keycode::Down, None, button(2)), hover);
+        // Onto a row that is off, or against the end of a line.
+        assert_eq!(key_note(Keycode::Down, button(1), None), None);
+        assert_eq!(key_note(Keycode::Left, button(1), button(1)), None);
+        assert_eq!(key_note(Keycode::Escape, button(1), button(2)), None);
     }
 
     #[test]

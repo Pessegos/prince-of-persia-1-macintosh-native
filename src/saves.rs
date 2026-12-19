@@ -3,7 +3,7 @@
 //! named after the save, so they still open in the original game.
 use crate::{
     menu::Command,
-    ui::{self, Align, Canvas, Photo, Rect, Rgb},
+    ui::{self, Align, Canvas, Photo, Rect, Rgb, Target},
 };
 use pop1mac::{
     data::GameData,
@@ -206,6 +206,16 @@ enum Button {
     Overwrite,
     NewSave,
     Load,
+}
+
+/// What is under the pointer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Hit {
+    /// An answer of the open question.
+    Answer(usize),
+    /// A save of the list.
+    Row(usize),
+    Control(Focus),
 }
 
 enum Dialog {
@@ -790,39 +800,70 @@ impl SaveBrowser {
         ]
     }
 
-    pub fn pointer(&mut self, x: i32, y: i32, click: bool) -> Reply {
+    fn hit(&self, x: i32, y: i32) -> Option<Hit> {
+        let within = |r: &Rect| r.contains(x, y);
         if self.dialog.is_some() {
-            if let Some(i) = self.dialog_buttons().iter().position(|r| r.contains(x, y)) {
-                self.dialog_focus = i;
-                if click {
-                    if i == 0 {
-                        self.dialog = None;
-                        return Reply::None;
-                    }
-                    return self.answer();
-                }
-            }
-            return Reply::None;
+            let answer = self.dialog_buttons().iter().position(within);
+            return answer.map(Hit::Answer);
         }
-        self.over_name = self.can_rename() && self.name_rect().contains(x, y);
-        if self.over_name {
-            if click {
-                self.focus = Focus::Rename;
-                return self.rename();
-            }
-            return Reply::None;
+        if self.can_rename() && within(&self.name_rect()) {
+            return Some(Hit::Control(Focus::Rename));
         }
-        if let Some(i) = TABS.iter().position(|r| r.contains(x, y)) {
-            if click {
-                self.focus = Focus::Tab(i);
-                self.switch(i == 0);
-            }
-            return Reply::None;
+        if let Some(i) = TABS.iter().position(within) {
+            return Some(Hit::Control(Focus::Tab(i)));
         }
-        if let Some(index) = (self.scroll..self.slots.len())
-            .find(|&i| self.row_rect(i).is_some_and(|r| r.contains(x, y)))
-        {
-            if click {
+        (self.scroll..self.slots.len())
+            .find(|&i| self.row_rect(i).as_ref().is_some_and(within))
+            .map(Hit::Row)
+            .or_else(|| {
+                let button = self.button_rects().iter().position(within);
+                button.map(|i| Hit::Control(Focus::Button(i)))
+            })
+    }
+
+    /// What can be pressed of it, for the menus' sounds.
+    fn target(&self, hit: Hit) -> Option<Target> {
+        let item = match hit {
+            Hit::Answer(i) => return Some(Target::new(1, i)),
+            Hit::Row(i) => 10 + i,
+            Hit::Control(Focus::Tab(0)) if !self.can_save => return None,
+            Hit::Control(Focus::Tab(i)) => i,
+            Hit::Control(Focus::Rename) => 2,
+            Hit::Control(Focus::Button(i)) if !self.enabled(self.buttons()[i]) => return None,
+            Hit::Control(Focus::Button(i)) => 3 + i,
+            Hit::Control(Focus::List) => return None,
+        };
+        Some(Target::new(0, item))
+    }
+
+    pub fn pointed(&self, x: i32, y: i32) -> Option<Target> {
+        self.target(self.hit(x, y)?)
+    }
+
+    pub fn focused(&self) -> Option<Target> {
+        self.target(match self.focus {
+            _ if self.dialog.is_some() => Hit::Answer(self.dialog_focus),
+            Focus::List if self.slots.is_empty() => return None,
+            Focus::List => Hit::Row(self.selected),
+            focus => Hit::Control(focus),
+        })
+    }
+
+    pub fn pointer(&mut self, x: i32, y: i32, click: bool) -> Reply {
+        let hit = self.hit(x, y);
+        if self.dialog.is_none() {
+            self.over_name = hit == Some(Hit::Control(Focus::Rename));
+        }
+        // The pointer lights the answers and the buttons as it passes.
+        match hit {
+            Some(Hit::Answer(i)) => self.dialog_focus = i,
+            Some(Hit::Control(Focus::Button(i))) => self.focus = Focus::Button(i),
+            _ => (),
+        }
+        match hit.filter(|_| click) {
+            Some(Hit::Answer(0)) => self.dialog = None,
+            Some(Hit::Answer(_)) => return self.answer(),
+            Some(Hit::Row(index)) => {
                 let again = self.selected == index && self.focus == Focus::List;
                 self.selected = index;
                 self.focus = Focus::List;
@@ -830,13 +871,16 @@ impl SaveBrowser {
                     return self.press(Button::Load);
                 }
             }
-            return Reply::None;
-        }
-        if let Some(i) = self.button_rects().iter().position(|r| r.contains(x, y)) {
-            self.focus = Focus::Button(i);
-            if click {
-                return self.press(self.buttons()[i]);
+            Some(Hit::Control(focus)) => {
+                self.focus = focus;
+                match focus {
+                    Focus::Rename => return self.rename(),
+                    Focus::Tab(i) => self.switch(i == 0),
+                    Focus::Button(i) => return self.press(self.buttons()[i]),
+                    Focus::List => (),
+                }
             }
+            None => (),
         }
         Reply::None
     }
@@ -1325,6 +1369,37 @@ mod tests {
             })
             .collect();
         SaveBrowser::new(save_mode, true, slots, None, "Level 2".into(), true)
+    }
+
+    #[test]
+    fn only_what_can_be_pressed_is_a_target() {
+        let mut page = browser(2, false);
+        // The first save cannot be read: it is chosen, not loaded or renamed.
+        assert_eq!(page.focused(), Some(Target::new(0, 10)));
+        let at = |page: &SaveBrowser, rect: Rect| {
+            let (x, y) = rect.middle();
+            page.pointed(x, y)
+        };
+        let load = page.button_rects()[2];
+        assert_eq!(at(&page, load), None);
+        assert_eq!(at(&page, page.name_rect()), None);
+        page.key(Keycode::Down, false);
+        assert_eq!(page.focused(), Some(Target::new(0, 11)));
+        assert_eq!(at(&page, page.row_rect(1).unwrap()), page.focused());
+        assert!(at(&page, load).is_some() && at(&page, page.name_rect()).is_some());
+        assert_eq!(at(&page, TABS[0]), Some(Target::new(0, 0)));
+        page.can_save = false;
+        assert_eq!(at(&page, TABS[0]), None);
+        // A question takes the pointer and the keys to itself.
+        page.key(Keycode::Delete, false);
+        assert_eq!(page.focused(), Some(Target::new(1, page.dialog_focus)));
+        assert_eq!(at(&page, page.dialog_buttons()[0]), Some(Target::new(1, 0)));
+        assert_eq!(at(&page, TABS[1]), None);
+        // An empty list leaves the buttons that work without a save.
+        let page = browser(0, true);
+        let found = page.button_rects().into_iter().map(|rect| at(&page, rect));
+        let found: Vec<bool> = found.map(|target| target.is_some()).collect();
+        assert_eq!(found, [true, false, false, true]);
     }
 
     #[test]

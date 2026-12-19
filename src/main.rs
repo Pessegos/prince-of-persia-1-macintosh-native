@@ -19,6 +19,8 @@ mod host;
 #[cfg(feature = "desktop")]
 mod menu;
 #[cfg(feature = "desktop")]
+mod menu_sound;
+#[cfg(feature = "desktop")]
 mod overlay;
 #[cfg(feature = "desktop")]
 mod pad;

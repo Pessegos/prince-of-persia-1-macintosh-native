@@ -27,6 +27,8 @@ pub struct Preferences {
     pub controller: bool,
     /// Master, music and sound volumes in percent, heard as `gain` says.
     pub volumes: [u8; 3],
+    /// The menus' own sounds, and a volume heard while it is set.
+    pub menu_sounds: bool,
     /// The F3 map shows every room's number.
     pub room_numbers: bool,
     /// The dungeon colours DOS 1.3 and 1.4 give some levels.
@@ -45,6 +47,7 @@ impl Default for Preferences {
             muted: false,
             controller: true,
             volumes: [100; 3],
+            menu_sounds: true,
             room_numbers: false,
             level_colours: false,
             small_potions: false,
@@ -73,6 +76,7 @@ impl Preferences {
                 "manual challenge" => flag(&mut prefs.challenge),
                 "muted" => flag(&mut prefs.muted),
                 "controller" => flag(&mut prefs.controller),
+                "menu sounds" => flag(&mut prefs.menu_sounds),
                 "map room numbers" => flag(&mut prefs.room_numbers),
                 "dos level colours" => flag(&mut prefs.level_colours),
                 "proportional potions" => flag(&mut prefs.small_potions),
@@ -108,11 +112,12 @@ impl Preferences {
         let flag = |on: bool| if on { "on" } else { "off" };
         let [volume, music, sound] = self.volumes;
         let mut text = format!(
-            "fullscreen = {}\nmanual challenge = {}\ncontroller = {}\nmuted = {}\nvolume = {volume}\nmusic volume = {music}\nsound volume = {sound}\nmap room numbers = {}\ndos level colours = {}\nproportional potions = {}\n",
+            "fullscreen = {}\nmanual challenge = {}\ncontroller = {}\nmuted = {}\nvolume = {volume}\nmusic volume = {music}\nsound volume = {sound}\nmenu sounds = {}\nmap room numbers = {}\ndos level colours = {}\nproportional potions = {}\n",
             flag(self.fullscreen),
             flag(self.challenge),
             flag(self.controller),
             flag(self.muted),
+            flag(self.menu_sounds),
             flag(self.room_numbers),
             flag(self.level_colours),
             flag(self.small_potions),
@@ -146,6 +151,14 @@ impl Preferences {
         }
         let part = self.volumes[if music { 1 } else { 2 }];
         OUTPUT * level_gain(self.volumes[0]) * level_gain(part)
+    }
+
+    /// The menus' sounds follow the master volume alone.
+    pub fn menu_gain(&self) -> f32 {
+        if self.muted || !self.menu_sounds {
+            return 0.0;
+        }
+        level_gain(self.volumes[0])
     }
 
     /// A missing file means the defaults.
@@ -194,6 +207,7 @@ mod tests {
         prefs.challenge = false;
         prefs.volumes = [80, 0, 100];
         prefs.controller = false;
+        prefs.menu_sounds = false;
         prefs.room_numbers = true;
         prefs.level_colours = true;
         prefs.small_potions = true;
@@ -202,7 +216,7 @@ mod tests {
         assert_eq!(read, prefs);
         assert_eq!(
             read.text(),
-            "fullscreen = on\nmanual challenge = off\ncontroller = off\nmuted = off\nvolume = 80\nmusic volume = 0\nsound volume = 100\nmap room numbers = on\ndos level colours = on\nproportional potions = on\nfuture = 3\n"
+            "fullscreen = on\nmanual challenge = off\ncontroller = off\nmuted = off\nvolume = 80\nmusic volume = 0\nsound volume = 100\nmenu sounds = off\nmap room numbers = on\ndos level colours = on\nproportional potions = on\nfuture = 3\n"
         );
     }
 
@@ -231,6 +245,20 @@ mod tests {
         assert!((prefs.gain(false) - 0.25 * 0.25).abs() < 1e-6);
         prefs.muted = true;
         assert_eq!(prefs.gain(false), 0.0);
+    }
+
+    #[test]
+    fn the_menus_sounds_follow_the_master_volume_and_their_own_switch() {
+        let mut prefs = Preferences {
+            volumes: [50, 0, 0],
+            ..Preferences::default()
+        };
+        assert_eq!(prefs.menu_gain(), 0.25);
+        prefs.menu_sounds = false;
+        assert_eq!(prefs.menu_gain(), 0.0);
+        prefs.menu_sounds = true;
+        prefs.muted = true;
+        assert_eq!(prefs.menu_gain(), 0.0);
     }
 
     #[test]

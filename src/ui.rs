@@ -42,6 +42,37 @@ pub const WHITE: Rgb = [255; 3];
 /// The veil over the game behind a page, black at this opacity.
 pub const DIM: u8 = 100;
 
+/// Something a page offers the pointer and the keys, told apart from all
+/// the others, so a move from one to the next can be heard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Target {
+    /// The page, and what is open over it, such as a question.
+    pub layer: usize,
+    pub item: usize,
+    pub answers: Answers,
+}
+
+/// What does something with a target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answers {
+    /// Enter, or a click.
+    Press,
+    /// A click alone, such as one that only chooses a picture.
+    Click,
+    /// The pointer holding it, or the arrows: a slider.
+    Drag,
+}
+
+impl Target {
+    pub const fn new(layer: usize, item: usize) -> Self {
+        Self {
+            layer,
+            item,
+            answers: Answers::Press,
+        }
+    }
+}
+
 /// A rectangle with both corners inside, as the PoP2 port gives them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rect {

@@ -5,7 +5,7 @@ use crate::{
     bindings::{self, ACTS, Act, Buttons, Keys, PAD_ACTS, Pad, Style},
     gallery::{self, Gallery},
     saves::{self, SaveBrowser},
-    ui::{self, Align, Canvas, Rect},
+    ui::{self, Align, Answers, Canvas, Rect, Target},
     viewer::{self, Viewer},
 };
 use pop1mac::{
@@ -27,6 +27,7 @@ pub struct Host {
     pub small_potions: bool,
     pub controller: bool,
     pub muted: bool,
+    pub menu_sounds: bool,
     /// Master, music and sound volumes in percent.
     pub volumes: [u8; 3],
     pub keys: Keys,
@@ -67,6 +68,7 @@ pub enum Command {
     FullScreen,
     Challenge,
     Mute,
+    MenuSounds,
     SetVolume(Slider, u8),
     /// Open the screenshots folder in the system's file manager.
     Screenshots,
@@ -170,6 +172,7 @@ enum Item {
     Mute,
     Music,
     Sounds,
+    MenuSounds,
     KeysPage,
     ButtonsPage,
     Controller,
@@ -370,6 +373,11 @@ impl GameMenu {
         self.page == Page::Cutscenes && self.viewer.as_mut().is_some_and(|v| v.animate(now))
     }
 
+    /// Whether a chapter just started to open in the Cutscene Viewer.
+    pub fn opens_chapter(&mut self) -> bool {
+        self.page == Page::Cutscenes && self.viewer.as_mut().is_some_and(Viewer::opens)
+    }
+
     /// How a window `units` wide (by 400) lays this page out, as the PoP2
     /// port does: (spread, shift) for a wide saves, screenshots or
     /// cutscenes page, None for the classic page.
@@ -530,6 +538,7 @@ impl GameMenu {
                 Row::new(Item::Sounds, "Sound effects", "")
                     .checked(session.sounds)
                     .enabled(Sounds.enabled(session)),
+                Row::new(Item::MenuSounds, "Menu sounds", "").checked(host.menu_sounds),
                 back("Back"),
             ],
             Page::Controls => vec![
@@ -729,6 +738,7 @@ impl GameMenu {
             Item::Mute => Some(Mute),
             Item::Music => Some(Music),
             Item::Sounds => Some(Sounds),
+            Item::MenuSounds => Some(MenuSounds),
             Item::KeysPage | Item::ButtonsPage => {
                 self.page = if item == Item::KeysPage {
                     Page::Keys
@@ -1168,6 +1178,58 @@ impl GameMenu {
             return Self::set_volume(view, slider, i32::from(level));
         }
         self.activate(view)
+    }
+
+    /// What the index of a row, slot, button or choice stands for.
+    fn target(&self, view: &View<'_>, index: usize) -> Option<Target> {
+        if self.listening {
+            return None;
+        }
+        let mut target = Target::new(0, index);
+        if self.list_page() && index < CHOICE {
+            let row = self.rows(view).into_iter().nth(index)?;
+            if !row.enabled {
+                return None;
+            }
+            if row.volume.is_some() {
+                target.answers = Answers::Drag;
+            }
+        }
+        Some(target)
+    }
+
+    /// Two layers a page: what it shows, and a question or a list over it.
+    fn on_page(&self, target: Option<Target>) -> Option<Target> {
+        let target = target?;
+        let layer = 2 * self.page as usize + target.layer;
+        Some(Target { layer, ..target })
+    }
+
+    /// What the pointer would press at a point, if anything.
+    pub fn pointed(&self, session: &Session, host: &Host, x: i32, y: i32) -> Option<Target> {
+        let view = &View { session, host };
+        self.on_page(match self.page {
+            Page::Saves => self.saves.as_ref()?.pointed(x, y),
+            Page::Shots => self.gallery.as_ref()?.pointed(x, y),
+            Page::Cutscenes => self.viewer.as_ref()?.pointed(x, y),
+            _ => self.target(view, self.hit(view, x, y)?),
+        })
+    }
+
+    /// What Enter would press now, if anything.
+    pub fn focused(&self, session: &Session, host: &Host) -> Option<Target> {
+        let view = &View { session, host };
+        self.on_page(match self.page {
+            Page::Saves => self.saves.as_ref()?.focused(),
+            Page::Shots => self.gallery.as_ref()?.focused(),
+            Page::Cutscenes => self.viewer.as_ref()?.focused(),
+            _ => self.target(view, self.dropdown.map_or(self.focus, |i| CHOICE + i)),
+        })
+    }
+
+    /// The volume the pointer holds.
+    pub fn held(&self) -> Option<Slider> {
+        self.drag
     }
 
     /// The left button came up: a volume held by the pointer is let go.

@@ -3,7 +3,7 @@
 //! the frozen game, which it leaves exactly as it was.
 use crate::{
     menu::Command,
-    ui::{self, Align, Canvas, Photo, Rect, Rgb},
+    ui::{self, Align, Answers, Canvas, Photo, Rect, Rgb, Target},
 };
 use pop1mac::{
     chapters::{self, ALL, Chapter, Chapters},
@@ -102,6 +102,8 @@ pub struct Viewer {
     /// had reached then.
     now: Instant,
     frames: Vec<i32>,
+    /// The reveal was heard.
+    heard: bool,
     back: &'static str,
     /// How much wider than the classic page it was last drawn.
     spread: Cell<i32>,
@@ -248,6 +250,7 @@ impl Viewer {
         });
         Self {
             frames: vec![i32::MIN; cards.len()],
+            heard: false,
             cards,
             selected,
             on_back: false,
@@ -368,6 +371,41 @@ impl Viewer {
             _ => (),
         }
         Reply::None
+    }
+
+    /// For the menus' sounds: Back, or a card, which Enter plays once open.
+    fn target(&self, card: Option<usize>) -> Target {
+        let Some(index) = card else {
+            return Target::new(0, 0);
+        };
+        Target {
+            answers: if self.cards[index].open {
+                Answers::Press
+            } else {
+                Answers::Click
+            },
+            ..Target::new(0, 1 + index)
+        }
+    }
+
+    pub fn pointed(&self, x: i32, y: i32) -> Option<Target> {
+        if self.back_rect().contains(x, y) {
+            return Some(self.target(None));
+        }
+        let card = (0..self.cards.len()).find(|&i| self.card_rect(i).contains(x, y))?;
+        Some(self.target(Some(card)))
+    }
+
+    pub fn focused(&self) -> Option<Target> {
+        Some(self.target((!self.on_back).then_some(self.selected)))
+    }
+
+    /// Whether the first chapter just started to open, which is heard.
+    pub fn opens(&mut self) -> bool {
+        let started = self.reveal.is_some() && self.frames.iter().any(|&frame| frame >= 0);
+        let first = started && !self.heard;
+        self.heard |= started;
+        first
     }
 
     pub fn pointer(&mut self, x: i32, y: i32, click: bool) -> Reply {
@@ -657,6 +695,24 @@ mod tests {
     }
 
     #[test]
+    fn every_card_is_heard_under_the_pointer_and_only_open_ones_by_enter() {
+        let mut viewer = page("title", "");
+        let press = viewer.focused().unwrap();
+        assert_eq!(press.answers, Answers::Press);
+        let (x, y) = viewer.card_rect(0).middle();
+        assert_eq!(viewer.pointed(x, y), Some(press));
+        viewer.key(Keycode::Right);
+        let closed = viewer.focused().unwrap();
+        assert_eq!(closed.answers, Answers::Click);
+        assert_ne!(closed.item, press.item);
+        let (x, y) = viewer.card_rect(0).middle();
+        assert_eq!(viewer.pointed(x, y + CARD_HEIGHT / 2 + 3), None);
+        viewer.key(Keycode::Tab);
+        let (x, y) = BACK.middle();
+        assert_eq!(viewer.pointed(x, y), viewer.focused());
+    }
+
+    #[test]
     fn a_wide_window_fills_with_more_columns_as_in_the_pop2_port() {
         let mut viewer = page("title", "");
         assert_eq!(wide_layout(WIDTH as i32), (0, 0));
@@ -687,8 +743,11 @@ mod tests {
         assert!(viewer.animate(at(0.1)));
         assert_eq!(viewer.frames[2], -1);
         assert!(!viewer.animate(at(0.2)));
+        assert!(!viewer.opens());
         viewer.animate(at(DELAY + 3.5 / RATE));
         assert_eq!(viewer.frames[2], 3);
+        // It is heard once, as it starts to open.
+        assert!(viewer.opens() && !viewer.opens());
         assert!(viewer.reveal.is_some());
         viewer.animate(at(DELAY + (STAGES as f32 + GLOW * RATE + 1.0) / RATE));
         assert!(viewer.reveal.is_none());

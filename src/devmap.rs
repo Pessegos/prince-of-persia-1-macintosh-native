@@ -5,7 +5,7 @@
 //! window's own resolution: the lettering and the controls on a grid of
 //! page units 400 to the window's height, the rooms as sharp as the window
 //! allows. A development tool, not part of the Macintosh game.
-use crate::ui::{self, Cut};
+use crate::ui::{self, Cut, Target};
 use pop1mac::{
     data::GameData,
     font::Font,
@@ -49,6 +49,16 @@ const NUMBER_OUTLINE: [u8; 4] = [10, 9, 8, 205];
 const NUMBERS_LABEL: &str = "Room numbers";
 /// Rows of the level list.
 const OPTION_HEIGHT: i32 = 19;
+
+/// Where the map's targets begin: after every menu page's, then its
+/// controls, the level list's rows and the rooms.
+const MAP_LAYER: usize = 1000;
+const OPTIONS: usize = 100;
+const ROOMS: usize = 1000;
+
+fn room_item(room: Spot) -> usize {
+    usize::from(room.level) * 100 + usize::from(room.room)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Control {
@@ -414,6 +424,39 @@ impl DevMap {
             .map(|i| PAGES[i as usize])
     }
 
+    fn control_at(&self, page: i32, x: f32, y: f32) -> Option<Control> {
+        ORDER
+            .into_iter()
+            .find(|&c| self.enabled(c) && Self::area(page, c).contains(x, y))
+    }
+
+    /// For the menus' sounds: the level shown sets its rooms apart.
+    fn target(&self, item: usize) -> Option<Target> {
+        Some(Target::new(MAP_LAYER + usize::from(self.level), item))
+    }
+
+    /// What the pointer would press at a point, if anything.
+    pub fn pointed(&self, output: (u32, u32), x: f32, y: f32) -> Option<Target> {
+        let g = self.geometry(output);
+        let (ux, uy) = g.units(x, y);
+        if self.dropdown.is_some() {
+            return self.target(OPTIONS + usize::from(self.option_at(g.page, ux, uy)?));
+        }
+        match self.control_at(g.page, ux, uy)? {
+            Control::Map => self.target(ROOMS + room_item(self.room_at(&g, x, y)?)),
+            control => self.target(control as usize),
+        }
+    }
+
+    /// What Enter would press now, if anything.
+    pub fn focused(&self) -> Option<Target> {
+        match (self.dropdown, self.focus) {
+            (Some(level), _) => self.target(OPTIONS + usize::from(level)),
+            (None, Control::Map) => self.target(ROOMS + room_item(self.destination()?)),
+            (None, control) => self.target(control as usize),
+        }
+    }
+
     /// The pointer moved or clicked, in output pixels.
     pub fn pointer(&mut self, output: (u32, u32), x: f32, y: f32, click: bool) -> Option<Action> {
         let g = self.geometry(output);
@@ -429,9 +472,7 @@ impl DevMap {
             self.dropdown = Some(option.unwrap_or(lit));
             return None;
         }
-        self.hovered = ORDER
-            .into_iter()
-            .find(|&c| self.enabled(c) && Self::area(g.page, c).contains(ux, uy));
+        self.hovered = self.control_at(g.page, ux, uy);
         self.hover = (self.hovered == Some(Control::Map))
             .then(|| self.room_at(&g, x, y))
             .flatten();
@@ -1344,6 +1385,33 @@ mod tests {
         Spot::new(level, room)
     }
     use sdl3::{event::Event, keyboard::Mod};
+
+    #[test]
+    fn rooms_controls_and_the_level_list_are_heard_apart() {
+        let mut map = sample(2);
+        let output = (1280, 800);
+        let g = map.geometry(output);
+        let room = |map: &DevMap, n| {
+            let r = map.room_rect(&g, at(2, n)).unwrap();
+            map.pointed(output, r.x + r.w / 2.0, r.y + r.h / 2.0)
+        };
+        let rooms = [1, 2, 3].map(|n| room(&map, n).unwrap());
+        assert!(rooms[0] != rooms[1] && rooms[1] != rooms[2]);
+        assert_eq!(room(&map, 4), None, "nowhere to stand");
+        map.focus = Control::Map;
+        assert_eq!(map.focused(), Some(rooms[1]), "the room being played");
+        map.key(Keycode::Right, false);
+        assert_eq!(map.focused(), Some(rooms[2]));
+        map.focus = Control::Level;
+        let level = map.focused();
+        assert_ne!(level, map.target(Control::Next as usize));
+        map.key(Keycode::Return, false);
+        let shown = map.focused();
+        assert_ne!(shown, level);
+        map.key(Keycode::Down, false);
+        assert_ne!(map.focused(), shown);
+        assert_eq!(room(&map, 3), None, "the list is open over it");
+    }
 
     // Rooms 1 2 3 in a row, room 4 below room 2 with nowhere to stand.
     fn sample(level: u8) -> DevMap {

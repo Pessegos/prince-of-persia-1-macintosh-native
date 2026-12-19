@@ -124,6 +124,11 @@ impl Repeat {
         self.0 = None;
     }
 
+    /// Whether a direction was still held at the last look.
+    pub fn holding(&self) -> bool {
+        self.0.is_some()
+    }
+
     /// The direction to move again now, if it is still `held`.
     pub fn due(&mut self, now: Instant, held: impl Fn(Button) -> bool) -> Option<Button> {
         let (button, at) = self.0?;

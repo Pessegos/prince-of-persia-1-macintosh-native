@@ -4,7 +4,7 @@ use crate::{
     host,
     menu::Command,
     saves,
-    ui::{self, Align, Canvas, Cut, Photo, Rect},
+    ui::{self, Align, Answers, Canvas, Cut, Photo, Rect, Target},
 };
 use pop1mac::screen::{HEIGHT, WIDTH};
 use sdl3::keyboard::Keycode;
@@ -111,6 +111,15 @@ enum Focus {
     Refresh,
     Grid,
     Button(usize),
+}
+
+/// What is under the pointer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Hit {
+    /// An answer of the open question.
+    Answer(usize),
+    Picture(usize),
+    Control(Focus),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -515,51 +524,85 @@ impl Gallery {
         ]
     }
 
-    pub fn pointer(&mut self, x: i32, y: i32, click: bool) -> Reply {
+    fn hit(&self, x: i32, y: i32) -> Option<Hit> {
+        let within = |r: &Rect| r.contains(x, y);
         if self.confirm {
-            if let Some(i) = self.dialog_buttons().iter().position(|r| r.contains(x, y)) {
-                self.dialog_focus = i;
-                if click {
-                    if i == 1 {
-                        return self.delete();
-                    }
-                    self.confirm = false;
-                }
-            }
-            return Reply::None;
-        }
-        if !click {
-            if let Some(i) = self.button_rects().iter().position(|r| r.contains(x, y)) {
-                self.focus = Focus::Button(i);
-            }
-            return Reply::None;
-        }
-        if let Some(i) = SIZES.iter().position(|r| r.contains(x, y)) {
-            self.focus = Focus::Size(i);
-            return self.set_scale(i + 1);
+            let answer = self.dialog_buttons().iter().position(within);
+            return answer.map(Hit::Answer);
         }
         let spread = self.spread.get();
-        if MENUS.moved(spread).contains(x, y) {
-            self.focus = Focus::Menus;
-            return self.toggle_menus();
-        }
-        if REFRESH.moved(spread).contains(x, y) {
-            self.focus = Focus::Refresh;
-            self.refresh(None, None, "");
-            return Reply::None;
-        }
-        if let Some(index) = (self.scroll * self.columns()..self.shots.len())
-            .find(|&i| self.cell(i).is_some_and(|r| r.contains(x, y)))
+        let control = if let Some(i) = SIZES.iter().position(within) {
+            Focus::Size(i)
+        } else if within(&MENUS.moved(spread)) {
+            Focus::Menus
+        } else if within(&REFRESH.moved(spread)) {
+            Focus::Refresh
+        } else if let Some(i) = (self.scroll * self.columns()..self.shots.len())
+            .find(|&i| self.cell(i).as_ref().is_some_and(within))
         {
-            let before = std::mem::replace(&mut self.selected, index);
-            self.left(before);
-            self.focus = Focus::Grid;
-            self.settle();
-            return Reply::None;
+            return Some(Hit::Picture(i));
+        } else {
+            Focus::Button(self.button_rects().iter().position(within)?)
+        };
+        Some(Hit::Control(control))
+    }
+
+    /// What can be pressed of it, for the menus' sounds.
+    fn target(&self, hit: Hit) -> Option<Target> {
+        let item = match hit {
+            Hit::Answer(i) => return Some(Target::new(1, i)),
+            // Enter does nothing with a picture that is already shown.
+            Hit::Picture(i) => {
+                return Some(Target {
+                    answers: Answers::Click,
+                    ..Target::new(0, 20 + i)
+                });
+            }
+            Hit::Control(Focus::Size(i)) => i,
+            Hit::Control(Focus::Menus) => SIZES.len(),
+            Hit::Control(Focus::Refresh) => SIZES.len() + 1,
+            Hit::Control(Focus::Button(i)) if !self.enabled(BUTTONS[i]) => return None,
+            Hit::Control(Focus::Button(i)) => 10 + i,
+            Hit::Control(Focus::Grid) => return None,
+        };
+        Some(Target::new(0, item))
+    }
+
+    pub fn pointed(&self, x: i32, y: i32) -> Option<Target> {
+        self.target(self.hit(x, y)?)
+    }
+
+    pub fn focused(&self) -> Option<Target> {
+        self.target(match self.focus {
+            _ if self.confirm => Hit::Answer(self.dialog_focus),
+            Focus::Grid if self.shots.is_empty() => return None,
+            Focus::Grid => Hit::Picture(self.selected),
+            focus => Hit::Control(focus),
+        })
+    }
+
+    pub fn pointer(&mut self, x: i32, y: i32, click: bool) -> Reply {
+        let hit = self.hit(x, y);
+        // The pointer lights the answers and the buttons as it passes.
+        match hit {
+            Some(Hit::Answer(i)) => self.dialog_focus = i,
+            Some(Hit::Control(Focus::Button(i))) => self.focus = Focus::Button(i),
+            _ => (),
         }
-        if let Some(i) = self.button_rects().iter().position(|r| r.contains(x, y)) {
-            self.focus = Focus::Button(i);
-            return self.press(BUTTONS[i]);
+        match hit.filter(|_| click) {
+            Some(Hit::Answer(1)) => return self.delete(),
+            Some(Hit::Answer(_)) => self.confirm = false,
+            Some(Hit::Picture(index)) => {
+                let before = std::mem::replace(&mut self.selected, index);
+                self.left(before);
+                self.focus = Focus::Grid;
+                self.settle();
+            }
+            Some(Hit::Control(focus)) => {
+                self.focus = focus;
+                return self.activate();
+            }
+            None => (),
         }
         Reply::None
     }
@@ -1042,6 +1085,30 @@ mod tests {
             Reply::Command(Command::ShotSettings(3, true))
         ));
         assert!(matches!(gallery.key(Keycode::Escape, false), Reply::Back));
+    }
+
+    #[test]
+    fn pictures_answer_a_click_and_the_rest_enter_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut gallery = Gallery::new(dir.path().to_path_buf(), 2, false, true);
+        let (x, y) = gallery.button_rects()[1].middle();
+        assert_eq!(gallery.pointed(x, y), None, "nothing to delete");
+        for name in ["One.png", "Two.png"] {
+            png(dir.path(), name);
+        }
+        gallery.refresh(None, None, "");
+        gallery.focus = Focus::Grid;
+        let first = gallery.focused().unwrap();
+        assert_eq!(first.answers, Answers::Click);
+        gallery.key(Keycode::Right, false);
+        let (x, y) = gallery.cell(1).unwrap().middle();
+        assert_eq!(gallery.pointed(x, y), gallery.focused());
+        assert_ne!(gallery.focused(), Some(first));
+        let (x, y) = SIZES[2].middle();
+        assert_eq!(gallery.pointed(x, y), Some(Target::new(0, 2)));
+        gallery.key(Keycode::Delete, false);
+        assert_eq!(gallery.focused(), Some(Target::new(1, 1)));
+        assert_eq!(gallery.pointed(x, y), None);
     }
 
     #[test]
