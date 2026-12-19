@@ -14,8 +14,8 @@ Download the build for your system under **Assets** on the [latest release page]
 
 On first launch, select **one** disk image. You don't need to mount it. Both have the same Macintosh game files.
 
-- **Macintosh 1.0** — [`PoP1.hfs` (5 MB)](https://www.popot.org/get_the_games/software/PoP1.hfs) from [PoPOT](https://www.popot.org/get_the_games.php?game=1_Mac). Choose the single disk, not the two 1.2 MB ones.
-- **Prince of Persia CD Collection** — [`PRINCECD.ISO` (29.3 MB)](https://drive.google.com/file/d/1U5DZwSU4iS0_TsDeK4L2lkkdLI8YZNru/view), the same one my PoP2 port uses.
+- **Macintosh + DOS (recommended)** — [`PRINCECD.ISO` (29.3 MB)](https://drive.google.com/file/d/1U5DZwSU4iS0_TsDeK4L2lkkdLI8YZNru/view) from the **Prince of Persia CD Collection**. It works with my PoP2 port too. On [PopUW](https://popuw.com/download2.html), look for **DOS and Macintosh 1 & 2**.
+- **Macintosh only** — [`PoP1.hfs` (5 MB)](https://www.popot.org/get_the_games/software/PoP1.hfs) from [PoPOT](https://www.popot.org/get_the_games.php?game=1_Mac). Choose the single disk, not the two 1.2 MB ones.
 
 The port accepts `.hfs`, `.hfv`, `.dsk`, `.img`, `.iso`, `.toast`, `.cdr` and uncompressed `.dmg` files containing the original Macintosh HFS volume. DiskCopy (`.image`, `.dc42`) and MacBinary (`.bin`) copies work too. If yours is inside a ZIP or another archive, extract it first. A DOS-only CD won't work.
 
@@ -25,29 +25,29 @@ The port doesn't include or automatically download the game files. Links to inde
 
 ## Default Controls
 
-| Key               | Controller        | Action                                  |
-| ----------------- | ----------------- | --------------------------------------- |
-| Left / Right      | D-pad, left stick | Run, turn or move in sword mode         |
-| Up                | A, up             | Jump, climb or block with the sword     |
-| Down              | B, down           | Crouch, climb down or sheathe the sword |
-| Shift + Direction | RB/RT + direction | Careful step                            |
-| Shift             | RB, RT            | Grab a ledge, pick up items or strike   |
-| Ctrl              | X                 | Draw the sword or strike                |
-| Num 7 / Num 9     |                   | Jump left / jump right                  |
-| Space             | Y                 | Show the time left                      |
-| Esc               | View              | Pause the game                          |
-| F1                | Menu              | Game Menu                               |
-|                   | Hold LS + RS      | Restart the level                       |
-| Alt + P           |                   | Options                                 |
-| Alt + K           |                   | Controls                                |
-| Alt + C           |                   | Cutscene Viewer                         |
-| Alt + T           |                   | Mute or unmute all audio                |
-| Alt + M           |                   | Toggle music                            |
-| Alt + Enter       |                   | Toggle fullscreen                       |
-| F2                |                   | Screenshots                             |
-| F3                |                   | Developer Tools                         |
-| F8                |                   | Take a clean screenshot                 |
-| Shift + F8        |                   | Take a screenshot including menus       |
+| Key               | Controller        | Action                                         |
+| ----------------- | ----------------- | ---------------------------------------------- |
+| Left / Right      | D-pad, left stick | Run, turn or move in sword mode                |
+| Up                | A, up             | Jump, climb or block with the sword            |
+| Down              | B, down           | Crouch, descend or sheathe the sword           |
+| Shift + Direction | RB/RT + direction | Careful step                                   |
+| Shift             | RB, RT            | Hold onto ledges, pick up items, attack        |
+| Ctrl              | X                 | Draw the sword or attack                       |
+| Num 7 / Num 9     |                   | Jump left / jump right                         |
+| Space             | Y                 | Show the time left                             |
+| Esc               | View              | Pause the game                                 |
+| F1                | Menu              | Game Menu                                      |
+|                   | Hold LS + RS      | Restart the level                              |
+| Alt + P           |                   | Options                                        |
+| Alt + K           |                   | Controls                                       |
+| Alt + C           |                   | Cutscene Viewer                                |
+| Alt + T           |                   | Mute or unmute all audio                       |
+| Alt + M           |                   | Toggle music                                   |
+| Alt + Enter       |                   | Toggle fullscreen                              |
+| F2                |                   | Screenshot Gallery                             |
+| F3                |                   | Developer Tools                                |
+| F8                |                   | Take a clean screenshot                        |
+| Shift + F8        |                   | Take a screenshot including menus and overlays |
 
 These are the defaults. Keys and controller buttons can be changed in F1 > Controls, where a forward jump can also have a key or button of its own. PlayStation and Nintendo controllers use the same positions (for example, A is Cross on PlayStation).
 
@@ -70,4 +70,4 @@ The tests don't need the original game files.
 
 ## License
 
-The port's code is licensed under [MIT](LICENSE). Original game content is not covered by that license.
+Newly written port code is licensed under [MIT](LICENSE). Original game content is not covered by that license. Each download includes `THIRD-PARTY-NOTICES.txt` with the dependency licenses.
