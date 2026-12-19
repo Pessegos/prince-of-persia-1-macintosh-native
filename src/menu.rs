@@ -892,9 +892,9 @@ impl GameMenu {
         }
     }
 
-    /// Whether the left stick is only shown here, not a direction.
-    pub fn tries_out(&self) -> bool {
-        self.on_controls().is_some_and(Controls::tries_out)
+    /// Whether the controller is drawn here, for the player to try out.
+    pub fn shows_pad(&self) -> bool {
+        self.on_controls().is_some_and(Controls::shows_pad)
     }
 
     /// Whether the page draws what the player holds.

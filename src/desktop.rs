@@ -927,7 +927,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     // The left stick moves through the menus too, as the
                     // D-pad does, and then stays out of the game until let go.
                     let aimed = pads.aim(axis, value);
-                    let shown = menu.as_ref().is_some_and(GameMenu::tries_out);
+                    let shown = menu.as_ref().is_some_and(GameMenu::shows_pad);
                     let steering = typing || menu.is_some() || map.is_some() || session.prompt();
                     let pad = match (pads.trigger(axis, value), aimed) {
                         (Some(trigger), _) => trigger,
@@ -1233,7 +1233,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     };
                     // Beside the drawn controller the menu's button only lights.
                     let leaves =
-                        act == Some(Act::Menu) && !menu.as_ref().is_some_and(GameMenu::tries_out);
+                        act == Some(Act::Menu) && !menu.as_ref().is_some_and(GameMenu::shows_pad);
                     let key = key.or(leaves.then_some((Keycode::F1, Scancode::F1)));
                     if let Some(key) = key {
                         push_key(&events, canvas.window().id(), key)?;

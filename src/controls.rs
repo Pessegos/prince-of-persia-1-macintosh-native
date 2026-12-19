@@ -176,8 +176,9 @@ impl Controls {
         self.listening && self.device == Device::Controller
     }
 
-    /// Whether the drawn controller shows, which follows the real one.
-    fn shows_pad(&self) -> bool {
+    /// Whether the drawn controller shows: there the real one is tried out,
+    /// and only a few of its buttons do anything.
+    pub fn shows_pad(&self) -> bool {
         !self.changing && self.device == Device::Controller
     }
 
@@ -296,15 +297,14 @@ impl Controls {
         );
         match button {
             Button::DPadLeft | Button::DPadRight if on_tabs => None,
-            Button::South | Button::East => usual,
-            Button::DPadUp | Button::DPadDown | Button::DPadLeft | Button::DPadRight => usual,
+            Button::South
+            | Button::East
+            | Button::DPadUp
+            | Button::DPadDown
+            | Button::DPadLeft
+            | Button::DPadRight => usual,
             _ => None,
         }
-    }
-
-    /// Whether the left stick and the triggers are only shown.
-    pub fn tries_out(&self) -> bool {
-        self.shows_pad()
     }
 
     fn show_device(&mut self, device: Device) {
@@ -805,11 +805,12 @@ impl Controls {
                 .filter(|&code| keys.iter().all(|key| key.code != code))
                 .map(bindings::key_name)
                 .collect();
-            let missing = acts.iter().any(|&act| bound(act).count() == 0);
+            let none = |&act: &Act| bound(act).count() == 0;
+            let missing = acts.iter().any(none);
             let mut words = label.to_string();
             if !elsewhere.is_empty() {
                 words += &format!(" ({})", elsewhere.join(", "));
-            } else if missing {
+            } else if acts.iter().all(none) {
                 words += " (none)";
             }
             let colour = if missing {
@@ -954,8 +955,8 @@ impl Controls {
                 act.colour(),
                 ui::mix(act.colour(), ui::BLACK, 0.4),
             );
-            // One that nothing does any more stands out, but for those that only
-            // save the player a combination.
+            // An action left without a key or a button stands out, unless the
+            // player can do without it.
             let spare = matches!(
                 act,
                 Act::JumpForward | Act::JumpLeft | Act::JumpRight | Act::Time
@@ -1370,7 +1371,7 @@ mod tests {
         let mut page = Controls::default();
         assert!(page.pad_key(Button::RightShoulder).is_some());
         page.show_device(Device::Controller);
-        assert!(page.tries_out());
+        assert!(page.shows_pad());
         for button in [Button::North, Button::Start, Button::LeftShoulder] {
             assert_eq!(page.pad_key(button), None, "{button:?}");
         }
