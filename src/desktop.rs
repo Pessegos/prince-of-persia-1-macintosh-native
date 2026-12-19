@@ -610,6 +610,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     session.challenge = prefs.challenge;
     // The PoP2 port's improvements to the controls are always on.
     session.game.extras = pop1mac::control::Extras::ALL;
+    session.mixer.overlap = true;
     if stream.is_none() {
         session.audio(false, false);
     } else if !smoke {

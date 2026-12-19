@@ -1,5 +1,7 @@
 //! One shared Macintosh output channel. The game arbitrates requests once per
 //! simulation step. The audio callback only advances the selected recording.
+//! With `overlap`, that channel only keeps the game's time and every effect is
+//! heard at its own step.
 use crate::{audio::Sound, data::GameData, music::Player};
 
 pub const RATE: u32 = 48_000;
@@ -36,6 +38,12 @@ impl Cue {
             priority: globals.table(0x470e, CUES)[index],
             interruptible: globals.table(0x4748, CUES)[index] != 0,
         })
+    }
+
+    /// Whether it takes the one pending slot. Lower numbers have priority,
+    /// with the last request winning ties.
+    fn replaces(self, pending: Option<Self>) -> bool {
+        pending.is_none_or(|old| self.priority <= old.priority)
     }
 
     fn music(self) -> bool {
@@ -89,6 +97,11 @@ impl Effect {
         })
     }
 
+    /// Whether the next cue may cut it short instead of waiting for its end.
+    fn yields_to(&self, next: Cue) -> bool {
+        self.busy_frames == 0 || (self.cue.interruptible && next.priority <= self.cue.priority)
+    }
+
     fn mix(&mut self, sound: &Sound, out: &mut [f32]) -> bool {
         if self.end > sound.samples.len() {
             return false;
@@ -123,6 +136,14 @@ impl Effect {
 
 #[derive(Debug, Default)]
 pub struct Mixer {
+    /// Play each effect at the step that asks for it, over any sound it would
+    /// have to wait for. The Mac holds it until that sound ends, so a fall
+    /// beside a slamming gate is heard almost half a second after the landing,
+    /// or never if another request takes its place. The original channel still
+    /// decides when the game goes on, so its timing is unchanged.
+    pub overlap: bool,
+    // What is heard with `overlap`. Empty without it.
+    voices: Vec<Effect>,
     mute_sounds: bool,
     mute_music: bool,
     pending: Option<Cue>,
@@ -160,6 +181,7 @@ impl Mixer {
 
     fn stop_effect(&mut self) {
         self.effect = None;
+        self.voices.clear();
         self.cooldown = 0;
     }
 
@@ -209,31 +231,52 @@ impl Mixer {
 
     /// Queue the sounds for one gameplay step, even if the list is empty.
     pub fn trigger(&mut self, data: &GameData, cues: &[i16]) {
+        let mut chosen = None;
         for &id in cues {
             if id == STOP {
                 self.stop();
+                chosen = None;
             } else if let Some(cue) = Cue::lookup(data, id) {
                 self.queue(cue);
+                if cue.replaces(chosen) {
+                    chosen = Some(cue);
+                }
             }
         }
         if let Some(cue) = self.take_pending() {
             self.start(data, cue, false);
         }
+        if let Some(cue) = chosen {
+            self.voice(data, cue);
+        }
     }
 
-    // CODE 3 keeps a single pending request. Lower numbers have priority,
-    // with the last request winning ties. The music driver clears the queue.
+    // CODE 3 keeps a single pending request. The music driver clears the queue.
     fn queue(&mut self, cue: Cue) {
-        if self.music.is_none() && self.pending.is_none_or(|old| cue.priority <= old.priority) {
+        if self.music.is_none() && cue.replaces(self.pending) {
             self.pending = Some(cue);
+        }
+    }
+
+    /// Start an effect now. It cuts the sounds the Mac lets it cut and plays
+    /// over those it would wait for. Music still has the channel to itself.
+    fn voice(&mut self, data: &GameData, cue: Cue) {
+        if self.overlap
+            && !self.mute_sounds
+            && !cue.music()
+            && self.music.is_none()
+            && let Some(sound) = data.sounds.get(&cue.id)
+            && let Some(effect) = Effect::new(cue, sound)
+        {
+            self.voices.retain(|voice| !voice.yields_to(cue));
+            self.voices.push(effect);
         }
     }
 
     fn take_pending(&mut self) -> Option<Cue> {
         let next = self.pending?;
         if let Some(active) = &self.effect
-            && active.busy_frames != 0
-            && (!active.cue.interruptible || next.priority > active.cue.priority)
+            && !active.yields_to(next)
         {
             return None;
         }
@@ -244,6 +287,8 @@ impl Mixer {
     pub fn play(&mut self, data: &GameData, id: i16) {
         if let Some(cue) = Cue::lookup(data, id) {
             self.start(data, cue, true);
+            self.voices.clear();
+            self.voice(data, cue);
         }
     }
 
@@ -281,13 +326,19 @@ impl Mixer {
                 self.music = None;
                 self.closed = false;
             }
-        } else if let Some(effect) = &mut self.effect
-            && !data
-                .sounds
-                .get(&effect.cue.id)
-                .is_some_and(|s| effect.mix(s, out))
-        {
-            self.effect = None;
+            return;
+        }
+        let play = |effect: &mut Effect, out: &mut [f32]| {
+            let sound = data.sounds.get(&effect.cue.id);
+            sound.is_some_and(|sound| effect.mix(sound, out))
+        };
+        if self.overlap {
+            self.voices.retain_mut(|voice| play(voice, out));
+            // The original channel runs on unheard to keep the game's time.
+            let mut unheard = vec![0.0; out.len()];
+            self.effect.take_if(|effect| !play(effect, &mut unheard));
+        } else {
+            self.effect.take_if(|effect| !play(effect, out));
         }
     }
 }
@@ -342,6 +393,60 @@ mod tests {
         assert!(active.mix(&sound, &mut [0.0; 4800]));
         assert!(!mixer.busy());
         assert_eq!(mixer.take_pending().unwrap().id, 5008);
+    }
+
+    #[test]
+    fn overlap_starts_an_effect_over_the_one_it_waits_for_on_the_mac() {
+        let mut data = data::fixture(&[]);
+        data.sounds.insert(5015, sample(12000.0, vec![192; 2400]));
+        data.sounds.insert(5017, sample(12000.0, vec![160; 800]));
+        let step = |mixer: &mut Mixer, cues: &[i16]| {
+            mixer.trigger(&data, cues);
+            let mut out = [0.0; 4000];
+            mixer.mix(&data, &mut out);
+            (out[0], mixer.busy())
+        };
+        let (mut mac, mut mixer) = (Mixer::default(), Mixer::default());
+        mixer.overlap = true;
+        let (mut heard, mut expected) = (Vec::new(), Vec::new());
+        for cues in [&[OPEN_EXIT][..], &[5017], &[], &[], &[], &[]] {
+            let (original, busy) = step(&mut mac, cues);
+            let (sound, still_busy) = step(&mut mixer, cues);
+            // The game waits for the same steps either way.
+            assert_eq!(still_busy, busy);
+            heard.push(sound);
+            expected.push(original);
+        }
+        // The Mac only lets the second sound in once the first has ended.
+        assert_eq!(expected, [0.5, 0.5, 0.5, 0.25, 0.0, 0.0]);
+        assert_eq!(heard, [0.5, 0.75, 0.5, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn overlap_still_cuts_what_the_mac_cuts_and_stops_with_the_channel() {
+        let mut data = data::fixture(&[]);
+        for id in [5000, 5001, 5015] {
+            data.sounds.insert(id, sample(12000.0, vec![192; 2400]));
+        }
+        let mut mixer = Mixer {
+            overlap: true,
+            ..Mixer::default()
+        };
+        let voices = |mixer: &Mixer| mixer.voices.iter().map(|v| v.cue.id).collect::<Vec<_>>();
+        mixer.trigger(&data, &[OPEN_EXIT]);
+        mixer.voice(&data, cue(5001, 30, true));
+        assert_eq!(voices(&mixer), [5015, 5001]);
+        mixer.voice(&data, cue(5000, 20, false));
+        assert_eq!(voices(&mixer), [5015, 5000]);
+        mixer.voice(&data, cue(5001, 30, true));
+        assert_eq!(voices(&mixer), [5015, 5000, 5001]);
+        mixer.trigger(&data, &[STOP]);
+        assert!(voices(&mixer).is_empty());
+        mixer.trigger(&data, &[OPEN_EXIT]);
+        assert!(mixer.pause() && voices(&mixer).is_empty());
+        mixer.set_enabled(false, true);
+        mixer.trigger(&data, &[5000]);
+        assert!(voices(&mixer).is_empty());
     }
 
     #[test]
