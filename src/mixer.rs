@@ -134,13 +134,69 @@ impl Effect {
     }
 }
 
+/// What was heard when something cut it, on its way out.
+#[derive(Debug)]
+enum Cut {
+    Effect(Effect),
+    Music(Box<Player>),
+}
+
+#[derive(Debug)]
+struct Ending {
+    cut: Cut,
+    length: usize,
+    left: usize,
+}
+
+/// A cut effect takes 12 ms to go and cut music 300, as in the PoP2 port.
+const EFFECT_RELEASE: usize = RATE as usize * 12 / 1000;
+const MUSIC_RELEASE: usize = RATE as usize * 300 / 1000;
+
+impl Ending {
+    fn new(cut: Cut) -> Self {
+        let length = match cut {
+            Cut::Effect(_) => EFFECT_RELEASE,
+            Cut::Music(_) => MUSIC_RELEASE,
+        };
+        Self {
+            cut,
+            length,
+            left: length,
+        }
+    }
+
+    /// Add its next samples and tell whether more are left.
+    fn mix(&mut self, data: &GameData, music: &mut [f32], effects: &mut [f32]) -> bool {
+        let count = self.left.min(effects.len());
+        let mut part = vec![0.0; count];
+        let (going, out) = match &mut self.cut {
+            Cut::Effect(effect) => {
+                let sound = data.sounds.get(&effect.cue.id);
+                let going = sound.is_some_and(|sound| effect.mix(sound, &mut part));
+                (going, effects)
+            }
+            Cut::Music(player) => {
+                player.mix(&data.music, &data.sounds, &mut part);
+                (!player.finished(), music)
+            }
+        };
+        for (out, sample) in out.iter_mut().zip(part) {
+            let angle = self.left as f32 / self.length as f32 * std::f32::consts::PI;
+            *out += sample * (1.0 - angle.cos()) / 2.0;
+            self.left -= 1;
+        }
+        going && self.left != 0
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Mixer {
     /// Play each effect at the step that asks for it, over any sound it would
     /// have to wait for. The Mac holds it until that sound ends, so a fall
     /// beside a slamming gate is heard almost half a second after the landing,
     /// or never if another request takes its place. The original channel still
-    /// decides when the game goes on, so its timing is unchanged.
+    /// decides when the game goes on, so its timing is unchanged. What is cut
+    /// short fades out instead of stopping dead.
     pub overlap: bool,
     // What is heard with `overlap`. Empty without it.
     voices: Vec<Effect>,
@@ -155,6 +211,8 @@ pub struct Mixer {
     // closes it and remembers to reopen it when play resumes.
     closed: bool,
     reopen: bool,
+    // Sounds cut short with `overlap`, fading out. The game takes no notice.
+    endings: Vec<Ending>,
 }
 
 impl Mixer {
@@ -163,10 +221,12 @@ impl Mixer {
         // the pending request. Initialising a channel preserves that slot.
         if (!self.mute_sounds && !sounds) || (!self.mute_music && !music) {
             self.stop();
+            self.endings.clear();
             self.closed = false;
         } else if (self.mute_sounds && sounds) || (self.mute_music && music) {
             self.stop_effect();
             self.music = None;
+            self.endings.clear();
             self.closed = false;
         }
         self.mute_sounds = !sounds;
@@ -176,13 +236,25 @@ impl Mixer {
     pub fn stop(&mut self) {
         self.pending = None;
         self.stop_effect();
-        self.music = None;
+        if let Some(music) = self.music.take().filter(|_| self.overlap) {
+            self.endings.push(Ending::new(Cut::Music(Box::new(music))));
+        }
     }
 
     fn stop_effect(&mut self) {
         self.effect = None;
-        self.voices.clear();
+        self.release(|_| true);
         self.cooldown = 0;
+    }
+
+    /// Let the voices `cut` chooses go.
+    fn release(&mut self, cut: impl Fn(&Effect) -> bool) {
+        let (gone, kept) = std::mem::take(&mut self.voices)
+            .into_iter()
+            .partition::<Vec<_>, _>(cut);
+        self.voices = kept;
+        let endings = gone.into_iter().map(|v| Ending::new(Cut::Effect(v)));
+        self.endings.extend(endings);
     }
 
     /// CODE 2, $2c46. Pause drops the playing sample. The music driver
@@ -202,8 +274,9 @@ impl Mixer {
     /// Pause for a single step. The game moves on in silence, so what was
     /// heard would no longer fit the picture and is dropped as well.
     pub fn pause_for_step(&mut self) -> bool {
-        let heard = !self.voices.is_empty();
+        let heard = !self.voices.is_empty() || !self.endings.is_empty();
         self.voices.clear();
+        self.endings.clear();
         self.pause() || heard
     }
 
@@ -278,7 +351,7 @@ impl Mixer {
             && let Some(sound) = data.sounds.get(&cue.id)
             && let Some(effect) = Effect::new(cue, sound)
         {
-            self.voices.retain(|voice| !voice.yields_to(cue));
+            self.release(|voice| voice.yields_to(cue));
             self.voices.push(effect);
         }
     }
@@ -297,7 +370,7 @@ impl Mixer {
     pub fn play(&mut self, data: &GameData, id: i16) {
         if let Some(cue) = Cue::lookup(data, id) {
             self.start(data, cue, true);
-            self.voices.clear();
+            self.release(|_| true);
             self.voice(data, cue);
         }
     }
@@ -326,10 +399,28 @@ impl Mixer {
         }
     }
 
+    /// Add the next samples, with music and effects at full level.
     pub fn mix(&mut self, data: &GameData, out: &mut [f32]) {
+        self.mix_at(data, [1.0, 1.0], out);
+    }
+
+    /// The same with a level for the music and another for the effects: one
+    /// may still be fading as the other starts.
+    pub fn mix_at(&mut self, data: &GameData, levels: [f32; 2], out: &mut [f32]) {
+        let mut music = vec![0.0; out.len()];
+        let mut effects = vec![0.0; out.len()];
+        self.endings
+            .retain_mut(|ending| ending.mix(data, &mut music, &mut effects));
+        self.mix_current(data, &mut music, &mut effects);
+        for ((out, music), effect) in out.iter_mut().zip(music).zip(effects) {
+            *out += music * levels[0] + effect * levels[1];
+        }
+    }
+
+    fn mix_current(&mut self, data: &GameData, music_out: &mut [f32], out: &mut [f32]) {
         self.cooldown = self.cooldown.saturating_sub(out.len() as u64);
         if let Some(music) = &mut self.music {
-            music.mix(&data.music, &data.sounds, out);
+            music.mix(&data.music, &data.sounds, music_out);
             self.music_frames += out.len() as u64;
             if music.finished() {
                 // CODE 2 $2c0e hands the channel back to the effects.
@@ -457,6 +548,51 @@ mod tests {
         mixer.set_enabled(false, true);
         mixer.trigger(&data, &[5000]);
         assert!(voices(&mixer).is_empty());
+    }
+
+    #[test]
+    fn what_is_cut_fades_out_under_its_own_level_and_frees_the_game_at_once() {
+        let mut data = data::fixture(&[]);
+        for id in [5000, 5001] {
+            data.sounds.insert(id, sample(12000.0, vec![192; 2400]));
+        }
+        for overlap in [false, true] {
+            let mut mixer = Mixer {
+                overlap,
+                ..Mixer::default()
+            };
+            mixer.trigger(&data, &[5000]);
+            mixer.mix(&data, &mut [0.0; 800]);
+            mixer.trigger(&data, &[STOP]);
+            assert!(!mixer.busy());
+            let mut out = [0.0; 800];
+            // The effects have their own level, whatever the music's is.
+            mixer.mix_at(&data, [0.0, 1.0], &mut out);
+            if !overlap {
+                assert_eq!(out, [0.0; 800]);
+                continue;
+            }
+            assert_eq!(out[0], 0.5);
+            assert!(out.is_sorted_by(|a, b| a >= b), "the level only falls");
+            assert!(out[EFFECT_RELEASE - 1] < 0.001);
+            assert_eq!(out[EFFECT_RELEASE..], [0.0; 800 - EFFECT_RELEASE]);
+            // Turning the sound off or a single step leaves nothing behind.
+            for silence in [
+                |mixer: &mut Mixer| mixer.set_enabled(false, true),
+                |mixer: &mut Mixer| assert!(mixer.pause_for_step()),
+            ] {
+                let mut mixer = Mixer {
+                    overlap,
+                    ..Mixer::default()
+                };
+                mixer.trigger(&data, &[5000]);
+                mixer.trigger(&data, &[STOP]);
+                silence(&mut mixer);
+                let mut out = [0.0; 800];
+                mixer.mix(&data, &mut out);
+                assert_eq!(out, [0.0; 800]);
+            }
+        }
     }
 
     #[test]

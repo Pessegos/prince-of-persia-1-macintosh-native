@@ -832,9 +832,6 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                                     files.current = None;
                                 }
                                 map = None;
-                                if let Some(stream) = &stream {
-                                    prime_audio(stream)?;
-                                }
                                 last = ticks(start);
                                 pending = Input::default();
                                 flash = None;
@@ -1011,7 +1008,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                         continue;
                     } else if inside_game(x, y) && !session.paused && session.mode != Mode::Playing
                     {
-                        skip_scene(&data, &mut session, &mut files, stream.as_ref())?;
+                        skip_scene(&data, &mut session, &mut files)?;
                     }
                 }
                 Event::KeyDown {
@@ -1241,7 +1238,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     if skips && session.paused {
                         action = Some(Command::Pause);
                     } else if skips {
-                        skip_scene(&data, &mut session, &mut files, stream.as_ref())?;
+                        skip_scene(&data, &mut session, &mut files)?;
                     }
                 } else if act == Some(Act::Time)
                     && (session.paused || session.game.status != Status::Dead)
@@ -1328,7 +1325,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     }),
                     Command::Load(ref path) => files
                         .load(&data, &mut session, path)
-                        .map(|()| Outcome::ResetAudio),
+                        .map(|()| Outcome::Continue),
                     Command::Delete(ref path) => files.delete(path).map(|()| {
                         if let Some(browser) = menu.as_mut().and_then(|open| open.saves.as_mut()) {
                             let slots = saves::list(&saves::folder(dir), &data);
@@ -1577,13 +1574,8 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
         dirty |= bar != restart_bar;
         restart_bar = bar;
         if bar == Some(100) {
-            match files.command(&Command::Restart, &data, &mut session) {
-                Ok(_) => {
-                    if let Some(stream) = &stream {
-                        prime_audio(stream)?;
-                    }
-                }
-                Err(e) => report(canvas.window(), &e),
+            if let Err(e) = files.command(&Command::Restart, &data, &mut session) {
+                report(canvas.window(), &e);
             }
             restart_bar = None;
             pending = Input::default();
@@ -1630,12 +1622,10 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 // Scenes wait for cues to finish even if the device could
                 // not open and the player later enabled sound in the menu.
                 let mut samples = [0.0; SAMPLES_PER_TICK];
-                let gain = prefs.gain(session.mixer.music_playing());
-                session.mixer.mix(&data, &mut samples);
+                session.mixer.mix_at(&data, prefs.gains(), &mut samples);
                 if smoke {
                     has_audio |= samples.iter().any(|&v| v != 0.0);
                 }
-                samples.iter_mut().for_each(|v| *v *= gain);
                 if let Some(stream) = &stream {
                     backlog.queue(stream, &samples)?;
                 }
@@ -1676,9 +1666,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             for _ in 0..count {
                 done = film.tick(&data)?;
                 let mut samples = [0.0; SAMPLES_PER_TICK];
-                let gain = prefs.gain(film.mixer.music_playing());
-                film.mixer.mix(&data, &mut samples);
-                samples.iter_mut().for_each(|v| *v *= gain);
+                film.mixer.mix_at(&data, prefs.gains(), &mut samples);
                 if let Some(stream) = &stream {
                     backlog.queue(stream, &samples)?;
                 }
@@ -1923,22 +1911,11 @@ fn ticks(start: Instant) -> u64 {
     (start.elapsed().as_nanos() * 60 / 1_000_000_000) as u64
 }
 
-fn skip_scene(
-    data: &GameData,
-    session: &mut Session,
-    files: &mut Files<'_>,
-    stream: Option<&AudioStreamOwner>,
-) -> Result<()> {
-    let previous = session.mode;
+fn skip_scene(data: &GameData, session: &mut Session, files: &mut Files<'_>) -> Result<()> {
     let active = session.active();
     session.skip(data)?;
     if !active && session.mode == Mode::Playing {
         files.current = None;
-    }
-    if previous != session.mode
-        && let Some(stream) = stream
-    {
-        prime_audio(stream)?;
     }
     Ok(())
 }

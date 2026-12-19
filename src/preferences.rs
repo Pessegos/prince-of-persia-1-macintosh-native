@@ -153,6 +153,11 @@ impl Preferences {
         OUTPUT * level_gain(self.volumes[0]) * level_gain(part)
     }
 
+    /// The levels of the music and of the effects, for the mixer.
+    pub fn gains(&self) -> [f32; 2] {
+        [self.gain(true), self.gain(false)]
+    }
+
     /// The menus' sounds follow the master volume alone.
     pub fn menu_gain(&self) -> f32 {
         if self.muted || !self.menu_sounds {

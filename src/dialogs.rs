@@ -152,7 +152,6 @@ impl Files<'_> {
             New => {
                 session.new_game(data)?;
                 self.current = None;
-                return Ok(Outcome::ResetAudio);
             }
             Quit => return Ok(Outcome::Quit),
             Pause => {
@@ -181,7 +180,6 @@ impl Files<'_> {
             }
             Restart => {
                 session.retry(data)?;
-                return Ok(Outcome::ResetAudio);
             }
             _ => (),
         }

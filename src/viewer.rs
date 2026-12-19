@@ -583,6 +583,8 @@ impl Replay {
         let mut film = Cinema::chapter(chapter);
         film.set_speed(speed);
         let mut mixer = Mixer::default();
+        // As the scene sounds in the game.
+        mixer.overlap = true;
         mixer.set_enabled(sounds, music);
         Self {
             film,

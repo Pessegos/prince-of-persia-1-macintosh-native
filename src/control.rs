@@ -1463,11 +1463,13 @@ mod tests {
         // Shift by itself only picks things up, and there is nothing here.
         assert!(!controls.starts(&rest, shift));
         let guard = en_garde(&level, Extras::ALL);
-        let mut controls = Controls::default();
-        controls.opponent = Some(Opponent {
-            distance: 40,
-            frame: 158,
-        });
+        let controls = Controls {
+            opponent: Some(Opponent {
+                distance: 40,
+                frame: 158,
+            }),
+            ..Controls::default()
+        };
         for key in [RIGHT, DOWN, shift] {
             assert!(controls.starts(&guard, key), "{key:?}");
         }
