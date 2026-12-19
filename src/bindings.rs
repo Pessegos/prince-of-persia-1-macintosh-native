@@ -97,16 +97,16 @@ impl Act {
     /// The colour the PoP2 port gives each action on its Controls page.
     pub fn colour(self) -> [u8; 3] {
         match self {
-            Act::Left | Act::Right => [86, 182, 190],
+            Act::Left | Act::Right => [82, 181, 189],
             Act::Up | Act::JumpForward => [52, 170, 88],
             Act::JumpLeft => [75, 186, 139],
             Act::JumpRight => [176, 199, 81],
             Act::Down => [218, 50, 50],
-            Act::Grab => [232, 128, 46],
+            Act::Grab => [232, 128, 52],
             Act::Sword => [48, 108, 196],
             Act::Time => [240, 194, 60],
-            Act::Pause => [150, 110, 214],
-            Act::Menu => [226, 120, 172],
+            Act::Pause => [156, 118, 214],
+            Act::Menu => [214, 128, 176],
         }
     }
 
@@ -187,7 +187,13 @@ pub fn key_name(code: Scancode) -> String {
         Space => "Space",
         PageUp => "Page Up",
         PageDown => "Page Down",
-        Grave => "`",
+        // Signs the PoP2 game's lettering cannot write go by name.
+        Grave => "Grave",
+        Equals => "Equals",
+        LeftBracket => "L Bracket",
+        RightBracket => "R Bracket",
+        Backslash => "Backslash",
+        NonUsBackslash => "Less than",
         Kp0 => "Num 0",
         Kp1 => "Num 1",
         Kp2 => "Num 2",
@@ -200,7 +206,7 @@ pub fn key_name(code: Scancode) -> String {
         Kp9 => "Num 9",
         KpEnter => "Num Enter",
         KpPeriod => "Num .",
-        KpPlus => "Num +",
+        KpPlus => "Num Plus",
         KpMinus => "Num -",
         KpMultiply => "Num *",
         KpDivide => "Num /",
@@ -209,15 +215,69 @@ pub fn key_name(code: Scancode) -> String {
     name.into()
 }
 
+/// A key or button that cannot be chosen, or a slot that cannot change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Refused;
+
+/// The action that had a key or button before it was chosen for another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Taken {
+    pub from: Act,
+    /// Whether it took the slot's old one in exchange.
+    pub swapped: bool,
+}
+
+/// Put a key or button in a slot. One does one thing only, so the slot that
+/// had it takes this one's old choice, as in the PoP2 port.
+fn exchange<T: Copy + PartialEq, const N: usize>(
+    slots: &mut [[Option<T>; N]; ACTS.len()],
+    act: Act,
+    slot: usize,
+    chosen: T,
+) -> Option<Taken> {
+    let old = slots[act as usize][slot];
+    let had = ACTS.into_iter().find_map(|other| {
+        let held = &slots[other as usize];
+        Some((other, held.iter().position(|&h| h == Some(chosen))?))
+    });
+    if let Some((other, place)) = had {
+        slots[other as usize][place] = old;
+    }
+    slots[act as usize][slot] = Some(chosen);
+    had.filter(|&(other, _)| other != act)
+        .map(|(from, _)| Taken {
+            from,
+            swapped: old.is_some(),
+        })
+}
+
+/// Read the slots of an action, the first one fixed or not. A file from
+/// before there were as many leaves the last ones empty.
+fn read_slots<T: Copy, const N: usize>(
+    value: &str,
+    fixed: Option<T>,
+    parse: impl Fn(&str) -> Option<T>,
+) -> [Option<T>; N] {
+    let mut names = value.split(',');
+    std::array::from_fn(|slot| match fixed {
+        Some(fixed) if slot == 0 => Some(fixed),
+        _ => names.next().and_then(&parse),
+    })
+}
+
+/// How many keys an action can have, and how many buttons.
+pub const KEY_SLOTS: usize = 3;
+pub const BUTTON_SLOTS: usize = 2;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Keys {
-    slots: [[Option<Scancode>; 2]; ACTS.len()],
+    slots: [[Option<Scancode>; KEY_SLOTS]; ACTS.len()],
 }
 
 impl Default for Keys {
     fn default() -> Self {
         use Scancode::*;
-        let mut slots = [[None; 2]; ACTS.len()];
+        let mut slots = [[None; KEY_SLOTS]; ACTS.len()];
         for (act, code) in [
             (Act::Left, Left),
             (Act::Right, Right),
@@ -254,29 +314,31 @@ impl Keys {
         slot == 0 && locked_key(act).is_some()
     }
 
-    /// Give `code` to an action's slot. A key does one thing only, so it
-    /// leaves any other slot that had it. Returns false for a key that
-    /// cannot be chosen.
-    pub fn set(&mut self, act: Act, slot: usize, code: Scancode) -> bool {
+    /// Give `code` to an action's slot, and that slot's old key to the one
+    /// that had it.
+    pub fn set(&mut self, act: Act, slot: usize, code: Scancode) -> Result<Option<Taken>, Refused> {
         let code = same(code);
+        // A locked slot's key is reserved, so no exchange ever reaches it.
         if Self::locked(act, slot) || reserved_key(code) {
-            return false;
+            return Err(Refused);
         }
-        for slots in &mut self.slots {
-            for held in slots.iter_mut() {
-                if *held == Some(code) {
-                    *held = None;
-                }
-            }
-        }
-        // A locked first slot is never cleared above: its key is reserved.
-        self.slots[act as usize][slot] = Some(code);
-        true
+        Ok(exchange(&mut self.slots, act, slot, code))
     }
 
     pub fn clear(&mut self, act: Act, slot: usize) {
         if !Self::locked(act, slot) {
             self.slots[act as usize][slot] = None;
+        }
+    }
+
+    /// Put a slot back as it was at first.
+    pub fn restore(&mut self, act: Act, slot: usize) -> Result<Option<Taken>, Refused> {
+        match Self::default().get(act, slot) {
+            Some(code) => self.set(act, slot, code),
+            None => {
+                self.clear(act, slot);
+                Ok(None)
+            }
         }
     }
 
@@ -291,12 +353,7 @@ impl Keys {
                     .map(same)
                     .filter(|&code| !reserved_key(code))
             };
-            let mut names = value.split(',');
-            let first = match locked_key(act) {
-                Some(code) => Some(code),
-                None => names.next().and_then(parse),
-            };
-            keys.slots[act as usize] = [first, names.next().and_then(parse)];
+            keys.slots[act as usize] = read_slots(value, locked_key(act), parse);
         }
         // A key named twice by a hand-edited file keeps its first action.
         let mut seen = Vec::new();
@@ -415,13 +472,13 @@ impl Pad {
                 Button::East => "Circle",
                 Button::West => "Square",
                 Button::North => "Triangle",
-                Button::Back => "Share",
+                Button::Back => "Create",
                 Button::Start => "Options",
                 Button::LeftStick => "L3",
                 Button::RightStick => "R3",
                 Button::LeftShoulder => "L1",
                 Button::RightShoulder => "R1",
-                Button::Misc1 => "Mute",
+                Button::Misc1 => "Mic",
                 _ => "",
             },
             (Style::PlayStation, Pad::LeftTrigger) => "L2",
@@ -482,7 +539,7 @@ impl Pad {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Buttons {
-    slots: [[Option<Pad>; 2]; ACTS.len()],
+    slots: [[Option<Pad>; BUTTON_SLOTS]; ACTS.len()],
 }
 
 impl Default for Buttons {
@@ -490,7 +547,7 @@ impl Default for Buttons {
     /// trigger grab, X strikes, Y shows the time, View pauses and Menu
     /// opens the game menu.
     fn default() -> Self {
-        let mut slots = [[None; 2]; ACTS.len()];
+        let mut slots = [[None; BUTTON_SLOTS]; ACTS.len()];
         slots[Act::Up as usize] = [Some(Pad::Button(Button::South)), None];
         slots[Act::Down as usize] = [Some(Pad::Button(Button::East)), None];
         slots[Act::Grab as usize] = [
@@ -520,25 +577,30 @@ impl Buttons {
         act == Act::Menu && slot == 0
     }
 
-    pub fn set(&mut self, act: Act, slot: usize, pad: Pad) -> bool {
+    /// Give `pad` to an action's slot, and that slot's old button to the one
+    /// that had it.
+    pub fn set(&mut self, act: Act, slot: usize, pad: Pad) -> Result<Option<Taken>, Refused> {
         let start = Pad::Button(Button::Start);
         if Self::locked(act, slot) || pad.reserved() || pad == start || !PAD_ACTS.contains(&act) {
-            return false;
+            return Err(Refused);
         }
-        for slots in &mut self.slots {
-            for held in slots.iter_mut() {
-                if *held == Some(pad) {
-                    *held = None;
-                }
-            }
-        }
-        self.slots[act as usize][slot] = Some(pad);
-        true
+        Ok(exchange(&mut self.slots, act, slot, pad))
     }
 
     pub fn clear(&mut self, act: Act, slot: usize) {
         if !Self::locked(act, slot) {
             self.slots[act as usize][slot] = None;
+        }
+    }
+
+    /// Put a slot back as it was at first.
+    pub fn restore(&mut self, act: Act, slot: usize) -> Result<Option<Taken>, Refused> {
+        match Self::default().get(act, slot) {
+            Some(pad) => self.set(act, slot, pad),
+            None => {
+                self.clear(act, slot);
+                Ok(None)
+            }
         }
     }
 
@@ -552,13 +614,8 @@ impl Buttons {
                 Pad::from_name(name.trim())
                     .filter(|pad| !pad.reserved() && *pad != Pad::Button(Button::Start))
             };
-            let mut names = value.split(',');
-            let first = if act == Act::Menu {
-                Some(Pad::Button(Button::Start))
-            } else {
-                names.next().and_then(parse)
-            };
-            buttons.slots[act as usize] = [first, names.next().and_then(parse)];
+            let fixed = (act == Act::Menu).then_some(Pad::Button(Button::Start));
+            buttons.slots[act as usize] = read_slots(value, fixed, parse);
         }
         // A button named twice keeps its first action.
         let mut seen = Vec::new();
@@ -606,38 +663,77 @@ mod tests {
     }
 
     #[test]
-    fn a_chosen_key_leaves_its_old_action_and_escape_stays_put() {
+    fn a_chosen_key_changes_places_and_escape_stays_put() {
         let mut keys = Keys::default();
-        assert!(keys.set(Act::Up, 1, Scancode::W));
-        assert!(keys.set(Act::Left, 0, Scancode::Up));
+        assert_eq!(keys.set(Act::Up, 1, Scancode::W), Ok(None));
+        let taken = |from, swapped| Ok(Some(Taken { from, swapped }));
+        assert_eq!(
+            keys.set(Act::Left, 0, Scancode::Up),
+            taken(Act::Up, true),
+            "Left had a key to give in exchange"
+        );
         assert_eq!(keys.action(Scancode::Up), Some(Act::Left));
-        assert_eq!(keys.get(Act::Up, 0), None);
+        assert_eq!(keys.get(Act::Up, 0), Some(Scancode::Left));
         assert_eq!(keys.action(Scancode::W), Some(Act::Up));
-        assert!(!keys.set(Act::Pause, 0, Scancode::P));
-        assert!(!keys.set(Act::Up, 0, Scancode::Escape));
-        assert!(!keys.set(Act::Up, 0, Scancode::LAlt));
-        assert!(!keys.set(Act::Up, 0, Scancode::F5));
+        // An empty slot has nothing to give.
+        assert_eq!(keys.set(Act::Down, 2, Scancode::W), taken(Act::Up, false));
+        assert_eq!(keys.get(Act::Up, 1), None);
+        // Within one action the two only change places.
+        assert_eq!(keys.set(Act::Down, 0, Scancode::W), Ok(None));
+        assert_eq!(keys.get(Act::Down, 2), Some(Scancode::Down));
+        for (act, code) in [
+            (Act::Pause, Scancode::P),
+            (Act::Up, Scancode::Escape),
+            (Act::Up, Scancode::LAlt),
+            (Act::Up, Scancode::F5),
+        ] {
+            assert_eq!(keys.set(act, 0, code), Err(Refused), "{code:?}");
+        }
         keys.clear(Act::Menu, 0);
         assert_eq!(keys.action(Scancode::F1), Some(Act::Menu));
-        assert!(keys.set(Act::Pause, 1, Scancode::P));
+        assert_eq!(keys.set(Act::Pause, 1, Scancode::P), Ok(None));
         assert_eq!(keys.action(Scancode::P), Some(Act::Pause));
+    }
+
+    #[test]
+    fn one_slot_goes_back_to_what_it_was_at_first() {
+        let mut keys = Keys::default();
+        assert!(keys.set(Act::Left, 0, Scancode::Up).is_ok());
+        assert!(keys.set(Act::Left, 1, Scancode::A).is_ok());
+        // Up comes back, and gives Left its arrow in exchange.
+        let back = keys.restore(Act::Up, 0);
+        let taken = Taken {
+            from: Act::Left,
+            swapped: true,
+        };
+        assert_eq!(back, Ok(Some(taken)));
+        assert_eq!(keys.restore(Act::Left, 1), Ok(None));
+        assert_eq!(keys, Keys::default());
+        assert_eq!(keys.restore(Act::Pause, 0), Err(Refused));
+        let mut buttons = Buttons::default();
+        buttons.clear(Act::Grab, 1);
+        assert_eq!(buttons.restore(Act::Grab, 1), Ok(None));
+        assert_eq!(buttons, Buttons::default());
+        assert_eq!(buttons.restore(Act::Menu, 0), Err(Refused));
     }
 
     #[test]
     fn choices_survive_the_preferences_file() {
         let mut keys = Keys::default();
-        keys.set(Act::Up, 1, Scancode::W);
+        keys.set(Act::Up, 1, Scancode::W).unwrap();
         keys.clear(Act::Grab, 0);
-        keys.set(Act::Grab, 1, Scancode::Kp0);
+        keys.set(Act::Grab, 1, Scancode::Kp0).unwrap();
+        keys.set(Act::Pause, 2, Scancode::P).unwrap();
         let mut buttons = Buttons::default();
-        buttons.set(Act::Time, 0, Pad::LeftTrigger);
+        buttons.set(Act::Time, 0, Pad::LeftTrigger).unwrap();
         buttons.clear(Act::Grab, 1);
         let mut prefs = Preferences::default();
         keys.write(&mut prefs);
         buttons.write(&mut prefs);
         let text = prefs.text();
         assert!(text.contains("key up = Up, W\n"), "{text}");
-        assert!(text.contains("key pause = \n"), "{text}");
+        assert!(text.contains("key pause = , P\n"), "{text}");
+        assert!(text.contains("key menu = \n"), "{text}");
         assert!(text.contains("button time = lefttrigger\n"), "{text}");
         let read = Preferences::parse(&text);
         assert_eq!(Keys::read(&read), keys);
@@ -649,13 +745,15 @@ mod tests {
         let old = "key grab = Left Shift, Keypad 7\nbutton up = a\n";
         let prefs = Preferences::parse(old);
         let keys = Keys::read(&prefs);
+        assert_eq!(keys.get(Act::Grab, 2), None, "it had two keys at most");
         assert_eq!(keys.action(Scancode::Kp7), Some(Act::Grab));
         assert_eq!(keys.get(Act::JumpLeft, 0), None);
         assert_eq!(keys.action(Scancode::Kp9), Some(Act::JumpRight));
         // A stays the Mac's Up until the player gives it the forward jump.
         let mut buttons = Buttons::read(&prefs);
         assert_eq!(buttons.action(Pad::Button(Button::South)), Some(Act::Up));
-        assert!(buttons.set(Act::JumpForward, 0, Pad::Button(Button::South)));
+        let south = Pad::Button(Button::South);
+        assert!(buttons.set(Act::JumpForward, 0, south).is_ok());
         assert_eq!(buttons.get(Act::Up, 0), None);
         let mut prefs = Preferences::default();
         buttons.write(&mut prefs);

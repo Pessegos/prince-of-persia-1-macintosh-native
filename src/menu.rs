@@ -2,8 +2,10 @@
 //! PoP2 port: the same rows, keys and neutral grey and gold, drawn at the
 //! game's own size in its own lettering.
 use crate::{
-    bindings::{self, ACTS, Act, Buttons, Keys, PAD_ACTS, Pad, Style},
+    bindings::{Buttons, Keys, Pad, Style},
+    controls::{self, Controls},
     gallery::{self, Gallery},
+    pad,
     saves::{self, SaveBrowser},
     ui::{self, Align, Answers, Canvas, Rect, Target},
     viewer::{self, Viewer},
@@ -32,10 +34,14 @@ pub struct Host {
     pub volumes: [u8; 3],
     pub keys: Keys,
     pub buttons: Buttons,
-    /// The controller last connected, for the Controller buttons page.
+    /// The controller last connected, for the Controls page.
     pub pad_name: Option<String>,
     /// Whose letters its buttons carry.
     pub pad_style: Style,
+    /// The player used a controller last, not the keyboard or the mouse.
+    pub by_pad: bool,
+    /// This computer gives the port no controllers.
+    pub no_pads: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -138,8 +144,6 @@ pub enum Page {
     Options,
     Sound,
     Controls,
-    Keys,
-    Buttons,
     About,
     Confirm,
     Hall,
@@ -175,9 +179,6 @@ enum Item {
     Music,
     Sounds,
     MenuSounds,
-    KeysPage,
-    ButtonsPage,
-    Controller,
     Map,
     Peaceful,
     God,
@@ -254,9 +255,6 @@ const ABOUT: Rect = Rect::centred(400, 184);
 const HALL: Rect = Rect::centred(432, 300);
 const HALL_TOP: i32 = HALL.top + 82;
 const HALL_ROW: i32 = 28;
-const BINDINGS: Rect = Rect::centred(560, 376);
-const SLOT_TOP: i32 = BINDINGS.top + 58;
-const SLOT_ROW: i32 = 20;
 
 fn dialog_buttons(rect: Rect) -> [Rect; 2] {
     let (top, bottom) = (rect.top + 120, rect.top + 150);
@@ -272,21 +270,6 @@ fn single_button(rect: Rect, top: i32) -> Rect {
     Rect::new(middle - 66, top, middle + 66, top + 30)
 }
 
-fn slot_rect(index: usize, slot: usize) -> Rect {
-    let left = BINDINGS.left + 250 + slot as i32 * 150;
-    let top = SLOT_TOP + index as i32 * SLOT_ROW;
-    Rect::new(left, top, left + 140, top + SLOT_ROW - 2)
-}
-
-fn binding_buttons() -> [Rect; 2] {
-    let (top, bottom) = (BINDINGS.bottom - 44, BINDINGS.bottom - 14);
-    let middle = (BINDINGS.left + BINDINGS.right) / 2;
-    [
-        Rect::new(BINDINGS.left + 40, top, middle - 10, bottom),
-        Rect::new(middle + 10, top, BINDINGS.right - 40, bottom),
-    ]
-}
-
 pub struct GameMenu {
     pub page: Page,
     focus: usize,
@@ -299,10 +282,7 @@ pub struct GameMenu {
     dropdown: Option<usize>,
     /// The volume the pointer holds.
     drag: Option<Slider>,
-    /// A key or button slot waiting for its new key.
-    pub listening: bool,
-    /// A line for the page, such as a key that cannot be chosen.
-    note: String,
+    pub controls: Controls,
     pub saves: Option<SaveBrowser>,
     pub gallery: Option<Gallery>,
     /// The screenshots page was opened from Options.
@@ -328,8 +308,7 @@ impl GameMenu {
             options_back_to_menu: false,
             dropdown: None,
             drag: None,
-            listening: false,
-            note: String::new(),
+            controls: Controls::default(),
             saves: None,
             gallery: None,
             shots_from_options: false,
@@ -347,8 +326,7 @@ impl GameMenu {
         self.focus = 0;
         self.dropdown = None;
         self.drag = None;
-        self.listening = false;
-        self.note.clear();
+        self.controls = Controls::default();
     }
 
     pub fn show_saves(&mut self, browser: SaveBrowser) {
@@ -387,6 +365,7 @@ impl GameMenu {
             Page::Saves => self.saves.as_ref().is_some_and(SaveBrowser::moving),
             Page::Shots => self.gallery.as_ref().is_some_and(Gallery::moving),
             Page::Cutscenes => self.viewer.as_ref().is_some_and(Viewer::moving),
+            Page::Controls => self.controls.moving(),
             _ => self.drag.is_some(),
         }
     }
@@ -430,19 +409,11 @@ impl GameMenu {
     fn back(&mut self) -> Option<Command> {
         self.dropdown = None;
         self.drag = None;
-        self.listening = false;
-        self.note.clear();
         match self.page {
             Page::Sound => {
                 self.page = Page::Options;
                 self.focus = 1;
                 self.back_to_menu = self.options_back_to_menu;
-                None
-            }
-            Page::Keys | Page::Buttons => {
-                let focus = if self.page == Page::Keys { 0 } else { 1 };
-                self.page = Page::Controls;
-                self.focus = focus;
                 None
             }
             Page::Menu => Some(Close),
@@ -484,14 +455,12 @@ impl GameMenu {
         self.viewer = None;
         self.dropdown = None;
         self.drag = None;
-        self.listening = false;
-        self.note.clear();
         self.focus = match self.page {
             Page::Saves if saving => 3,
             Page::Saves => 4,
             Page::Options | Page::Sound => 5,
             Page::Shots if from_options => 5,
-            Page::Controls | Page::Keys | Page::Buttons => 6,
+            Page::Controls => 6,
             Page::Hall => 7,
             Page::Cutscenes => 8,
             Page::About => 9,
@@ -559,12 +528,6 @@ impl GameMenu {
                 Row::new(Item::MenuSounds, "Menu sounds", "").checked(host.menu_sounds),
                 back("Back"),
             ],
-            Page::Controls => vec![
-                Row::new(Item::KeysPage, "Keyboard keys", ""),
-                Row::new(Item::ButtonsPage, "Controller buttons", ""),
-                Row::new(Item::Controller, "Use controller", "").checked(host.controller),
-                back(if self.back_to_menu { "Back" } else { "Close" }),
-            ],
             Page::Tools => {
                 let cheats = view.session.game.cheats();
                 vec![
@@ -591,9 +554,6 @@ impl GameMenu {
             Page::Menu => "Game Menu",
             Page::Options => "Options",
             Page::Sound => "Sound",
-            Page::Controls => "Controls",
-            Page::Keys => "Keyboard keys",
-            Page::Buttons => "Controller buttons",
             Page::Hall => "Hall of Fame",
             Page::Tools => "Developer Tools",
             _ => "",
@@ -603,7 +563,7 @@ impl GameMenu {
     fn list_page(&self) -> bool {
         matches!(
             self.page,
-            Page::Menu | Page::Options | Page::Sound | Page::Controls | Page::Tools
+            Page::Menu | Page::Options | Page::Sound | Page::Tools
         )
     }
 
@@ -757,17 +717,6 @@ impl GameMenu {
             Item::Music => Some(Music),
             Item::Sounds => Some(Sounds),
             Item::MenuSounds => Some(MenuSounds),
-            Item::KeysPage | Item::ButtonsPage => {
-                self.page = if item == Item::KeysPage {
-                    Page::Keys
-                } else {
-                    Page::Buttons
-                };
-                self.focus = 0;
-                self.note.clear();
-                None
-            }
-            Item::Controller => Some(Controller),
             Item::Map => Some(Map),
             Item::Peaceful => Some(Peaceful),
             Item::God => Some(God),
@@ -792,15 +741,6 @@ impl GameMenu {
             (level / unit + 1) * unit
         } else {
             ((level + unit - 1) / unit - 1) * unit
-        }
-    }
-
-    /// The slots of the page being remapped: an action and its two slots.
-    fn acts(&self) -> &'static [Act] {
-        if self.page == Page::Buttons {
-            &PAD_ACTS
-        } else {
-            &ACTS
         }
     }
 
@@ -836,8 +776,9 @@ impl GameMenu {
                 gallery::Reply::None => None,
             };
         }
-        if matches!(self.page, Page::Keys | Page::Buttons) {
-            return self.binding_key(key, host);
+        if self.page == Page::Controls {
+            let reply = self.controls.key(key, shift, host);
+            return self.controls_reply(reply);
         }
         let view = &View {
             session,
@@ -918,120 +859,47 @@ impl GameMenu {
         None
     }
 
-    /// The remap pages: the slots in rows of two, then Defaults and Back.
-    fn binding_key(&mut self, key: Keycode, host: &mut Host) -> Option<Command> {
-        let slots = self.acts().len() * 2;
-        if self.listening {
-            if key == Keycode::Escape {
-                self.listening = false;
-                self.note.clear();
-            }
-            return None;
+    fn controls_reply(&mut self, reply: controls::Reply) -> Option<Command> {
+        match reply {
+            controls::Reply::Back => self.back(),
+            controls::Reply::Command(command) => Some(command),
+            controls::Reply::None => None,
         }
-        match key {
-            Keycode::Escape => return self.back(),
-            Keycode::Return | Keycode::KpEnter | Keycode::Space => {
-                return self.choose_binding(host);
-            }
-            Keycode::Delete | Keycode::Backspace if self.focus < slots => {
-                let act = self.acts()[self.focus / 2];
-                if self.page == Page::Keys {
-                    host.keys.clear(act, self.focus % 2);
-                } else {
-                    host.buttons.clear(act, self.focus % 2);
-                }
-                return Some(Bindings);
-            }
-            Keycode::Left | Keycode::Right => {
-                let right = key == Keycode::Right;
-                self.focus = if self.focus < slots {
-                    self.focus / 2 * 2 + usize::from(right)
-                } else {
-                    slots + usize::from(right)
-                };
-            }
-            Keycode::Up => {
-                self.focus = match self.focus {
-                    f if f < 2 => slots + f,
-                    f if f >= slots => slots - 2 + (f - slots),
-                    f => f - 2,
-                };
-            }
-            Keycode::Down | Keycode::Tab => {
-                self.focus = match self.focus {
-                    f if f >= slots => f - slots,
-                    f if f + 2 >= slots => slots + f % 2,
-                    f => f + 2,
-                };
-            }
-            _ => (),
-        }
-        None
     }
 
-    fn choose_binding(&mut self, host: &mut Host) -> Option<Command> {
-        let slots = self.acts().len() * 2;
-        if self.focus == slots {
-            self.note.clear();
-            if self.page == Page::Keys {
-                host.keys = Keys::default();
-            } else {
-                host.buttons = Buttons::default();
-            }
-            return Some(Bindings);
-        }
-        if self.focus > slots {
-            return self.back();
-        }
-        let act = self.acts()[self.focus / 2];
-        let locked = if self.page == Page::Keys {
-            Keys::locked(act, self.focus % 2)
-        } else {
-            Buttons::locked(act, self.focus % 2)
-        };
-        if locked {
-            self.note = "This one always stays".into();
-        } else {
-            self.listening = true;
-            self.note.clear();
-        }
-        None
+    /// The Controls page, while it shows.
+    fn on_controls(&self) -> Option<&Controls> {
+        (self.page == Page::Controls).then_some(&self.controls)
     }
 
     /// The key pressed while a keyboard slot listens.
-    pub fn bind_key(&mut self, code: Scancode, host: &mut Host) -> bool {
-        if !self.listening || self.page != Page::Keys {
-            return false;
-        }
-        if code == Scancode::Escape {
-            self.listening = false;
-            return false;
-        }
-        let act = self.acts()[self.focus / 2];
-        self.listening = false;
-        if host.keys.set(act, self.focus % 2, code) {
-            self.note.clear();
-            true
-        } else {
-            self.note = format!("{} cannot be chosen", bindings::key_name(code));
-            false
-        }
+    pub fn bind_key(&mut self, code: Scancode, host: &mut Host) -> Option<Command> {
+        let reply = self.controls.bind_key(code, host);
+        self.controls_reply(reply)
     }
 
     /// The button pressed while a controller slot listens.
-    pub fn bind_pad(&mut self, pad: Pad, host: &mut Host) -> bool {
-        if !self.listening || self.page != Page::Buttons {
-            return false;
+    pub fn bind_pad(&mut self, pad: Pad, host: &mut Host) -> Option<Command> {
+        let reply = self.controls.bind_pad(pad, host);
+        self.controls_reply(reply)
+    }
+
+    /// The key a controller's button stands for on this page.
+    pub fn pad_key(&self, button: Button) -> Option<(Keycode, Scancode)> {
+        match self.on_controls() {
+            Some(page) => page.pad_key(button),
+            None => pad::menu_key(button),
         }
-        let act = self.acts()[self.focus / 2];
-        self.listening = false;
-        if host.buttons.set(act, self.focus % 2, pad) {
-            self.note.clear();
-            true
-        } else {
-            self.note = format!("{} cannot be chosen", pad.label(host.pad_style));
-            false
-        }
+    }
+
+    /// Whether the left stick is only shown here, not a direction.
+    pub fn tries_out(&self) -> bool {
+        self.on_controls().is_some_and(Controls::tries_out)
+    }
+
+    /// Whether the page draws what the player holds.
+    pub fn follows(&self) -> bool {
+        self.on_controls().is_some_and(Controls::follows)
     }
 
     /// A new save's name is being typed.
@@ -1065,11 +933,11 @@ impl GameMenu {
     }
 
     pub fn listening_keys(&self) -> bool {
-        self.listening && self.page == Page::Keys
+        self.on_controls().is_some_and(Controls::listening_keys)
     }
 
     pub fn listening_buttons(&self) -> bool {
-        self.listening && self.page == Page::Buttons
+        self.on_controls().is_some_and(Controls::listening_buttons)
     }
 
     /// Where the pointer is: the row, slot or button under it.
@@ -1082,17 +950,6 @@ impl GameMenu {
             Page::Hall => single_button(HALL, HALL.bottom - 44)
                 .contains(x, y)
                 .then_some(0),
-            Page::Keys | Page::Buttons => {
-                let count = self.acts().len();
-                (0..count * 2)
-                    .find(|&i| slot_rect(i / 2, i % 2).contains(x, y))
-                    .or_else(|| {
-                        binding_buttons()
-                            .iter()
-                            .position(|r| r.contains(x, y))
-                            .map(|i| count * 2 + i)
-                    })
-            }
             _ => {
                 let rows = self.rows(view).len();
                 if self.dropdown.is_some() {
@@ -1139,22 +996,9 @@ impl GameMenu {
                 gallery::Reply::None => None,
             };
         }
-        if self.listening {
-            return None;
-        }
-        if click && matches!(self.page, Page::Keys | Page::Buttons) {
-            let hit = {
-                let view = &View {
-                    session,
-                    host: &*host,
-                };
-                self.hit(view, x, y)
-            };
-            if let Some(index) = hit {
-                self.focus = index;
-                return self.choose_binding(host);
-            }
-            return None;
+        if self.page == Page::Controls {
+            let reply = self.controls.pointer(x, y, click, host);
+            return self.controls_reply(reply);
         }
         let view = &View {
             session,
@@ -1199,11 +1043,8 @@ impl GameMenu {
         self.activate(view)
     }
 
-    /// What the index of a row, slot, button or choice stands for.
+    /// What the index of a row, button or choice stands for.
     fn target(&self, view: &View<'_>, index: usize) -> Option<Target> {
-        if self.listening {
-            return None;
-        }
         let mut target = Target::new(0, index);
         if self.list_page() && index < CHOICE {
             let row = self.rows(view).into_iter().nth(index)?;
@@ -1217,10 +1058,11 @@ impl GameMenu {
         Some(target)
     }
 
-    /// Two layers a page: what it shows, and a question or a list over it.
+    /// Up to four layers a page: what it shows, and a question or a list
+    /// over it.
     fn on_page(&self, target: Option<Target>) -> Option<Target> {
         let target = target?;
-        let layer = 2 * self.page as usize + target.layer;
+        let layer = 4 * self.page as usize + target.layer;
         Some(Target { layer, ..target })
     }
 
@@ -1231,6 +1073,7 @@ impl GameMenu {
             Page::Saves => self.saves.as_ref()?.pointed(x, y),
             Page::Shots => self.gallery.as_ref()?.pointed(x, y),
             Page::Cutscenes => self.viewer.as_ref()?.pointed(x, y),
+            Page::Controls => self.controls.pointed(x, y),
             _ => self.target(view, self.hit(view, x, y)?),
         })
     }
@@ -1242,6 +1085,7 @@ impl GameMenu {
             Page::Saves => self.saves.as_ref()?.focused(),
             Page::Shots => self.gallery.as_ref()?.focused(),
             Page::Cutscenes => self.viewer.as_ref()?.focused(),
+            Page::Controls => self.controls.focused(),
             _ => self.target(view, self.dropdown.map_or(self.focus, |i| CHOICE + i)),
         })
     }
@@ -1286,11 +1130,19 @@ impl GameMenu {
 
     /// Whether the page does something with Ctrl and this key.
     pub fn takes_ctrl(&self, key: Keycode) -> bool {
-        self.page == Page::Saves && matches!(key, Keycode::Up | Keycode::Down)
+        match self.page {
+            Page::Saves => matches!(key, Keycode::Up | Keycode::Down),
+            Page::Controls => key == Keycode::Z && self.controls.takes_undo(),
+            _ => false,
+        }
     }
 
     /// Ctrl with a key `takes_ctrl` named.
-    pub fn ctrl(&mut self, key: Keycode) -> Option<Command> {
+    pub fn ctrl(&mut self, key: Keycode, host: &mut Host) -> Option<Command> {
+        if self.page == Page::Controls {
+            let reply = self.controls.undo(host);
+            return self.controls_reply(reply);
+        }
         let browser = self.saves.as_mut().filter(|_| self.page == Page::Saves)?;
         match browser.nudge(key == Keycode::Down) {
             saves::Reply::Command(command) => Some(command),
@@ -1328,7 +1180,10 @@ impl GameMenu {
             Page::Confirm => self.render_confirm(canvas, view),
             Page::About => self.render_about(canvas),
             Page::Hall => self.render_hall(canvas, view),
-            Page::Keys | Page::Buttons => self.render_bindings(canvas, view),
+            Page::Controls => {
+                let back = if self.back_to_menu { "Back" } else { "Close" };
+                self.controls.render(canvas, view.host, back);
+            }
             _ => self.render_list(canvas, view),
         }
     }
@@ -1479,10 +1334,7 @@ impl GameMenu {
             canvas.chevron(right, y, if selected { ui::ACCENT } else { ui::TEXT });
             return;
         }
-        if matches!(
-            row.item,
-            Item::SoundPage | Item::KeysPage | Item::ButtonsPage | Item::Map
-        ) {
+        if matches!(row.item, Item::SoundPage | Item::Map) {
             canvas.arrow(
                 right,
                 y + 1,
@@ -1760,155 +1612,6 @@ impl GameMenu {
         let label = if self.back_to_menu { "Back" } else { "Close" };
         canvas.button(single_button(HALL, HALL.bottom - 44), label, true);
     }
-
-    fn render_bindings(&self, canvas: &mut Canvas<'_>, view: &View<'_>) {
-        canvas.panel(BINDINGS);
-        let middle = (BINDINGS.left + BINDINGS.right) / 2;
-        canvas.heading(
-            self.title(),
-            middle,
-            BINDINGS.top + 12,
-            ui::ACCENT,
-            Align::Centre,
-        );
-        let header = BINDINGS.top + 38;
-        canvas.text(
-            "Action",
-            BINDINGS.left + 40,
-            header,
-            ui::MUTED,
-            Align::Left,
-            None,
-        );
-        let keys = self.page == Page::Keys;
-        for slot in 0..2 {
-            let (x, _) = slot_rect(0, slot).middle();
-            let text = if keys {
-                ["Key 1", "Key 2"]
-            } else {
-                ["Button 1", "Button 2"]
-            }[slot];
-            canvas.text(text, x, header, ui::MUTED, Align::Centre, None);
-        }
-        let host = view.host;
-        for (i, &act) in self.acts().iter().enumerate() {
-            let y = SLOT_TOP + i as i32 * SLOT_ROW + 5;
-            canvas.rectangle(
-                Rect::new(BINDINGS.left + 22, y, BINDINGS.left + 30, y + 8),
-                act.colour(),
-                ui::mix(act.colour(), ui::BLACK, 0.4),
-            );
-            canvas.text(
-                act.label(),
-                BINDINGS.left + 40,
-                y,
-                ui::TEXT,
-                Align::Left,
-                Some(200),
-            );
-            for slot in 0..2 {
-                let index = i * 2 + slot;
-                let rect = slot_rect(i, slot);
-                let (name, locked) = if keys {
-                    (
-                        host.keys.get(act, slot).map(bindings::key_name),
-                        Keys::locked(act, slot),
-                    )
-                } else {
-                    (
-                        host.buttons
-                            .get(act, slot)
-                            .map(|p| p.label(host.pad_style).to_string()),
-                        Buttons::locked(act, slot),
-                    )
-                };
-                let selected = self.focus == index;
-                let listening = selected && self.listening;
-                canvas.rectangle(
-                    rect,
-                    if listening {
-                        ui::LISTENING
-                    } else if selected {
-                        ui::SELECTED
-                    } else {
-                        ui::ROW
-                    },
-                    if selected {
-                        ui::ACCENT
-                    } else {
-                        ui::ROW_EDGE_SOFT
-                    },
-                );
-                let (cx, cy) = rect.middle();
-                let (text, colour) = if listening {
-                    (
-                        if keys {
-                            "Press a key"
-                        } else {
-                            "Press a button"
-                        }
-                        .to_string(),
-                        ui::ACCENT,
-                    )
-                } else {
-                    match name {
-                        Some(name) => (name, if locked { ui::MUTED } else { ui::TEXT }),
-                        None => ("-".into(), ui::MUTED),
-                    }
-                };
-                canvas.text_middle(&text, cx, cy, colour, rect.width() - 10);
-            }
-        }
-        let count = self.acts().len();
-        let hint_y = BINDINGS.bottom - 68;
-        let hint = if self.listening {
-            "Esc: cancel".to_string()
-        } else if !self.note.is_empty() {
-            self.note.clone()
-        } else {
-            "Enter: change   Delete: clear   Esc: back".to_string()
-        };
-        canvas.text(
-            &hint,
-            middle,
-            hint_y,
-            ui::MUTED,
-            Align::Centre,
-            Some(BINDINGS.width() - 40),
-        );
-        if !keys {
-            let name = match &host.pad_name {
-                Some(name) if host.controller => name.clone(),
-                Some(_) => "Controller switched off in Controls".into(),
-                None => "No controller connected".into(),
-            };
-            canvas.text(
-                &name,
-                middle,
-                hint_y - 20,
-                ui::MUTED,
-                Align::Centre,
-                Some(BINDINGS.width() - 40),
-            );
-            let [left, right] = [Button::LeftStick, Button::RightStick]
-                .map(|b| Pad::Button(b).label(host.pad_style));
-            canvas.text(
-                &format!("Hold {left} and {right} to restart the level"),
-                middle,
-                hint_y - 40,
-                ui::MUTED,
-                Align::Centre,
-                Some(BINDINGS.width() - 40),
-            );
-        }
-        for (i, (rect, label)) in binding_buttons()
-            .into_iter()
-            .zip(["Defaults", "Back"])
-            .enumerate()
-        {
-            canvas.button(rect, label, self.focus == count * 2 + i);
-        }
-    }
 }
 
 /// Both sticks held in: the bar that fills until the level starts again, in
@@ -2131,8 +1834,6 @@ mod tests {
             (Page::Options, 5),
             (Page::Sound, 5),
             (Page::Controls, 6),
-            (Page::Keys, 6),
-            (Page::Buttons, 6),
             (Page::Hall, 7),
             (Page::Cutscenes, 8),
         ] {
@@ -2149,29 +1850,33 @@ mod tests {
     }
 
     #[test]
-    fn remap_slots_move_in_rows_of_two_then_to_the_buttons() {
+    fn the_controls_page_goes_back_by_steps_and_opens_afresh() {
         let mut menu = GameMenu::new(Page::Menu);
-        menu.page = Page::Keys;
-        menu.focus = 0;
         let mut host = Host::default();
-        let defaults = ACTS.len() * 2;
-        menu.binding_key(Keycode::Right, &mut host);
-        assert_eq!(menu.focus, 1);
-        menu.binding_key(Keycode::Up, &mut host);
-        assert_eq!(menu.focus, defaults + 1);
-        menu.binding_key(Keycode::Left, &mut host);
-        assert_eq!(menu.focus, defaults);
-        menu.binding_key(Keycode::Down, &mut host);
-        assert_eq!(menu.focus, 0);
-        menu.binding_key(Keycode::Return, &mut host);
-        assert!(menu.listening_keys());
-        assert!(menu.bind_key(Scancode::A, &mut host));
-        assert_eq!(host.keys.action(Scancode::A), Some(Act::Left));
-        assert!(!menu.listening);
-        assert_eq!(menu.binding_key(Keycode::Delete, &mut host), Some(Bindings));
-        assert_eq!(host.keys.action(Scancode::A), None);
-        menu.focus = defaults;
-        assert_eq!(menu.binding_key(Keycode::Return, &mut host), Some(Bindings));
+        menu.show(Page::Controls);
+        assert!(menu.follows() && !menu.takes_ctrl(Keycode::Z));
+        let mut press = |menu: &mut GameMenu, key| {
+            let reply = menu.controls.key(key, false, &mut host);
+            menu.controls_reply(reply)
+        };
+        for key in [Keycode::Down, Keycode::Return] {
+            assert_eq!(press(&mut menu, key), None);
+        }
+        assert!(!menu.follows() && menu.takes_ctrl(Keycode::Z));
+        press(&mut menu, Keycode::Return);
+        assert!(menu.listening_keys() && !menu.takes_ctrl(Keycode::Z));
+        assert_eq!(menu.bind_key(Scancode::A, &mut host), Some(Bindings));
+        assert_eq!(menu.ctrl(Keycode::Z, &mut host), Some(Bindings));
         assert_eq!(host.keys, Keys::default());
+        let mut press = |menu: &mut GameMenu, key| {
+            let reply = menu.controls.key(key, false, &mut host);
+            menu.controls_reply(reply)
+        };
+        press(&mut menu, Keycode::Escape);
+        assert!(menu.follows() && menu.page == Page::Controls);
+        press(&mut menu, Keycode::Escape);
+        assert_eq!((menu.page, menu.focus), (Page::Menu, 6));
+        menu.show(Page::Controls);
+        assert!(menu.follows());
     }
 }

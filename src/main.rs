@@ -7,11 +7,15 @@
 #[cfg(feature = "desktop")]
 mod bindings;
 #[cfg(feature = "desktop")]
+mod controls;
+#[cfg(feature = "desktop")]
 mod desktop;
 #[cfg(feature = "desktop")]
 mod devmap;
 #[cfg(feature = "desktop")]
 mod dialogs;
+#[cfg(feature = "desktop")]
+mod drawn;
 #[cfg(feature = "desktop")]
 mod gallery;
 #[cfg(feature = "desktop")]

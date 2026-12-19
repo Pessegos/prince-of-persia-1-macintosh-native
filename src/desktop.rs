@@ -31,6 +31,7 @@ use std::{
 
 use crate::{
     bindings::{Act, Buttons, Keys, Pad},
+    controls::Held,
     devmap::{self, DevMap},
     dialogs::{Files, Outcome, TITLE, choose, choose_folder, report},
     gallery::Gallery,
@@ -371,11 +372,13 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
         host.fullscreen = true;
     }
     let mouse = sdl.mouse();
+    let keyboard = sdl.keyboard();
     let events = sdl.event()?;
     let mut pads = match sdl.gamepad() {
         Ok(subsystem) => Some(Pads::new(subsystem)),
         Err(e) => {
             log(dir, &format!("Controllers unavailable: {e}"));
+            host.no_pads = true;
             None
         }
     };
@@ -664,6 +667,8 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     let mut spent_keys: Vec<Scancode> = Vec::new();
     let mut spent_pads: Vec<Pad> = Vec::new();
     let mut repeat = pad::Repeat::default();
+    // The key a slot of the Controls page took, until it is let go.
+    let mut chosen_key: Option<Scancode> = None;
     // Both sticks held in start the level again, as a bar shows.
     let mut restart = pad::RestartHold::default();
     let mut restart_bar = None;
@@ -719,6 +724,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     win_event: WindowEvent::FocusGained,
                     ..
                 } => {
+                    chosen_key = None;
                     for held in pads.as_ref().map(Pads::pressed).unwrap_or_default() {
                         pad::spend(&mut spent_pads, held);
                     }
@@ -921,11 +927,16 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     // The left stick moves through the menus too, as the
                     // D-pad does, and then stays out of the game until let go.
                     let aimed = pads.aim(axis, value);
+                    let shown = menu.as_ref().is_some_and(GameMenu::tries_out);
                     let steering = typing || menu.is_some() || map.is_some() || session.prompt();
                     let pad = match (pads.trigger(axis, value), aimed) {
                         (Some(trigger), _) => trigger,
                         (None, Some(button)) if steering => {
                             pad::spend(&mut spent_pads, Pad::Button(button));
+                            // Beside the drawn controller it only leans there.
+                            if shown {
+                                continue;
+                            }
                             Pad::Button(button)
                         }
                         // Like the D-pad, the stick ends a pause.
@@ -1005,6 +1016,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     pointer.moved();
                     let (x, y) = logical_point(canvas.window().size(), x, y, place.0);
                     let click = matches!(event, Event::MouseButtonDown { .. });
+                    host.by_pad &= !click;
                     if let Some(open) = &mut menu {
                         // A wide page starts some way into the window.
                         let (x, y) = (i32::from(x) - place.1, y.into());
@@ -1027,17 +1039,23 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     scancode,
                     keymod,
                     repeat,
+                    which,
                     ..
                 } => {
+                    host.by_pad = which == PAD_KEYBOARD;
+                    // A key just chosen does nothing more until let go.
+                    if repeat && scancode.is_some() && scancode == chosen_key {
+                        continue;
+                    }
+                    chosen_key = None;
                     let alt = alt(keymod);
                     let shift = keymod.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD);
                     if let Some(open) = menu.as_mut().filter(|open| open.listening_keys()) {
                         // The Controls page takes the next key, whatever it is.
                         match scancode {
                             Some(code) if !repeat => {
-                                if open.bind_key(code, &mut host) {
-                                    action = Some(Command::Bindings);
-                                }
+                                action = open.bind_key(code, &mut host);
+                                chosen_key = Some(code);
                             }
                             _ => continue,
                         }
@@ -1138,7 +1156,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                             let before = open.focused(&session, &host);
                             let ctrl = keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD);
                             action = if ctrl && open.takes_ctrl(key) {
-                                open.ctrl(key)
+                                open.ctrl(key, &mut host)
                             } else {
                                 open.key(key, shift, &session, &mut host)
                             };
@@ -1157,6 +1175,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             }
             if let Some(press) = press {
                 pointer.hide();
+                host.by_pad |= matches!(press, Press::Pad(_));
                 if typing {
                     // The name dialog takes the D-pad as letters. The first
                     // button offers the name written last time.
@@ -1194,11 +1213,12 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     repeat.start(button, Instant::now());
                     action = open.pad_name(button);
                 } else if let (true, Some(open), Press::Pad(pad)) = (listening, &mut menu, press) {
-                    if open.bind_pad(pad, &mut host) {
-                        action = Some(Command::Bindings);
+                    action = open.bind_pad(pad, &mut host);
+                } else if let Some(open) = menu.as_mut().filter(|open| open.listening_keys()) {
+                    // A slot for a key: a controller can only give up on it.
+                    if matches!(press, Press::Pad(Pad::Button(Button::East | Button::Start))) {
+                        action = open.bind_key(Scancode::Escape, &mut host);
                     }
-                } else if menu.as_ref().is_some_and(GameMenu::listening_keys) {
-                    continue;
                 } else if let Press::Pad(pad) = press
                     && (menu.is_some() || session.prompt() || map.is_some())
                 {
@@ -1207,11 +1227,14 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     let key = match pad {
                         Pad::Button(button) => {
                             repeat.start(button, Instant::now());
-                            pad::menu_key(button)
+                            pad_key(menu.as_ref(), button)
                         }
                         _ => None,
-                    }
-                    .or((act == Some(Act::Menu)).then_some((Keycode::F1, Scancode::F1)));
+                    };
+                    // Beside the drawn controller the menu's button only lights.
+                    let leaves =
+                        act == Some(Act::Menu) && !menu.as_ref().is_some_and(GameMenu::tries_out);
+                    let key = key.or(leaves.then_some((Keycode::F1, Scancode::F1)));
                     if let Some(key) = key {
                         push_key(&events, canvas.window().id(), key)?;
                     }
@@ -1709,6 +1732,16 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             if open.opens_chapter() {
                 chimes.play(Note::Reveal, &prefs);
             }
+            // The drawn keyboard and controller light what is held.
+            if open.follows() {
+                let pads = pads.as_ref().filter(|_| host.controller);
+                let held = if focus {
+                    held_now(&pump, keyboard.mod_state(), pads)
+                } else {
+                    Held::default()
+                };
+                dirty |= open.controls.follow(held, &host);
+            }
         }
         // A direction held on a controller moves through a menu again and
         // again, as a held key does.
@@ -1726,7 +1759,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                             open.pad_name(button);
                             dirty = true;
                         }
-                    } else if let Some(key) = pad::menu_key(button) {
+                    } else if let Some(key) = pad_key(menu.as_ref(), button) {
                         push_key(&events, canvas.window().id(), key)?;
                     }
                 }
@@ -1976,6 +2009,25 @@ fn saved(path: &Path) -> Notice {
     Notice::new(format!("Saved {name}"))
 }
 
+/// The key a button stands for in the menu that is open, or in the map and
+/// the game's own dialogs.
+fn pad_key(menu: Option<&GameMenu>, button: Button) -> Option<(Keycode, Scancode)> {
+    menu.map_or_else(|| pad::menu_key(button), |open| open.pad_key(button))
+}
+
+/// Everything the player holds down, for the Controls page.
+fn held_now(pump: &sdl3::EventPump, locks: Mod, pads: Option<&Pads>) -> Held {
+    Held {
+        keys: pump.keyboard_state().pressed_scancodes().collect(),
+        locks: [Mod::NUMMOD, Mod::CAPSMOD, Mod::SCROLLMOD].map(|lock| locks.contains(lock)),
+        pad: pads.map(Pads::state).unwrap_or_default(),
+    }
+}
+
+/// The keyboard that a controller's buttons seem to be typed on, which no
+/// real one is.
+const PAD_KEYBOARD: u32 = u32::MAX;
+
 /// Hand a key to the menus as if it were typed, for a controller button.
 fn push_key(
     events: &sdl3::EventSubsystem,
@@ -1989,7 +2041,7 @@ fn push_key(
         scancode: Some(scancode),
         keymod: Mod::NOMOD,
         repeat: false,
-        which: 0,
+        which: PAD_KEYBOARD,
         raw: 0,
     })
 }
@@ -2276,14 +2328,14 @@ mod tests {
         // arrow it replaced only resumes, Grab on a letter waits and Shift,
         // left free, is still no ordinary key.
         let mut keys = Keys::default();
-        assert!(keys.set(Act::Left, 0, A));
-        assert!(keys.set(Act::Grab, 0, G));
+        assert!(keys.set(Act::Left, 0, A).is_ok());
+        assert!(keys.set(Act::Grab, 0, G).is_ok());
         assert_eq!(resume(A, Mod::NOMOD, &keys), Some(true));
         assert_eq!(resume(Left, Mod::NOMOD, &keys), Some(false));
         assert_eq!(resume(G, Mod::NOMOD, &keys), None);
         assert_eq!(resume(LShift, Mod::NOMOD, &keys), None);
         // The forward jump only resumes, as it may face an edge.
-        assert!(keys.set(Act::JumpForward, 0, J));
+        assert!(keys.set(Act::JumpForward, 0, J).is_ok());
         assert_eq!(resume(J, Mod::NOMOD, &keys), Some(false));
         // The D-pad, the stick (as its direction) and A or B go on; grab,
         // strike and buttons of no action wait.
@@ -2304,8 +2356,12 @@ mod tests {
         }
         assert_eq!(pad(Pad::RightTrigger), None);
         let mut buttons = Buttons::default();
-        assert!(buttons.set(Act::JumpForward, 0, Pad::Button(Button::South)));
-        assert!(buttons.set(Act::JumpLeft, 0, Pad::LeftTrigger));
+        assert!(
+            buttons
+                .set(Act::JumpForward, 0, Pad::Button(Button::South))
+                .is_ok()
+        );
+        assert!(buttons.set(Act::JumpLeft, 0, Pad::LeftTrigger).is_ok());
         let pad = |pad| resumes(Press::Pad(pad), &keys, &buttons);
         assert_eq!(pad(Pad::Button(Button::South)), Some(false));
         assert_eq!(pad(Pad::LeftTrigger), Some(true));
@@ -2339,7 +2395,7 @@ mod tests {
         assert_eq!(keys.jump, Some(Jump::Right));
         // Their keys can change like any other, and then they jump no more.
         let mut bound = bound;
-        assert!(bound.set(Act::JumpLeft, 0, Scancode::U));
+        assert!(bound.set(Act::JumpLeft, 0, Scancode::U).is_ok());
         let mut keys = Input::default();
         latch(&mut keys, Scancode::Kp7, &bound);
         assert_eq!(keys, Input::default());
@@ -2402,8 +2458,8 @@ mod tests {
     #[test]
     fn chosen_keys_move_and_the_keys_they_replace_stop() {
         let mut bound = Keys::default();
-        assert!(bound.set(Act::Left, 0, Scancode::A));
-        assert!(bound.set(Act::Up, 1, Scancode::Kp4));
+        assert!(bound.set(Act::Left, 0, Scancode::A).is_ok());
+        assert!(bound.set(Act::Up, 1, Scancode::Kp4).is_ok());
         let mut keys = Input::default();
         latch(&mut keys, Scancode::Left, &bound);
         assert_eq!(keys, Input::default());

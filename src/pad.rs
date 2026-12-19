@@ -2,7 +2,7 @@
 //! stand for the game's keys, so nothing behaves differently from the
 //! keyboard. In the menus the bottom face button chooses and the right one
 //! goes back, as on a console.
-use crate::bindings::{Buttons, PAD_ACTS, Pad, Style};
+use crate::bindings::{BUTTON_SLOTS, Buttons, PAD_ACTS, Pad, Style};
 use pop1mac::control::Input;
 use sdl3::{
     GamepadSubsystem,
@@ -242,6 +242,15 @@ pub fn spend<T: PartialEq>(spent: &mut Vec<T>, input: T) {
     }
 }
 
+/// The controllers as they are held now, for the drawn one to follow: their
+/// buttons, and each stick and trigger pushed furthest, from -1 to 1.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Held {
+    pub buttons: Vec<Button>,
+    pub sticks: [(f32, f32); 2],
+    pub triggers: [f32; 2],
+}
+
 pub struct Pads {
     subsystem: GamepadSubsystem,
     open: Vec<Gamepad>,
@@ -360,6 +369,31 @@ impl Pads {
         was_used
     }
 
+    /// Everything held now, on any controller.
+    pub fn state(&self) -> Held {
+        let buttons = Pad::every().filter_map(|pad| match pad {
+            Pad::Button(button) => Some(button),
+            _ => None,
+        });
+        let axis = |axis| {
+            let values = self.open.iter().map(|pad| pad.axis(axis));
+            let strongest = values.max_by_key(|value| value.unsigned_abs());
+            (f32::from(strongest.unwrap_or(0)) / f32::from(i16::MAX)).max(-1.0)
+        };
+        Held {
+            buttons: buttons
+                .chain(D_PAD)
+                .chain([Button::Guide])
+                .filter(|&button| self.open.iter().any(|pad| pad.button(button)))
+                .collect(),
+            sticks: [
+                (axis(Axis::LeftX), axis(Axis::LeftY)),
+                (axis(Axis::RightX), axis(Axis::RightY)),
+            ],
+            triggers: [axis(Axis::TriggerLeft), axis(Axis::TriggerRight)],
+        }
+    }
+
     /// Every button and trigger held down now, on any controller, with
     /// the stick as the D-pad.
     pub fn pressed(&self) -> Vec<Pad> {
@@ -404,7 +438,7 @@ impl Pads {
         input.up |= pressed(Pad::Button(Button::DPadUp));
         input.down |= pressed(Pad::Button(Button::DPadDown));
         for act in PAD_ACTS {
-            if (0..2).any(|slot| buttons.get(act, slot).is_some_and(pressed)) {
+            if (0..BUTTON_SLOTS).any(|slot| buttons.get(act, slot).is_some_and(pressed)) {
                 act.hold(&mut input);
             }
         }
@@ -451,7 +485,8 @@ mod tests {
         latch(Pad::Button(Button::West), &buttons, &mut input);
         assert!(input.draw);
         let mut buttons = buttons;
-        assert!(buttons.set(Act::JumpForward, 0, Pad::Button(Button::South)));
+        let south = Pad::Button(Button::South);
+        assert!(buttons.set(Act::JumpForward, 0, south).is_ok());
         let mut input = Input::default();
         latch(Pad::Button(Button::South), &buttons, &mut input);
         assert!(input.jump == Some(Jump::Forward) && !input.up);
