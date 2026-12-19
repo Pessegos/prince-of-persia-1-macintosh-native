@@ -318,6 +318,11 @@ impl Viewer {
         changed
     }
 
+    /// Whether a chapter is opening.
+    pub fn moving(&self) -> bool {
+        self.reveal.is_some()
+    }
+
     /// The frame a card's reveal has reached: negative while it waits.
     fn frame_of(reveal: &Reveal, order: usize, now: Instant) -> i32 {
         let elapsed =

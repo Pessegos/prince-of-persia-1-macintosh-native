@@ -20,6 +20,8 @@ pub struct Overlay {
     pub layer: Layer,
     /// How much of its light is left under the veils drawn over it, of 255.
     pub light: u8,
+    /// The only part of the picture it may reach, if not all of it.
+    pub clip: Option<Rect>,
 }
 
 #[derive(Clone)]
@@ -40,6 +42,7 @@ impl Overlay {
             rect,
             layer,
             light: 255,
+            clip: None,
         }
     }
 
@@ -185,8 +188,10 @@ pub fn compose(page: &[u8], width: usize, overlays: &[Overlay], scale: usize) ->
             (rect.right - rect.left + 1).max(1) * size,
             (rect.bottom - rect.top + 1).max(1) * size,
         );
+        let clip = overlay.clip;
+        let within = |x: i32, y: i32| clip.is_none_or(|clip| clip.contains(x / size, y / size));
         let mut put = |x: i32, y: i32, colour: Rgb, alpha: u8| {
-            if let Some(at) = at(x, y) {
+            if let Some(at) = at(x, y).filter(|_| within(x, y)) {
                 for (was, new) in out[at..at + 3].iter_mut().zip(overlay.lit(colour)) {
                     let (a, b) = (u32::from(*was), u32::from(new));
                     let alpha = u32::from(alpha);

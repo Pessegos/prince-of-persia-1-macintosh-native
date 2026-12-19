@@ -1,9 +1,10 @@
 //! The F2 page: the screenshots in their folder, as the PoP2 port shows
 //! them, with the size and the menus that F8 captures.
 use crate::{
-    host,
     menu::Command,
+    pictures::{Key, Reader, Wanted, fitted},
     saves,
+    scroll::Scroll,
     ui::{self, Align, Answers, Canvas, Cut, Photo, Rect, Target},
 };
 use pop1mac::screen::{HEIGHT, WIDTH};
@@ -11,7 +12,7 @@ use sdl3::keyboard::Keycode;
 use std::{
     cell::Cell,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub struct Shot {
@@ -20,10 +21,31 @@ pub struct Shot {
     date: String,
     bytes: u64,
     modified: SystemTime,
-    /// The picture, read while it is on the page.
-    photo: Option<Photo>,
+    /// The picture, read while it is on the page or near it: its size, a
+    /// copy no taller than the game's own picture and, while it is the
+    /// chosen one, the whole of it if it is larger.
+    size: Option<(usize, usize)>,
+    small: Option<Photo>,
+    full: Option<Photo>,
     /// The picture could not be read.
     broken: bool,
+}
+
+impl Shot {
+    fn key(&self) -> Key {
+        Key {
+            path: self.path.clone(),
+            modified: self.modified,
+            bytes: self.bytes,
+        }
+    }
+
+    /// The whole picture, once it is read.
+    fn whole(&self) -> Option<&Photo> {
+        let small = self.small.as_ref();
+        let same = small.filter(|p| self.size == Some((p.width, p.height)));
+        self.full.as_ref().or(same)
+    }
 }
 
 /// Every PNG in the folder, the newest first.
@@ -50,7 +72,9 @@ pub fn list(folder: &Path) -> Vec<Shot> {
                 date: short_date(&saves::date(modified)),
                 bytes: meta.len(),
                 modified,
-                photo: None,
+                size: None,
+                small: None,
+                full: None,
                 broken: false,
             })
         })
@@ -119,6 +143,8 @@ enum Hit {
     /// An answer of the open question.
     Answer(usize),
     Picture(usize),
+    /// The bar beside the pictures.
+    Bar,
     Control(Focus),
 }
 
@@ -167,12 +193,22 @@ const THIRD_COLUMN_FROM: i32 = ui::WIDE_SPREAD;
 const PREVIEW: Rect = Rect::new(258, GRID_TOP, 603, GRID_TOP + 216);
 const DIALOG: Rect = Rect::centred(400, 166);
 
+/// The room inside a frame.
+fn inside(frame: Rect) -> Rect {
+    Rect::new(
+        frame.left + 1,
+        frame.top + 1,
+        frame.right - 1,
+        frame.bottom - 1,
+    )
+}
+
 pub struct Gallery {
     folder: PathBuf,
     shots: Vec<Shot>,
     selected: usize,
-    /// The first row shown.
-    scroll: usize,
+    scroll: Scroll,
+    reader: Reader,
     focus: Focus,
     /// F8 saves pictures this many times the game's size.
     pub scale: usize,
@@ -195,7 +231,8 @@ impl Gallery {
             shots: list(&folder),
             folder,
             selected: 0,
-            scroll: 0,
+            scroll: Scroll::default(),
+            reader: Reader::new(),
             focus: Focus::Grid,
             scale: scale.clamp(1, 4),
             with_menus,
@@ -211,6 +248,7 @@ impl Gallery {
             gallery.focus = Focus::Button(BUTTONS.len() - 1);
         }
         gallery.settle();
+        gallery.scroll.settle();
         gallery
     }
 
@@ -219,10 +257,18 @@ impl Gallery {
         if let Some(folder) = folder {
             self.folder = folder;
             self.selected = 0;
-            self.scroll = 0;
+            self.scroll = Scroll::default();
         }
         let previous = self.shot().map(|s| s.path.clone());
-        self.shots = list(&self.folder);
+        let before = std::mem::replace(&mut self.shots, list(&self.folder));
+        // A picture already read stays on the page.
+        for old in before.into_iter().filter(|old| old.size.is_some()) {
+            let key = old.key();
+            if let Some(shot) = self.shots.iter_mut().find(|shot| shot.key() == key) {
+                let (name, date) = (shot.name.clone(), shot.date.clone());
+                *shot = Shot { name, date, ..old };
+            }
+        }
         self.selected = select
             .and_then(|name| self.shots.iter().position(|s| s.name == name))
             .or_else(|| previous.and_then(|path| self.shots.iter().position(|s| s.path == path)))
@@ -288,42 +334,128 @@ impl Gallery {
         DIALOG.moved(self.spread.get() / 2)
     }
 
-    /// Keep the chosen picture in sight and read the pictures on the page.
+    /// Bring the chosen picture into sight and read the pictures there.
     fn settle(&mut self) {
-        let row = self.selected / self.columns();
-        if row < self.scroll {
-            self.scroll = row;
-        } else if row >= self.scroll + ROWS {
-            self.scroll = row + 1 - ROWS;
-        }
-        self.scroll = self.scroll.min(self.rows().saturating_sub(ROWS));
+        let length = self.rows() as i32 * ROW_HEIGHT;
+        self.scroll.measure(length, ROWS as i32 * ROW_HEIGHT);
+        let top = (self.selected / self.columns()) as i32 * ROW_HEIGHT;
+        self.scroll.reveal(top, top + ROW_HEIGHT);
         self.read_shown();
     }
 
-    /// Read the pictures shown and let the others go.
+    /// Move the page on to `now` and show the pictures read since. True
+    /// when it needs drawing.
+    pub fn animate(&mut self, now: Instant) -> bool {
+        let moved = self.scroll.animate(now);
+        if moved {
+            self.read_shown();
+        }
+        let mut read = false;
+        while let Some((key, picture)) = self.reader.next() {
+            read |= self.take(&key, picture);
+        }
+        moved || read
+    }
+
+    /// Whether the page is on its way somewhere.
+    pub fn moving(&self) -> bool {
+        self.scroll.target() != self.scroll.offset() || self.scroll.held()
+    }
+
+    /// Keep a picture just read, if its file is still listed.
+    fn take(&mut self, key: &Key, picture: Option<crate::pictures::Picture>) -> bool {
+        let Some(index) = self.shots.iter().position(|shot| shot.key() == *key) else {
+            return false;
+        };
+        let chosen = index == self.selected;
+        let shot = &mut self.shots[index];
+        let Some(picture) = picture else {
+            shot.broken = true;
+            return true;
+        };
+        shot.size = Some((picture.width, picture.height));
+        shot.small = Some(picture.small);
+        shot.full = picture.full.filter(|_| chosen).or(shot.full.take());
+        true
+    }
+
+    /// Wait for every picture asked for.
+    #[cfg(test)]
+    fn read_all(&mut self) {
+        while let Some((key, picture)) = self.reader.wait() {
+            self.take(&key, picture);
+        }
+    }
+
+    /// Ask for the pictures on the page, where it is and where it is going,
+    /// then for a page more on either side, and let the far ones go.
     fn read_shown(&mut self) {
         let columns = self.columns();
-        let first = self.scroll * columns;
-        let shown = first..first + ROWS * columns;
-        let selected = self.selected;
-        for (i, shot) in self.shots.iter_mut().enumerate() {
-            if shown.contains(&i) || i == selected {
-                if shot.photo.is_none() && !shot.broken {
-                    match host::load_png(&shot.path) {
-                        Some((w, h, rgb)) => shot.photo = Some(Photo::new(w, h, rgb)),
-                        None => shot.broken = true,
-                    }
-                }
-            } else {
-                shot.photo = None;
+        let near = |place: i32, more: usize| {
+            let first = (place / ROW_HEIGHT) as usize;
+            let rows = first.saturating_sub(more)..first + ROWS + 1 + more;
+            rows.start * columns..rows.end * columns
+        };
+        let (to, from) = (self.scroll.target(), self.scroll.offset());
+        let ranges = [near(to, 0), near(from, 0), near(to, ROWS), near(from, ROWS)];
+        let preview = inside(self.preview());
+        let room = |rect: Rect| (rect.right - rect.left + 1, rect.bottom - rect.top + 1);
+        let mut wanted = Vec::new();
+        let chosen = std::iter::once(self.selected);
+        for i in chosen.chain(ranges.iter().cloned().flatten()) {
+            let Some(shot) = self.shots.get(i).filter(|shot| !shot.broken) else {
+                continue;
+            };
+            let large = i == self.selected && shot.whole().is_none();
+            if (large || shot.small.is_none()) && !wanted.iter().any(|(n, _)| *n == i) {
+                let one = Wanted {
+                    key: shot.key(),
+                    cell: (THUMB.0, THUMB.1),
+                    large: large.then(|| room(preview)),
+                };
+                wanted.push((i, one));
             }
+        }
+        for (i, shot) in self.shots.iter_mut().enumerate() {
+            if i != self.selected {
+                shot.full = None;
+                if !ranges.iter().any(|range| range.contains(&i)) {
+                    shot.small = None;
+                }
+            }
+        }
+        self.reader
+            .want(wanted.into_iter().map(|(_, one)| one).collect());
+    }
+
+    /// Glide `notches` of the wheel up, a row each.
+    pub fn wheel(&mut self, notches: f32) {
+        if !self.confirm {
+            self.scroll.by(-notches * ROW_HEIGHT as f32);
+            self.read_shown();
         }
     }
 
-    pub fn wheel(&mut self, steps: i32) {
-        let most = self.rows().saturating_sub(ROWS) as i32;
-        self.scroll = (self.scroll as i32 - steps).clamp(0, most) as usize;
-        self.read_shown();
+    /// The left button came up.
+    pub fn release(&mut self) {
+        self.scroll.let_go();
+    }
+
+    /// The pointer holds the bar.
+    pub fn holding(&self) -> bool {
+        self.scroll.held()
+    }
+
+    /// The part of the page the pictures pass through, and the bar's track.
+    fn grid(&self) -> Rect {
+        let right = GRID_LEFT + self.grid_width() - 1;
+        let bottom = GRID_TOP + ROWS as i32 * ROW_HEIGHT - 1;
+        Rect::new(GRID_LEFT, GRID_TOP, right, bottom)
+    }
+
+    fn track(&self) -> Rect {
+        let left = GRID_LEFT + self.grid_width();
+        Rect::new(left, GRID_TOP, left + 2, self.grid().bottom - 14)
     }
 
     fn enabled(&self, button: Button) -> bool {
@@ -504,14 +636,14 @@ impl Gallery {
         }
     }
 
+    /// Where a picture is, if any of it or of its date is in sight.
     fn cell(&self, index: usize) -> Option<Rect> {
         let columns = self.columns();
-        let row = (index / columns)
-            .checked_sub(self.scroll)
-            .filter(|&r| r < ROWS)?;
         let left = GRID_LEFT + (index % columns) as i32 * CELL;
-        let top = GRID_TOP + row as i32 * ROW_HEIGHT;
-        Some(Rect::new(left, top, left + THUMB.0 + 1, top + THUMB.1 + 1))
+        let top = GRID_TOP + (index / columns) as i32 * ROW_HEIGHT - self.scroll.offset();
+        let rect = Rect::new(left, top, left + THUMB.0 + 1, top + THUMB.1 + 1);
+        let whole = Rect::new(left, top, rect.right, top + ROW_HEIGHT - 1);
+        whole.meets(self.grid()).then_some(rect)
     }
 
     fn dialog_buttons(&self) -> [Rect; 2] {
@@ -537,10 +669,12 @@ impl Gallery {
             Focus::Menus
         } else if within(&REFRESH.moved(spread)) {
             Focus::Refresh
-        } else if let Some(i) = (self.scroll * self.columns()..self.shots.len())
-            .find(|&i| self.cell(i).as_ref().is_some_and(within))
-        {
-            return Some(Hit::Picture(i));
+        } else if self.scroll.near(self.track(), x, y) {
+            return Some(Hit::Bar);
+        } else if within(&self.grid()) {
+            let picture =
+                (0..self.shots.len()).find(|&i| self.cell(i).as_ref().is_some_and(within));
+            return picture.map(Hit::Picture);
         } else {
             Focus::Button(self.button_rects().iter().position(within)?)
         };
@@ -563,7 +697,7 @@ impl Gallery {
             Hit::Control(Focus::Refresh) => SIZES.len() + 1,
             Hit::Control(Focus::Button(i)) if !self.enabled(BUTTONS[i]) => return None,
             Hit::Control(Focus::Button(i)) => 10 + i,
-            Hit::Control(Focus::Grid) => return None,
+            Hit::Bar | Hit::Control(Focus::Grid) => return None,
         };
         Some(Target::new(0, item))
     }
@@ -582,6 +716,11 @@ impl Gallery {
     }
 
     pub fn pointer(&mut self, x: i32, y: i32, click: bool) -> Reply {
+        if self.scroll.held() && !click {
+            self.scroll.drag(self.track(), y);
+            self.read_shown();
+            return Reply::None;
+        }
         let hit = self.hit(x, y);
         // The pointer lights the answers and the buttons as it passes.
         match hit {
@@ -597,6 +736,10 @@ impl Gallery {
                 self.left(before);
                 self.focus = Focus::Grid;
                 self.settle();
+            }
+            Some(Hit::Bar) => {
+                self.scroll.grab(self.track(), y);
+                self.read_shown();
             }
             Some(Hit::Control(focus)) => {
                 self.focus = focus;
@@ -618,7 +761,6 @@ impl Gallery {
         self.spread.set(spread);
         let (refresh, menus, preview) =
             (REFRESH.moved(spread), MENUS.moved(spread), self.preview());
-        let columns = self.columns();
         let grid_right = GRID_LEFT + self.grid_width();
         canvas.panel(Rect::new(
             PANEL.left,
@@ -677,12 +819,11 @@ impl Gallery {
         let at = (GRID_LEFT, FOLDER_Y);
         canvas.small(&path, at, ui::MUTED, Align::Left, Some(room));
 
-        let first = self.scroll * columns;
-        for index in first..(first + ROWS * columns).min(self.shots.len()) {
+        canvas.clip(Some(self.grid()));
+        for (index, shot) in self.shots.iter().enumerate() {
             let Some(rect) = self.cell(index) else {
                 continue;
             };
-            let shot = &self.shots[index];
             let chosen = index == self.selected;
             let edge = if chosen && self.lit(Focus::Grid) {
                 ui::ACCENT
@@ -692,46 +833,25 @@ impl Gallery {
                 ui::ROW_EDGE
             };
             canvas.rectangle(rect, ui::WELL, edge);
-            let inside = Rect::new(rect.left + 1, rect.top + 1, rect.right - 1, rect.bottom - 1);
-            self.picture(canvas, shot, inside);
+            self.picture(canvas, shot.small.as_ref(), shot.broken, inside(rect));
             let colour = if chosen { ui::ACTIVE } else { ui::MUTED };
             let at = (rect.left, rect.bottom + 4);
             canvas.small(&shot.date, at, colour, Align::Left, Some(CELL - 6));
         }
+        canvas.clip(None);
         if self.shots.is_empty() {
             let (x, y) = ((GRID_LEFT + grid_right) / 2, GRID_TOP + 60);
             for (line, y) in [("No screenshots yet", y), ("Take one with F8", y + 16)] {
                 canvas.small(line, (x, y), ui::MUTED, Align::Centre, None);
             }
         }
-        // The scroll bar beside the pictures.
-        let rows = self.rows();
-        if rows > ROWS {
-            let track = Rect::new(
-                grid_right,
-                GRID_TOP,
-                grid_right + 3,
-                GRID_TOP + ROWS as i32 * ROW_HEIGHT - 14,
-            );
-            canvas.fill(track, ui::RULE);
-            let length = track.bottom - track.top;
-            let thumb = (length * ROWS as i32 / rows as i32).max(10);
-            let top = track.top + (length - thumb) * self.scroll as i32 / (rows - ROWS) as i32;
-            canvas.fill(
-                Rect::new(track.left, top, track.right, top + thumb),
-                ui::MUTED,
-            );
-        }
+        self.scroll.render(canvas, self.track());
 
         canvas.rectangle(preview, ui::WELL, ui::ROW_EDGE);
         if let Some(shot) = self.shot() {
-            let inside = Rect::new(
-                preview.left + 1,
-                preview.top + 1,
-                preview.right - 1,
-                preview.bottom - 1,
-            );
-            self.picture(canvas, shot, inside);
+            // Until the whole of it is read, the small copy stands in.
+            let photo = shot.whole().or(shot.small.as_ref());
+            self.picture(canvas, photo, shot.broken, inside(preview));
             // Its name, and its size and weight under it, as in the PoP2 port.
             let name = canvas.small_fit(&spaced(&shot.name), preview.width(), Cut::Middle);
             let at = (preview.left, preview.bottom + 6);
@@ -739,8 +859,8 @@ impl Gallery {
             canvas.small(&name, at, ui::ACCENT, Align::Left, room);
             if self.status.is_empty() {
                 let kb = shot.bytes.div_ceil(1024);
-                let details = match &shot.photo {
-                    Some(photo) => format!("{} x {}   {kb} KB", photo.width, photo.height),
+                let details = match shot.size {
+                    Some((width, height)) => format!("{width} x {height}   {kb} KB"),
                     None => format!("{kb} KB"),
                 };
                 let at = (preview.left, preview.bottom + 19);
@@ -772,22 +892,17 @@ impl Gallery {
     }
 
     /// A picture fitted inside `rect`, keeping its shape.
-    fn picture(&self, canvas: &mut Canvas<'_>, shot: &Shot, rect: Rect) {
+    fn picture(&self, canvas: &mut Canvas<'_>, photo: Option<&Photo>, broken: bool, rect: Rect) {
         let (width, height) = (rect.right - rect.left + 1, rect.bottom - rect.top + 1);
-        match &shot.photo {
+        match photo {
             Some(photo) => {
-                let (pw, ph) = (photo.width as i32, photo.height as i32);
-                let (w, h) = if pw * height > ph * width {
-                    (width, (ph * width / pw).max(1))
-                } else {
-                    ((pw * height / ph).max(1), height)
-                };
+                let (w, h) = fitted((photo.width, photo.height), (width, height));
                 let left = rect.left + (width - w) / 2;
                 let top = rect.top + (height - h) / 2;
                 canvas.photo(Rect::new(left, top, left + w - 1, top + h - 1), photo);
             }
             None => {
-                let text = if shot.broken { "Unreadable" } else { "" };
+                let text = if broken { "Unreadable" } else { "" };
                 canvas.small_middle(text, rect.middle(), ui::ERROR, width - 8);
             }
         }
@@ -858,6 +973,8 @@ fn hint(canvas: &mut Canvas<'_>, spread: i32) {
 mod tests {
     use super::*;
 
+    use crate::host;
+
     fn png(folder: &Path, name: &str) {
         let rgb = vec![90u8; WIDTH * HEIGHT * 3];
         let saved = host::save_screenshot(folder, &rgb, WIDTH, &[], 1).unwrap();
@@ -886,19 +1003,23 @@ mod tests {
     #[test]
     fn a_wide_page_has_a_column_more_and_its_controls_at_the_right_edge() {
         let dir = tempfile::tempdir().unwrap();
-        for i in 0..9 {
+        for i in 0..30 {
             png(dir.path(), &format!("Shot {i}.png"));
         }
         let mut gallery = Gallery::new(dir.path().to_path_buf(), 2, false, true);
-        let read = |g: &Gallery| g.shots.iter().filter(|s| s.photo.is_some()).count();
-        assert_eq!((gallery.columns(), read(&gallery)), (2, ROWS * 2));
+        let read = |g: &mut Gallery| {
+            g.read_all();
+            g.shots.iter().filter(|s| s.small.is_some()).count()
+        };
+        // The page and the pictures just past it.
+        assert_eq!((gallery.columns(), read(&mut gallery)), (2, 14));
         // A window between the game's shape and 16:9 keeps two columns.
         gallery.set_spread(40);
         assert_eq!(gallery.columns(), 2);
         assert_eq!(gallery.preview(), PREVIEW.moved(40));
         // 16:9 reads the pictures a third column shows.
         gallery.set_spread(ui::WIDE_SPREAD);
-        assert_eq!((gallery.columns(), read(&gallery)), (3, ROWS * 3));
+        assert_eq!((gallery.columns(), read(&mut gallery)), (3, 21));
         let preview = gallery.preview();
         assert_eq!(preview.right, PREVIEW.right + ui::WIDE_SPREAD);
         assert!(preview.left > gallery.cell(2).unwrap().right);
@@ -1049,16 +1170,67 @@ mod tests {
         assert_eq!(gallery.shots[0].name, "Shot 8.png");
         assert_eq!(short_date("17 Dec 2026  02:57"), "17 Dec 02:57");
         assert_eq!(spaced("PoP1_2026_1.png"), "PoP1 2026 1.png");
-        let read = |g: &Gallery| g.shots.iter().filter(|s| s.photo.is_some()).count();
-        assert_eq!(read(&gallery), ROWS * COLUMNS);
-        let photo = gallery.shots[0].photo.as_ref().unwrap();
+        // The page never waits for them: they come when they are ready.
+        assert!(gallery.shots.iter().all(|s| s.small.is_none()));
+        gallery.read_all();
+        let read = |g: &Gallery| g.shots.iter().filter(|s| s.small.is_some()).count();
+        assert_eq!(read(&gallery), 9);
+        let photo = gallery.shots[0].whole().unwrap();
         assert_eq!((photo.width, photo.height), (WIDTH, HEIGHT));
         gallery.key(Keycode::End, false);
         assert_eq!(gallery.selected, 8);
-        assert_eq!(gallery.scroll, 2);
-        assert!(gallery.shots[0].photo.is_none());
-        // Rows 2 to 4: pictures 4 to 8.
-        assert_eq!(read(&gallery), 5);
+        // It glides there: the last row ends at the foot of the page.
+        assert_eq!(gallery.scroll.target(), 2 * ROW_HEIGHT);
+        assert!(gallery.moving() && gallery.cell(0).is_some());
+        gallery.scroll.settle();
+        assert!(gallery.cell(0).is_none() && gallery.cell(8).is_some());
+        assert_eq!(gallery.cell(4).unwrap().top, GRID_TOP);
+        // The bar follows the pointer, and its release.
+        let track = gallery.track();
+        gallery.pointer(track.left, track.bottom - 4, true);
+        assert!(gallery.holding());
+        gallery.pointer(0, 0, false);
+        assert_eq!((gallery.scroll.offset(), gallery.selected), (0, 8));
+        gallery.release();
+        assert!(!gallery.holding());
+        gallery.wheel(-1.0);
+        assert_eq!(gallery.scroll.target(), ROW_HEIGHT);
+    }
+
+    #[test]
+    fn pictures_far_from_the_page_are_let_go_and_the_chosen_one_is_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let rgb = vec![90u8; WIDTH * HEIGHT * 3];
+        for i in 0..40 {
+            let saved = host::save_screenshot(dir.path(), &rgb, WIDTH, &[], 2).unwrap();
+            let name = format!("Shot {i}.png");
+            std::fs::rename(dir.path().join(saved), dir.path().join(name)).unwrap();
+        }
+        let mut gallery = Gallery::new(dir.path().to_path_buf(), 2, false, true);
+        gallery.read_all();
+        let full = |g: &Gallery| g.shots.iter().filter(|s| s.full.is_some()).count();
+        assert_eq!(
+            (gallery.shots[0].size, full(&gallery)),
+            (Some((1280, 800)), 1)
+        );
+        assert_eq!(gallery.shots[0].small.as_ref().unwrap().width, WIDTH);
+        // Another chosen shows its small copy until the whole is read.
+        gallery.key(Keycode::Right, false);
+        assert!(gallery.shots[1].whole().is_none() && gallery.shots[1].small.is_some());
+        gallery.read_all();
+        assert!(gallery.shots[1].whole().is_some());
+        assert_eq!(full(&gallery), 1);
+        // Read again, the folder keeps what was read.
+        let before = gallery.shots[1].whole().unwrap().rgb.as_ptr();
+        gallery.refresh(None, None, "");
+        assert_eq!(gallery.shots[1].whole().unwrap().rgb.as_ptr(), before);
+        gallery.key(Keycode::End, false);
+        gallery.scroll.settle();
+        gallery.settle();
+        gallery.read_all();
+        assert!(gallery.shots[0].small.is_none() && gallery.shots[39].full.is_some());
+        let kept = gallery.shots.iter().filter(|s| s.small.is_some()).count();
+        assert!(kept <= 2 * (3 * ROWS + 1), "{kept}");
     }
 
     #[test]

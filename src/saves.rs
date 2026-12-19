@@ -3,6 +3,7 @@
 //! named after the save, so they still open in the original game.
 use crate::{
     menu::Command,
+    scroll::Scroll,
     ui::{self, Align, Canvas, Photo, Rect, Rgb, Target},
 };
 use pop1mac::{
@@ -14,11 +15,15 @@ use pop1mac::{
 use sdl3::keyboard::Keycode;
 use std::{
     cell::Cell,
+    ffi::OsStr,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub const FOLDER: &str = "Saves";
+/// The saves' order as the player arranged them: a file name a line, the
+/// first at the top.
+const ORDER: &str = ".order";
 const PREVIEW_WIDTH: usize = WIDTH / 2;
 const PREVIEW_HEIGHT: usize = VIEW.bottom as usize / 2;
 const NAME_LIMIT: usize = 28;
@@ -37,8 +42,9 @@ pub fn folder(dir: &Path) -> PathBuf {
     dir.join(FOLDER)
 }
 
-/// Every save in the folder, the newest first. A file that is not a saved
-/// game is left out; one that cannot be read is listed as unavailable.
+/// Every save in the folder as the player arranged them, under those made
+/// since, the newest first. A file that is not a saved game is left out;
+/// one that cannot be read is listed as unavailable.
 pub fn list(folder: &Path, data: &GameData) -> Vec<Slot> {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return Vec::new();
@@ -67,12 +73,70 @@ pub fn list(folder: &Path, data: &GameData) -> Vec<Slot> {
             })
         })
         .collect();
-    slots.sort_by(|a, b| {
-        b.modified
-            .cmp(&a.modified)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    let order = read_order(folder);
+    let place = |slot: &Slot| order.iter().position(|name| *name == slot.name);
+    slots.sort_by_cached_key(|slot| {
+        let newest = std::cmp::Reverse(slot.modified);
+        (place(slot), newest, slot.name.to_lowercase())
     });
     slots
+}
+
+/// The names in the order the player gave them. Without the file, or with
+/// a damaged one, only the arrangement is lost.
+fn read_order(folder: &Path) -> Vec<String> {
+    std::fs::read(folder.join(ORDER)).map_or_else(
+        |_| Vec::new(),
+        |bytes| {
+            let text = String::from_utf8_lossy(&bytes);
+            text.lines().map(str::to_string).collect()
+        },
+    )
+}
+
+/// Keep this order for the next time the saves are listed, written whole or
+/// not at all.
+pub fn write_order(folder: &Path, names: &[String]) -> Result<(), String> {
+    use std::io::Write;
+    let path = folder.join(ORDER);
+    let write = || -> std::io::Result<()> {
+        let mut temp = tempfile::NamedTempFile::new_in(folder)?;
+        for name in names {
+            writeln!(temp, "{name}")?;
+        }
+        temp.as_file().sync_all()?;
+        temp.persist(&path)?;
+        Ok(())
+    };
+    write().map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// A save's place goes to the name it takes, or to none: a new save of an
+/// old one's name starts at the top like any other.
+fn replace_in_order(path: &Path, with: Option<&Path>) {
+    let name = |path: &Path| path.file_name().map(|n| n.to_string_lossy().into_owned());
+    let (Some(folder), Some(old)) = (path.parent(), name(path)) else {
+        return;
+    };
+    let mut order = read_order(folder);
+    let Some(at) = order.iter().position(|name| *name == old) else {
+        return;
+    };
+    match with.and_then(name) {
+        Some(new) => order[at] = new,
+        None => {
+            order.remove(at);
+        }
+    }
+    // The save itself is already as it should be.
+    let _ = write_order(folder, &order);
+}
+
+/// Where a new save of this name goes, at the top of the list.
+pub fn new_save(folder: &Path, name: &str) -> PathBuf {
+    let path = new_path(folder, name);
+    replace_in_order(&path, None);
+    path
 }
 
 /// The room a save starts in, drawn as the game draws it, at half size.
@@ -119,12 +183,12 @@ pub fn file_name(name: &str) -> String {
 }
 
 /// Where a new save of this name goes, numbered after any of the same name.
-pub fn new_path(folder: &Path, name: &str) -> PathBuf {
+fn new_path(folder: &Path, name: &str) -> PathBuf {
     free_path(folder, name, None)
 }
 
 /// A path for `name` that no file in the folder takes, apart from `own`.
-fn free_path(folder: &Path, name: &str, own: Option<&std::ffi::OsStr>) -> PathBuf {
+fn free_path(folder: &Path, name: &str, own: Option<&OsStr>) -> PathBuf {
     let base = file_name(name);
     let taken = |candidate: &str| {
         std::fs::read_dir(folder).is_ok_and(|entries| {
@@ -156,6 +220,7 @@ pub fn rename(path: &Path, name: &str) -> Result<PathBuf, String> {
         return Ok(path.to_path_buf());
     }
     std::fs::rename(path, &target).map_err(|e| format!("{}: {e}", path.display()))?;
+    replace_in_order(path, Some(&target));
     Ok(target)
 }
 
@@ -215,6 +280,8 @@ enum Hit {
     Answer(usize),
     /// A save of the list.
     Row(usize),
+    /// The bar beside the list.
+    Bar,
     Control(Focus),
 }
 
@@ -241,6 +308,12 @@ const NARROW_RIGHT: i32 = 234;
 const LIST_TOP: i32 = 90;
 const ROW: i32 = 42;
 const VISIBLE: usize = 5;
+/// How far the pointer goes, pressed on a save, before the save follows it.
+const LIFT: i32 = 4;
+/// A save held this near the list's top or foot scrolls it, at most this
+/// many units a second, as in the PoP2 port.
+const EDGE: i32 = 16;
+const EDGE_SPEED: f32 = 260.0;
 /// Between the list and the preview.
 const GAP: i32 = 16;
 /// The preview's frame, around the room at half the page's size: at twice
@@ -280,12 +353,28 @@ const FIELD: Rect = Rect::new(
     DIALOG.top + 84,
 );
 
+/// A save the pointer pressed and may be moving.
+struct Hold {
+    row: usize,
+    /// Where it was pressed, and how far down its row.
+    from: i32,
+    grip: i32,
+    /// Where the pointer is now.
+    y: i32,
+    moving: bool,
+    /// When the list last scrolled under it.
+    pulled: Option<Instant>,
+}
+
 pub struct SaveBrowser {
     save_mode: bool,
     can_save: bool,
     slots: Vec<Slot>,
     selected: usize,
-    scroll: usize,
+    scroll: Scroll,
+    hold: Option<Hold>,
+    /// The save of the last whole click: a double click is two on one.
+    clicked: Option<PathBuf>,
     focus: Focus,
     /// The pointer rests on the name, which shows how to rename it.
     over_name: bool,
@@ -320,7 +409,9 @@ impl SaveBrowser {
             can_save,
             slots,
             selected,
-            scroll: 0,
+            scroll: Scroll::default(),
+            hold: None,
+            clicked: None,
             focus: Focus::List,
             over_name: false,
             spread: Cell::new(0),
@@ -338,6 +429,7 @@ impl SaveBrowser {
             Focus::List
         };
         browser.keep_visible();
+        browser.scroll.settle();
         browser
     }
 
@@ -345,6 +437,7 @@ impl SaveBrowser {
     pub fn refresh(&mut self, slots: Vec<Slot>, select: Option<&Path>, status: &str, error: bool) {
         let previous = self.selected;
         self.slots = slots;
+        self.hold = None;
         self.selected = select
             .and_then(|path| self.slots.iter().position(|s| s.path == path))
             .unwrap_or(previous.min(self.slots.len().saturating_sub(1)));
@@ -515,18 +608,158 @@ impl SaveBrowser {
     }
 
     fn keep_visible(&mut self) {
-        if self.selected < self.scroll {
-            self.scroll = self.selected;
-        } else if self.selected >= self.scroll + VISIBLE {
-            self.scroll = self.selected + 1 - VISIBLE;
-        }
-        let most = self.slots.len().saturating_sub(VISIBLE);
-        self.scroll = self.scroll.min(most);
+        self.scroll
+            .measure(self.slots.len() as i32 * ROW, VISIBLE as i32 * ROW);
+        let top = self.selected as i32 * ROW;
+        self.scroll.reveal(top, top + ROW);
     }
 
-    pub fn wheel(&mut self, steps: i32) {
-        let most = self.slots.len().saturating_sub(VISIBLE) as i32;
-        self.scroll = (self.scroll as i32 - steps).clamp(0, most) as usize;
+    /// Glide `notches` of the wheel up, a save each.
+    pub fn wheel(&mut self, notches: f32) {
+        if self.dialog.is_none() {
+            self.scroll.by(-notches * ROW as f32);
+        }
+    }
+
+    /// Move the page on to `now`. True when it needs drawing.
+    pub fn animate(&mut self, now: Instant) -> bool {
+        let pull = self.pull();
+        let Some(hold) = self.hold.as_mut().filter(|_| pull != 0.0) else {
+            if let Some(hold) = &mut self.hold {
+                hold.pulled = None;
+            }
+            return self.scroll.animate(now);
+        };
+        // The save stays under the pointer and the list itself moves.
+        let seconds = hold.pulled.replace(now).map_or(0.0, |before| {
+            now.saturating_duration_since(before).as_secs_f32()
+        });
+        self.scroll.push(pull * EDGE_SPEED * seconds.min(0.05));
+        true
+    }
+
+    /// Whether the page is on its way somewhere.
+    pub fn moving(&self) -> bool {
+        self.holding() || self.scroll.target() != self.scroll.offset()
+    }
+
+    /// The pointer holds a save or the bar.
+    pub fn holding(&self) -> bool {
+        self.hold.is_some() || self.scroll.held()
+    }
+
+    /// How fast the list scrolls under a save held at its top or foot, from
+    /// -1 to 1.
+    fn pull(&self) -> f32 {
+        let Some(hold) = self.hold.as_ref().filter(|hold| hold.moving) else {
+            return 0.0;
+        };
+        let list = self.list();
+        let past = |distance: i32| (distance as f32 / EDGE as f32).clamp(0.25, 1.0);
+        let (top, foot) = (list.top + EDGE - hold.y, hold.y - (list.bottom - EDGE));
+        let most = (self.slots.len() as i32 - VISIBLE as i32) * ROW;
+        if top > 0 && self.scroll.offset() > 0 {
+            -past(top)
+        } else if foot > 0 && self.scroll.offset() < most {
+            past(foot)
+        } else {
+            0.0
+        }
+    }
+
+    /// Where the save being moved is: the top of its row, from the top of
+    /// the list.
+    fn held_top(&self, hold: &Hold) -> i32 {
+        let top = hold.y - hold.grip - LIST_TOP + self.scroll.offset();
+        top.clamp(0, (self.slots.len() as i32 - 1).max(0) * ROW)
+    }
+
+    /// The place it would take: the row nearest to it.
+    fn place(&self, hold: &Hold) -> usize {
+        ((self.held_top(hold) + ROW / 2) / ROW) as usize
+    }
+
+    /// The save drawn at a place of the list: while one is moved, the others
+    /// close up around the place it would take.
+    fn shown(&self, at: usize) -> usize {
+        let Some(hold) = self.hold.as_ref().filter(|hold| hold.moving) else {
+            return at;
+        };
+        let place = self.place(hold);
+        if at == place {
+            return hold.row;
+        }
+        let others = if at < place { at } else { at - 1 };
+        if others < hold.row {
+            others
+        } else {
+            others + 1
+        }
+    }
+
+    /// Put a save in another place of the list, to be kept.
+    fn arrange(&mut self, from: usize, to: usize) -> Reply {
+        let slot = self.slots.remove(from);
+        self.slots.insert(to, slot);
+        self.selected = to;
+        self.focus = Focus::List;
+        self.status.clear();
+        self.error = false;
+        self.keep_visible();
+        let names = self.slots.iter().map(|slot| slot.name.clone()).collect();
+        Reply::Command(Command::Arrange(names))
+    }
+
+    /// Ctrl with Up or Down moves the chosen save, as dragging it does.
+    pub fn nudge(&mut self, down: bool) -> Reply {
+        if self.dialog.is_some() || self.slots.is_empty() {
+            return Reply::None;
+        }
+        self.cancel();
+        let to = if down {
+            self.selected + 1
+        } else {
+            self.selected.wrapping_sub(1)
+        };
+        if to < self.slots.len() {
+            self.arrange(self.selected, to)
+        } else {
+            Reply::None
+        }
+    }
+
+    /// Let go of what the pointer holds, and leave it where it was.
+    pub fn cancel(&mut self) {
+        self.hold = None;
+        self.clicked = None;
+        self.scroll.let_go();
+    }
+
+    /// The left button came up at x, y, `double` when it ends a double
+    /// click: a save moved stays in its new place, and one clicked twice on
+    /// the Load tab is loaded.
+    pub fn release(&mut self, x: i32, y: i32, double: bool) -> Reply {
+        self.drag(y);
+        self.scroll.let_go();
+        let Some(hold) = self.hold.take() else {
+            return Reply::None;
+        };
+        if hold.moving {
+            self.clicked = None;
+            let place = self.place(&hold);
+            return if place == hold.row {
+                Reply::None
+            } else {
+                self.arrange(hold.row, place)
+            };
+        }
+        let path = self.slots.get(hold.row).map(|slot| slot.path.clone());
+        let again = self.clicked == path;
+        self.clicked = path;
+        if double && again && !self.save_mode && self.hit(x, y) == Some(Hit::Row(hold.row)) {
+            return self.press(Button::Load);
+        }
+        Reply::None
     }
 
     fn switch(&mut self, save: bool) {
@@ -660,6 +893,7 @@ impl SaveBrowser {
     }
 
     pub fn key(&mut self, key: Keycode, shift: bool) -> Reply {
+        self.cancel();
         if let Some(Dialog::Name { text, caret, .. }) = &mut self.dialog {
             let count = text.chars().count();
             let at =
@@ -784,10 +1018,22 @@ impl SaveBrowser {
         Reply::None
     }
 
+    /// The part of the page the saves pass through, and the bar's track.
+    fn list(&self) -> Rect {
+        let bottom = LIST_TOP + VISIBLE as i32 * ROW - 4;
+        Rect::new(LIST_LEFT, LIST_TOP, self.list_right(), bottom)
+    }
+
+    fn track(&self) -> Rect {
+        let list = self.list();
+        Rect::new(list.right + 6, list.top, list.right + 8, list.bottom)
+    }
+
+    /// A place of the list, if any of it is in sight.
     fn row_rect(&self, index: usize) -> Option<Rect> {
-        let shown = index.checked_sub(self.scroll).filter(|&i| i < VISIBLE)?;
-        let top = LIST_TOP + shown as i32 * ROW;
-        Some(Rect::new(LIST_LEFT, top, self.list_right(), top + ROW - 4))
+        let top = LIST_TOP + index as i32 * ROW - self.scroll.offset();
+        let rect = Rect::new(LIST_LEFT, top, self.list_right(), top + ROW - 4);
+        rect.meets(self.list()).then_some(rect)
     }
 
     fn dialog_buttons(&self) -> [Rect; 2] {
@@ -812,13 +1058,16 @@ impl SaveBrowser {
         if let Some(i) = TABS.iter().position(within) {
             return Some(Hit::Control(Focus::Tab(i)));
         }
-        (self.scroll..self.slots.len())
-            .find(|&i| self.row_rect(i).as_ref().is_some_and(within))
-            .map(Hit::Row)
-            .or_else(|| {
-                let button = self.button_rects().iter().position(within);
-                button.map(|i| Hit::Control(Focus::Button(i)))
-            })
+        if self.scroll.near(self.track(), x, y) {
+            return Some(Hit::Bar);
+        }
+        if within(&self.list()) {
+            let row =
+                (0..self.slots.len()).find(|&i| self.row_rect(i).as_ref().is_some_and(within));
+            return row.map(Hit::Row);
+        }
+        let button = self.button_rects().iter().position(within);
+        button.map(|i| Hit::Control(Focus::Button(i)))
     }
 
     /// What can be pressed of it, for the menus' sounds.
@@ -831,7 +1080,7 @@ impl SaveBrowser {
             Hit::Control(Focus::Rename) => 2,
             Hit::Control(Focus::Button(i)) if !self.enabled(self.buttons()[i]) => return None,
             Hit::Control(Focus::Button(i)) => 3 + i,
-            Hit::Control(Focus::List) => return None,
+            Hit::Bar | Hit::Control(Focus::List) => return None,
         };
         Some(Target::new(0, item))
     }
@@ -850,6 +1099,10 @@ impl SaveBrowser {
     }
 
     pub fn pointer(&mut self, x: i32, y: i32, click: bool) -> Reply {
+        if !click && self.holding() {
+            self.drag(y);
+            return Reply::None;
+        }
         let hit = self.hit(x, y);
         if self.dialog.is_none() {
             self.over_name = hit == Some(Hit::Control(Focus::Rename));
@@ -864,13 +1117,19 @@ impl SaveBrowser {
             Some(Hit::Answer(0)) => self.dialog = None,
             Some(Hit::Answer(_)) => return self.answer(),
             Some(Hit::Row(index)) => {
-                let again = self.selected == index && self.focus == Focus::List;
                 self.selected = index;
                 self.focus = Focus::List;
-                if again && !self.save_mode {
-                    return self.press(Button::Load);
-                }
+                let row = self.row_rect(index);
+                self.hold = row.map(|rect| Hold {
+                    row: index,
+                    from: y,
+                    grip: y - rect.top,
+                    y,
+                    moving: false,
+                    pulled: None,
+                });
             }
+            Some(Hit::Bar) => self.scroll.grab(self.track(), y),
             Some(Hit::Control(focus)) => {
                 self.focus = focus;
                 match focus {
@@ -883,6 +1142,81 @@ impl SaveBrowser {
             None => (),
         }
         Reply::None
+    }
+
+    /// The pointer, still pressed, is at `y`.
+    fn drag(&mut self, y: i32) {
+        self.scroll.drag(self.track(), y);
+        let more = self.slots.len() > 1;
+        if let Some(hold) = &mut self.hold {
+            hold.moving |= more && (y - hold.from).abs() >= LIFT;
+            hold.y = y;
+        }
+        self.over_name = false;
+    }
+
+    /// A save of the list, `lifted` while the pointer moves it.
+    fn render_row(&self, canvas: &mut Canvas<'_>, index: usize, rect: Rect, lifted: bool) {
+        let slot = &self.slots[index];
+        let chosen = index == self.selected;
+        let focused = chosen && self.focus == Focus::List && self.dialog.is_none();
+        canvas.rectangle(
+            rect,
+            if chosen { ui::ACTIVE_FILL } else { ui::ROW },
+            if focused || lifted {
+                ui::ACCENT
+            } else if chosen {
+                ui::ACTIVE
+            } else {
+                ui::ROW_EDGE_SOFT
+            },
+        );
+        if lifted {
+            canvas.lift(rect);
+        }
+        let name_colour = if chosen { ui::ACTIVE } else { ui::TEXT };
+        // The name over the level and what is left of the hour.
+        let (left, right) = (rect.left + 8, rect.right - 8);
+        let (first, second) = (rect.top + 8, rect.top + 24);
+        let room = Some(right - left);
+        canvas.small(&slot.name, (left, first), name_colour, Align::Left, room);
+        let level = match slot.save {
+            Some(save) => format!("Level {}", save.level),
+            None => "Unavailable".into(),
+        };
+        canvas.small(&level, (left, second), ui::ACCENT, Align::Left, None);
+        let (note, colour) = if self.current.as_ref() == Some(&slot.path) {
+            ("Current".to_string(), ui::ACTIVE)
+        } else if let Some(save) = slot.save {
+            (format!("{} min", save.minutes_left()), ui::MUTED)
+        } else {
+            return;
+        };
+        canvas.small(&note, (right, second), colour, Align::Right, None);
+    }
+
+    /// The saves, with the one being moved over the place it would take.
+    fn render_list(&self, canvas: &mut Canvas<'_>) {
+        canvas.clip(Some(self.list()));
+        let moved = self.hold.as_ref().filter(|hold| hold.moving);
+        let place = moved.map(|hold| self.place(hold));
+        for at in 0..self.slots.len() {
+            let Some(rect) = self.row_rect(at) else {
+                continue;
+            };
+            if place == Some(at) {
+                canvas.rectangle(rect, ui::PANEL, ui::SELECTED);
+            } else {
+                self.render_row(canvas, self.shown(at), rect, false);
+            }
+        }
+        if let Some(hold) = moved {
+            let top = LIST_TOP + self.held_top(hold) - self.scroll.offset();
+            let rect = Rect::new(LIST_LEFT, top, self.list_right(), top + ROW - 4);
+            self.render_row(canvas, hold.row, rect, true);
+        }
+        canvas.clip(None);
+        self.scroll.render(canvas, self.track());
     }
 
     pub fn render(&self, canvas: &mut Canvas<'_>) {
@@ -929,66 +1263,7 @@ impl SaveBrowser {
             let at = ((LIST_LEFT + list_right) / 2, LIST_TOP + 60);
             canvas.small("No saved games yet", at, ui::MUTED, Align::Centre, None);
         }
-        for (index, slot) in self.slots.iter().enumerate() {
-            let Some(rect) = self.row_rect(index) else {
-                continue;
-            };
-            let chosen = index == self.selected;
-            let focused = chosen && self.focus == Focus::List && self.dialog.is_none();
-            canvas.rectangle(
-                rect,
-                if chosen { ui::ACTIVE_FILL } else { ui::ROW },
-                if focused {
-                    ui::ACCENT
-                } else if chosen {
-                    ui::ACTIVE
-                } else {
-                    ui::ROW_EDGE_SOFT
-                },
-            );
-            let name_colour = if chosen { ui::ACTIVE } else { ui::TEXT };
-            // The name over the level and what is left of the hour.
-            let (left, right) = (rect.left + 8, rect.right - 8);
-            let (first, second) = (rect.top + 8, rect.top + 24);
-            let room = Some(right - left);
-            canvas.small(&slot.name, (left, first), name_colour, Align::Left, room);
-            let level = match slot.save {
-                Some(save) => format!("Level {}", save.level),
-                None => "Unavailable".into(),
-            };
-            canvas.small(&level, (left, second), ui::ACCENT, Align::Left, None);
-            let (note, colour) = if self.current.as_ref() == Some(&slot.path) {
-                ("Current".to_string(), ui::ACTIVE)
-            } else if let Some(save) = slot.save {
-                (format!("{} min", save.minutes_left()), ui::MUTED)
-            } else {
-                continue;
-            };
-            canvas.small(&note, (right, second), colour, Align::Right, None);
-        }
-        if self.scroll > 0 {
-            canvas.polygon(
-                &[
-                    (list_right + 4, LIST_TOP + 8),
-                    (list_right + 10, LIST_TOP + 8),
-                    (list_right + 7, LIST_TOP + 4),
-                ],
-                ui::ACCENT,
-                None,
-            );
-        }
-        if self.scroll + VISIBLE < self.slots.len() {
-            let bottom = LIST_TOP + VISIBLE as i32 * ROW - 10;
-            canvas.polygon(
-                &[
-                    (list_right + 4, bottom),
-                    (list_right + 10, bottom),
-                    (list_right + 7, bottom + 4),
-                ],
-                ui::ACCENT,
-                None,
-            );
-        }
+        self.render_list(canvas);
         canvas.rectangle(preview, ui::WELL, ui::ROW_EDGE);
         if let Some(slot) = self.slot() {
             if let Some(photo) = &slot.preview {
@@ -1317,7 +1592,7 @@ mod tests {
     #[test]
     fn a_new_save_takes_the_next_free_number() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(new_path(dir.path(), "Level 3"), dir.path().join("Level 3"));
+        assert_eq!(new_save(dir.path(), "Level 3"), dir.path().join("Level 3"));
         std::fs::write(dir.path().join("Level 3"), [0; 16]).unwrap();
         std::fs::write(dir.path().join("Level 3 2"), [0; 16]).unwrap();
         assert_eq!(
@@ -1607,9 +1882,136 @@ mod tests {
         for _ in 0..7 {
             page.key(Keycode::Down, false);
         }
-        assert_eq!((page.selected, page.scroll), (7, 3));
+        // It glides there, and only then is the save whole in the list.
+        assert_eq!((page.selected, page.scroll.target()), (7, 3 * ROW));
+        assert!(page.moving() && page.scroll.offset() == 0);
+        page.scroll.settle();
+        assert_eq!(page.row_rect(7).unwrap().bottom, page.list().bottom);
         page.key(Keycode::PageUp, false);
-        assert_eq!((page.selected, page.scroll), (2, 2));
+        assert_eq!((page.selected, page.scroll.target()), (2, 2 * ROW));
+        // Half a notch of a trackpad goes half a save.
+        page.scroll.settle();
+        page.wheel(-0.5);
+        assert_eq!(page.scroll.target(), 2 * ROW + ROW / 2);
+        // The bar answers just beside the list, and silently.
+        let (x, y) = (page.track().left - 2, page.track().bottom - 3);
+        assert_eq!(page.pointed(x, y), None);
+        page.pointer(x, y, true);
+        page.pointer(0, 1000, false);
+        assert_eq!((page.scroll.offset(), page.selected), (4 * ROW, 2));
+        page.release(0, 1000, false);
+        assert!(!page.holding());
         assert!(matches!(page.key(Keycode::Escape, false), Reply::Back));
+    }
+
+    #[test]
+    fn two_clicks_on_a_save_load_it_and_one_only_chooses_it() {
+        let mut page = browser(4, false);
+        let click = |page: &mut SaveBrowser, row: usize, double: bool| {
+            let (x, y) = page.row_rect(row).unwrap().middle();
+            assert!(matches!(page.pointer(x, y, true), Reply::None));
+            // A hand that shakes a little still clicks.
+            page.pointer(x, y + LIFT - 1, false);
+            matches!(page.release(x, y, double), Reply::Command(Command::Load(_)))
+        };
+        assert!(!click(&mut page, 1, false) && page.selected == 1);
+        assert!(!click(&mut page, 1, false), "two slow clicks");
+        assert!(click(&mut page, 1, true));
+        // The second click has to be on the same save.
+        assert!(!click(&mut page, 2, false) && !click(&mut page, 3, true));
+        // The first save here cannot be read.
+        assert!(!click(&mut page, 0, false) && !click(&mut page, 0, true));
+        let mut page = browser(4, true);
+        assert!(!click(&mut page, 1, false) && !click(&mut page, 1, true));
+    }
+
+    fn names(page: &SaveBrowser) -> Vec<&str> {
+        page.slots.iter().map(|slot| &slot.name[5..]).collect()
+    }
+
+    #[test]
+    fn a_save_follows_the_pointer_to_its_new_place() {
+        let mut page = browser(9, false);
+        let (x, y) = page.row_rect(1).unwrap().middle();
+        page.pointer(x, y, true);
+        page.pointer(x, y + 2 * ROW + 5, false);
+        // The others close up around the place it would take.
+        let shown: Vec<usize> = (0..5).map(|at| page.shown(at)).collect();
+        assert_eq!(shown, [0, 2, 3, 1, 4]);
+        assert_eq!(names(&page)[1], "1", "nothing moves before it is let go");
+        let font = pop1mac::lettering::ours();
+        let mut pixels = vec![0; WIDTH * pop1mac::screen::HEIGHT * 3];
+        page.render(&mut Canvas::new(&mut pixels, &font, &font));
+        let Reply::Command(Command::Arrange(order)) = page.release(x, y + 2 * ROW, false) else {
+            panic!("the order is kept");
+        };
+        assert_eq!(order[..4], ["Save 0", "Save 2", "Save 3", "Save 1"]);
+        assert_eq!((names(&page)[3], page.selected), ("1", 3));
+        // Let go where it was, or after a key, nothing changes.
+        page.pointer(x, y, true);
+        page.pointer(x, y + 10, false);
+        assert!(matches!(page.release(x, y, false), Reply::None));
+        page.pointer(x, y, true);
+        page.pointer(x, y + 2 * ROW, false);
+        page.key(Keycode::Down, false);
+        assert!(!page.holding() && matches!(page.release(x, y, false), Reply::None));
+        assert_eq!(names(&page), ["0", "2", "3", "1", "4", "5", "6", "7", "8"]);
+    }
+
+    #[test]
+    fn a_save_held_at_the_lists_foot_scrolls_it_to_the_end() {
+        let mut page = browser(9, false);
+        let (x, y) = page.row_rect(0).unwrap().middle();
+        page.pointer(x, y, true);
+        page.pointer(x, 1000, false);
+        let start = Instant::now();
+        let tick = std::time::Duration::from_millis(16);
+        for frame in 0..30 {
+            assert!(page.animate(start + tick * frame));
+        }
+        let halfway = page.scroll.offset();
+        assert!((100..140).contains(&halfway), "{halfway}");
+        for frame in 30..120 {
+            page.animate(start + tick * frame);
+        }
+        assert_eq!(page.scroll.offset(), 4 * ROW);
+        page.release(x, 1000, false);
+        assert_eq!((names(&page)[8], page.selected), ("0", 8));
+    }
+
+    #[test]
+    fn ctrl_with_the_arrows_moves_the_chosen_save() {
+        let mut page = browser(3, true);
+        assert!(matches!(page.nudge(false), Reply::None));
+        let moved = page.nudge(true);
+        assert!(matches!(moved, Reply::Command(Command::Arrange(_))));
+        assert_eq!((names(&page), page.selected), (vec!["1", "0", "2"], 1));
+        page.nudge(true);
+        assert!(matches!(page.nudge(true), Reply::None));
+        assert_eq!((names(&page), page.selected), (vec!["1", "2", "0"], 2));
+        // A question waits for its answer first.
+        page.key(Keycode::Delete, false);
+        assert!(matches!(page.nudge(false), Reply::None));
+    }
+
+    #[test]
+    fn the_order_outlives_a_new_name_and_new_saves_start_at_the_top() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        let kept = ["Tower", "Gate", "Cell"].map(String::from);
+        for name in &kept {
+            std::fs::write(folder.join(name), [0; 16]).unwrap();
+        }
+        assert!(read_order(folder).is_empty());
+        write_order(folder, &kept).unwrap();
+        rename(&folder.join("Gate"), "Garden").unwrap();
+        assert_eq!(read_order(folder), ["Tower", "Garden", "Cell"]);
+        // A name given up earlier does not give a new save its old place.
+        std::fs::remove_file(folder.join("Tower")).unwrap();
+        assert_eq!(new_save(folder, "Tower"), folder.join("Tower"));
+        assert_eq!(read_order(folder), ["Garden", "Cell"]);
+        // A damaged file loses the arrangement alone.
+        std::fs::write(folder.join(ORDER), [0xff, 0xfe, 0]).unwrap();
+        assert_eq!(read_order(folder).len(), 1);
     }
 }

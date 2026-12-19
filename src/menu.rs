@@ -98,6 +98,8 @@ pub enum Command {
     Overwrite(PathBuf),
     Load(PathBuf),
     Delete(PathBuf),
+    /// Keep the saves in this order, by name.
+    Arrange(Vec<String>),
     /// Open the Cutscene Viewer.
     Cutscenes,
     /// Replay a chapter over the frozen game.
@@ -368,9 +370,25 @@ impl GameMenu {
         self.viewer = Some(viewer);
     }
 
-    /// Move the Cutscene Viewer's reveal on. True when it needs drawing.
+    /// Move on what glides or opens on the page. True when it needs drawing.
     pub fn animate(&mut self, now: std::time::Instant) -> bool {
-        self.page == Page::Cutscenes && self.viewer.as_mut().is_some_and(|v| v.animate(now))
+        match self.page {
+            Page::Saves => self.saves.as_mut().is_some_and(|s| s.animate(now)),
+            Page::Shots => self.gallery.as_mut().is_some_and(|g| g.animate(now)),
+            Page::Cutscenes => self.viewer.as_mut().is_some_and(|v| v.animate(now)),
+            _ => false,
+        }
+    }
+
+    /// Whether the page moves, or follows the pointer that holds it, and
+    /// should be drawn as often as the screen shows it.
+    pub fn moving(&self) -> bool {
+        match self.page {
+            Page::Saves => self.saves.as_ref().is_some_and(SaveBrowser::moving),
+            Page::Shots => self.gallery.as_ref().is_some_and(Gallery::moving),
+            Page::Cutscenes => self.viewer.as_ref().is_some_and(Viewer::moving),
+            _ => self.drag.is_some(),
+        }
     }
 
     /// Whether a chapter just started to open in the Cutscene Viewer.
@@ -1036,12 +1054,13 @@ impl GameMenu {
         }
     }
 
-    pub fn wheel(&mut self, steps: i32) {
+    /// The wheel turned this many notches up; a trackpad's are parts of one.
+    pub fn wheel(&mut self, notches: f32) {
         if let Some(browser) = self.saves.as_mut().filter(|_| self.page == Page::Saves) {
-            browser.wheel(steps);
+            browser.wheel(notches);
         }
         if let Some(shots) = self.gallery.as_mut().filter(|_| self.page == Page::Shots) {
-            shots.wheel(steps);
+            shots.wheel(notches);
         }
     }
 
@@ -1232,9 +1251,51 @@ impl GameMenu {
         self.drag
     }
 
-    /// The left button came up: a volume held by the pointer is let go.
+    /// The pointer holds a save or a list's bar.
+    pub fn holding(&self) -> bool {
+        match self.page {
+            Page::Saves => self.saves.as_ref().is_some_and(SaveBrowser::holding),
+            Page::Shots => self.gallery.as_ref().is_some_and(Gallery::holding),
+            _ => false,
+        }
+    }
+
+    /// Let go of whatever the pointer holds, and do nothing with it.
     pub fn release(&mut self) {
         self.drag = None;
+        if let Some(browser) = &mut self.saves {
+            browser.cancel();
+        }
+        if let Some(shots) = &mut self.gallery {
+            shots.release();
+        }
+    }
+
+    /// The left button came up at x, y, at the end of a double click or not.
+    pub fn let_go(&mut self, x: i32, y: i32, double: bool) -> Option<Command> {
+        let browser = self.saves.as_mut().filter(|_| self.page == Page::Saves);
+        if let Some(browser) = browser {
+            return match browser.release(x, y, double) {
+                saves::Reply::Command(command) => Some(command),
+                saves::Reply::Back | saves::Reply::None => None,
+            };
+        }
+        self.release();
+        None
+    }
+
+    /// Whether the page does something with Ctrl and this key.
+    pub fn takes_ctrl(&self, key: Keycode) -> bool {
+        self.page == Page::Saves && matches!(key, Keycode::Up | Keycode::Down)
+    }
+
+    /// Ctrl with a key `takes_ctrl` named.
+    pub fn ctrl(&mut self, key: Keycode) -> Option<Command> {
+        let browser = self.saves.as_mut().filter(|_| self.page == Page::Saves)?;
+        match browser.nudge(key == Keycode::Down) {
+            saves::Reply::Command(command) => Some(command),
+            saves::Reply::Back | saves::Reply::None => None,
+        }
     }
 
     /// Press the chosen button of a page without rows.

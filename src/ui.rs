@@ -7,7 +7,7 @@ use pop1mac::{
     font::Font,
     screen::{HEIGHT, VIEW, WIDTH},
 };
-use std::{cell::RefCell, rc::Rc};
+use std::sync::{Arc, Mutex, PoisonError};
 
 pub type Rgb = [u8; 3];
 
@@ -103,6 +103,14 @@ impl Rect {
         (self.left..=self.right).contains(&x) && (self.top..=self.bottom).contains(&y)
     }
 
+    /// Whether the two share a pixel.
+    pub fn meets(self, other: Self) -> bool {
+        self.left <= other.right
+            && self.right >= other.left
+            && self.top <= other.bottom
+            && self.bottom >= other.top
+    }
+
     pub fn width(self) -> i32 {
         self.right - self.left
     }
@@ -164,17 +172,17 @@ pub fn mix(colour: Rgb, other: Rgb, amount: f32) -> Rgb {
 pub struct Photo {
     pub width: usize,
     pub height: usize,
-    pub rgb: Rc<[u8]>,
+    pub rgb: Arc<[u8]>,
     /// For a cut-out such as the rename quill, which pixels are solid: one
     /// byte each, 255 or 0. A cut-out is shown sampled straight from its
     /// own pixels, as the PoP2 port shows its quill, never averaged.
-    pub mask: Option<Rc<[u8]>>,
+    pub mask: Option<Arc<[u8]>>,
     /// Reduced copies already made, by size.
-    reductions: Rc<RefCell<Vec<Reduction>>>,
+    reductions: Arc<Mutex<Vec<Reduction>>>,
 }
 
 /// A reduced copy of a photo: its width, height and pixels.
-type Reduction = (usize, usize, Rc<[u8]>);
+type Reduction = (usize, usize, Arc<[u8]>);
 
 impl Photo {
     pub fn new(width: usize, height: usize, rgb: Vec<u8>) -> Self {
@@ -184,7 +192,7 @@ impl Photo {
             height,
             rgb: rgb.into(),
             mask: None,
-            reductions: Rc::default(),
+            reductions: Arc::default(),
         }
     }
 
@@ -219,7 +227,7 @@ impl Photo {
             height: bottom - top + 1,
             rgb: rgb.into(),
             mask: Some(mask.into()),
-            reductions: Rc::default(),
+            reductions: Arc::default(),
         })
     }
 
@@ -244,12 +252,15 @@ impl Photo {
     }
 
     /// `reduced`, kept for the next time the page is drawn.
-    fn reduced_kept(&self, width: usize, height: usize) -> Rc<[u8]> {
-        let mut kept = self.reductions.borrow_mut();
+    pub fn reduced_kept(&self, width: usize, height: usize) -> Arc<[u8]> {
+        let mut kept = self
+            .reductions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some((_, _, rgb)) = kept.iter().find(|(w, h, _)| (*w, *h) == (width, height)) {
             return rgb.clone();
         }
-        let rgb: Rc<[u8]> = self.reduced(width, height).into();
+        let rgb: Arc<[u8]> = self.reduced(width, height).into();
         if kept.len() >= 2 {
             kept.remove(0);
         }
@@ -304,6 +315,8 @@ pub struct Canvas<'a> {
     width: i32,
     /// What the window draws sharp over the finished page.
     overlays: Vec<Overlay>,
+    /// The only part of the page that takes what is drawn, if not all of it.
+    clip: Option<Rect>,
     /// The lettering of rows, values and buttons.
     pub font: &'a Font,
     /// The game's own lettering, for titles and headings.
@@ -342,6 +355,7 @@ impl<'a> Canvas<'a> {
             origin,
             width,
             overlays: Vec::new(),
+            clip: None,
             font,
             title,
             cap: cap_top(font),
@@ -354,8 +368,26 @@ impl<'a> Canvas<'a> {
         self.width - WIDTH as i32
     }
 
+    /// Keep what is drawn next inside `clip`, such as a list's own room.
+    pub fn clip(&mut self, clip: Option<Rect>) {
+        self.clip = clip;
+    }
+
+    /// Draw `layer` sharp over the page, as far as the clip lets it.
+    fn lay(&mut self, rect: Rect, layer: Layer) {
+        if self.clip.is_none_or(|clip| clip.meets(rect)) {
+            self.overlays.push(Overlay {
+                clip: self.clip,
+                ..Overlay::new(rect, layer)
+            });
+        }
+    }
+
     /// The offset of pixel x, y of the page in the picture, if it is in it.
     fn at(&self, x: i32, y: i32) -> Option<usize> {
+        if self.clip.is_some_and(|clip| !clip.contains(x, y)) {
+            return None;
+        }
         let x = x + self.origin;
         ((0..self.stride as i32).contains(&x) && (0..HEIGHT as i32).contains(&y))
             .then(|| (y as usize * self.stride + x as usize) * 3)
@@ -369,8 +401,7 @@ impl<'a> Canvas<'a> {
         let height = (rect.bottom - rect.top + 1).max(1) as usize;
         let small = photo.reduced_kept(width, height);
         self.picture(rect.left, rect.top, width, &small);
-        self.overlays
-            .push(Overlay::new(rect, Layer::Photo(photo.clone())));
+        self.lay(rect, Layer::Photo(photo.clone()));
     }
 
     /// Show a cut-out `width` wide in its own shape with its top left at
@@ -389,10 +420,8 @@ impl<'a> Canvas<'a> {
                 }
             }
         }
-        self.overlays.push(Overlay::new(
-            Rect::new(x, y, x + w as i32 - 1, y + h as i32 - 1),
-            Layer::Photo(photo.clone()),
-        ));
+        let rect = Rect::new(x, y, x + w as i32 - 1, y + h as i32 - 1);
+        self.lay(rect, Layer::Photo(photo.clone()));
     }
 
     /// Bring what the page shows in `rect` over the photos and small print
@@ -404,12 +433,7 @@ impl<'a> Canvas<'a> {
             rect.right.min(self.stride as i32 - self.origin - 1),
             rect.bottom.min(HEIGHT as i32 - 1),
         );
-        let covered = self.overlays.iter().any(|o| {
-            o.rect.left <= rect.right
-                && o.rect.right >= rect.left
-                && o.rect.top <= rect.bottom
-                && o.rect.bottom >= rect.top
-        });
+        let covered = self.overlays.iter().any(|o| o.rect.meets(rect));
         if !covered || rect.left > rect.right || rect.top > rect.bottom {
             return;
         }
@@ -420,15 +444,12 @@ impl<'a> Canvas<'a> {
             rgb.extend_from_slice(&self.pixels[at..at + width * 3]);
         }
         let height = rgb.len() / (width * 3);
-        self.overlays.push(Overlay::new(
-            rect,
-            Layer::Lifted(Photo::new(width, height, rgb)),
-        ));
+        self.lay(rect, Layer::Lifted(Photo::new(width, height, rgb)));
     }
 
     /// Black at `alpha` over everything drawn so far in `rect`.
     pub fn shade(&mut self, rect: Rect, alpha: u8) {
-        self.overlays.push(Overlay::new(rect, Layer::Shade(alpha)));
+        self.lay(rect, Layer::Shade(alpha));
     }
 
     /// Rows from the top of a strike of the menu lettering to the top of
@@ -448,6 +469,7 @@ impl<'a> Canvas<'a> {
         let mut overlays = std::mem::take(&mut self.overlays);
         for overlay in &mut overlays {
             overlay.rect = overlay.rect.moved(self.origin);
+            overlay.clip = overlay.clip.map(|clip| clip.moved(self.origin));
             if let Layer::Words(words) = &mut overlay.layer {
                 words.x += self.origin as f32;
             }
@@ -491,6 +513,15 @@ impl<'a> Canvas<'a> {
     }
 
     pub fn fill(&mut self, rect: Rect, colour: Rgb) {
+        let rect = match self.clip {
+            Some(clip) => Rect::new(
+                rect.left.max(clip.left),
+                rect.top.max(clip.top),
+                rect.right.min(clip.right),
+                rect.bottom.min(clip.bottom),
+            ),
+            None => rect,
+        };
         let left = (rect.left + self.origin).max(0);
         let right = (rect.right + self.origin).min(self.stride as i32 - 1);
         for y in rect.top.max(0)..=rect.bottom.min(HEIGHT as i32 - 1) {
@@ -681,19 +712,17 @@ impl<'a> Canvas<'a> {
             (start + right as f32 * scale).ceil() as i32,
             (y + (height - self.cap as f32) * scale).ceil() as i32,
         );
-        self.overlays.push(Overlay::new(
-            rect,
-            Layer::Words(Words {
-                ink,
-                cap: self.cap,
-                x,
-                y,
-                align,
-                colour,
-                scale,
-                room,
-            }),
-        ));
+        let words = Words {
+            ink,
+            cap: self.cap,
+            x,
+            y,
+            align,
+            colour,
+            scale,
+            room,
+        };
+        self.lay(rect, Layer::Words(words));
     }
 
     /// How wide `text` is in the small print.

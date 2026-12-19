@@ -25,7 +25,11 @@ mod overlay;
 #[cfg(feature = "desktop")]
 mod pad;
 #[cfg(feature = "desktop")]
+mod pictures;
+#[cfg(feature = "desktop")]
 mod saves;
+#[cfg(feature = "desktop")]
+mod scroll;
 #[cfg(feature = "desktop")]
 mod ui;
 #[cfg(feature = "desktop")]

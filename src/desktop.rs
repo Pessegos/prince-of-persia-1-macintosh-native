@@ -34,14 +34,12 @@ use crate::{
     devmap::{self, DevMap},
     dialogs::{Files, Outcome, TITLE, choose, choose_folder, report},
     gallery::Gallery,
-    host::{
-        Notice, Pointer, file_url, initial_scale, keep_aspect, log, save_screenshot,
-        screenshot_dir, set_icon,
-    },
+    host::{Notice, Pointer, file_url, initial_scale, keep_aspect, log, screenshot_dir, set_icon},
     menu::{self, Command, GameMenu, Host, Page, Slider, View},
     menu_sound::{self, MenuSound, Note},
     overlay::{Layer, Overlay},
     pad::{self, Pads},
+    pictures::{Job, Writer},
     saves::{self, SaveBrowser},
     ui::{Answers, Canvas, Photo, Target},
     viewer::{self, Replay},
@@ -447,6 +445,10 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
         let scale = (out_w as f32 / width as f32).min(out_h as f32 / HEIGHT as f32);
         for overlay in overlays {
             let rect = overlay.rect;
+            canvas.set_clip_rect(overlay.clip.map(|clip| {
+                let (w, h) = (clip.right - clip.left + 1, clip.bottom - clip.top + 1);
+                sdl3::rect::Rect::new(clip.left, clip.top, w as u32, h as u32)
+            }));
             let (w, h) = (rect.right - rect.left + 1, rect.bottom - rect.top + 1);
             let dst =
                 sdl3::render::FRect::new(rect.left as f32, rect.top as f32, w as f32, h as f32);
@@ -528,6 +530,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             scale_mode(made, mode);
             canvas.copy(made, None, dst)?;
         }
+        canvas.set_clip_rect(None);
         if !canvas.present() {
             return Err(sdl3::get_error().into());
         }
@@ -676,6 +679,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
         channel.resume().is_ok().then_some(channel)
     });
     let mut hovered = None;
+    let writer = Writer::new();
     if let Some(stream) = &stream {
         prime_audio(stream)?;
         stream.resume()?;
@@ -961,13 +965,20 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 }
                 Event::MouseButtonUp {
                     mouse_btn: MouseButton::Left,
+                    clicks,
+                    x,
+                    y,
                     ..
                 } => match &mut menu {
-                    Some(open) => open.release(),
+                    Some(open) => {
+                        let (x, y) = logical_point(canvas.window().size(), x, y, place.0);
+                        let double = clicks > 0 && clicks % 2 == 0;
+                        action = open.let_go(i32::from(x) - place.1, y.into(), double);
+                    }
                     None => continue,
                 },
                 Event::MouseWheel { y, .. } => match &mut menu {
-                    Some(open) if y != 0.0 => open.wheel(if y > 0.0 { 1 } else { -1 }),
+                    Some(open) if y != 0.0 => open.wheel(y),
                     _ => continue,
                 },
                 Event::KeyDown {
@@ -997,7 +1008,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     if let Some(open) = &mut menu {
                         // A wide page starts some way into the window.
                         let (x, y) = (i32::from(x) - place.1, y.into());
-                        if open.held().is_none() {
+                        if open.held().is_none() && !open.holding() {
                             let target = open.pointed(&session, &host, x, y);
                             note = pointer_note(click, hovered, target).filter(|_| focus);
                             hovered = target;
@@ -1061,22 +1072,13 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                         } else {
                             (&clean, WIDTH, &[][..])
                         };
-                        let folder = shots_folder(dir, &prefs);
-                        let saved = save_screenshot(&folder, picture, width, over, scale);
-                        if let Err(error) = &saved {
-                            log(dir, error);
-                        }
-                        // As in the PoP2 port, the screenshots page shows the
-                        // new one itself; elsewhere a toast names it.
-                        match menu.as_mut().and_then(|open| open.gallery.as_mut()) {
-                            Some(gallery) => match &saved {
-                                Ok(name) => {
-                                    gallery.refresh(None, Some(name), &format!("Saved {name}"))
-                                }
-                                Err(error) => gallery.fail(error),
-                            },
-                            None => notice = Some(Notice::toast(shot_toast(&saved))),
-                        }
+                        writer.save(Job {
+                            folder: shots_folder(dir, &prefs),
+                            rgb: picture.clone(),
+                            width,
+                            overlays: over.to_vec(),
+                            scale,
+                        });
                     } else if key == Keycode::F2 && !typing && !naming {
                         note = Some(Note::Click);
                         if menu.as_ref().is_some_and(GameMenu::showing_gallery) {
@@ -1134,7 +1136,12 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                             }
                         } else {
                             let before = open.focused(&session, &host);
-                            action = open.key(key, shift, &session, &mut host);
+                            let ctrl = keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD);
+                            action = if ctrl && open.takes_ctrl(key) {
+                                open.ctrl(key)
+                            } else {
+                                open.key(key, shift, &session, &mut host)
+                            };
                             note = key_note(key, before, open.focused(&session, &host));
                         }
                         if open.page != page {
@@ -1303,7 +1310,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                         Ok(Outcome::Continue)
                     }
                     Command::SaveNew(ref name) => {
-                        let path = saves::new_path(&saves::folder(dir), name);
+                        let path = saves::new_save(&saves::folder(dir), name);
                         files.save(&mut session, &path).map(|()| {
                             notice = Some(saved(&path));
                             Outcome::Continue
@@ -1319,6 +1326,9 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                         }
                         Outcome::Continue
                     }),
+                    Command::Arrange(ref names) => {
+                        saves::write_order(&saves::folder(dir), names).map(|()| Outcome::Continue)
+                    }
                     Command::Overwrite(ref path) => files.save(&mut session, path).map(|()| {
                         notice = Some(saved(path));
                         Outcome::Continue
@@ -1446,18 +1456,14 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     }
                     Command::Capture => {
                         let (scale, _) = shot_settings(&prefs);
-                        let folder = shots_folder(dir, &prefs);
-                        let saved = save_screenshot(&folder, &clean, WIDTH, &[], scale);
-                        if let Some(gallery) = menu.as_mut().and_then(|open| open.gallery.as_mut())
-                        {
-                            match &saved {
-                                Ok(name) => {
-                                    gallery.refresh(None, Some(name), &format!("Saved {name}"))
-                                }
-                                Err(error) => gallery.fail(error),
-                            }
-                        }
-                        saved.map(|_| Outcome::Continue)
+                        writer.save(Job {
+                            folder: shots_folder(dir, &prefs),
+                            rgb: clean.clone(),
+                            width: WIDTH,
+                            overlays: Vec::new(),
+                            scale,
+                        });
+                        Ok(Outcome::Continue)
                     }
                     Command::ShotFolder => {
                         let start = shots_folder(dir, &prefs);
@@ -1682,6 +1688,22 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
         if !smoke && let Err(e) = viewer::keep(&mut prefs, dir, session.chapters) {
             report(canvas.window(), &e);
         }
+        // Screenshots are written away from here, so that a large one never
+        // holds up the game. As in the PoP2 port, the screenshots page shows
+        // the new one itself; elsewhere a toast names it.
+        while let Some(saved) = writer.saved() {
+            if let Err(error) = &saved {
+                log(dir, error);
+            }
+            match menu.as_mut().and_then(|open| open.gallery.as_mut()) {
+                Some(gallery) => match &saved {
+                    Ok(name) => gallery.refresh(None, Some(name), &format!("Saved {name}")),
+                    Err(error) => gallery.fail(error),
+                },
+                None => notice = Some(Notice::toast(shot_toast(&saved))),
+            }
+            dirty = true;
+        }
         if let Some(open) = &mut menu {
             dirty |= open.animate(Instant::now());
             if open.opens_chapter() {
@@ -1819,7 +1841,8 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
         }
         if !smoke {
             // A replay draws every frame, as the game does.
-            let stopped = stopped && !film_sound;
+            let moving = menu.as_ref().is_some_and(GameMenu::moving);
+            let stopped = stopped && !film_sound && !moving;
             std::thread::sleep(Duration::from_millis(if stopped { 16 } else { 4 }));
         }
     }
