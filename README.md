@@ -12,9 +12,9 @@ Download the build for your system under **Assets** on the [latest release page]
 - **Linux** and **Steam Deck** — Extract the `linux-x86_64.tar.gz` archive and run `pop1mac`. On the Deck, add it to Steam as a non-Steam game to play in Game Mode.
 - **macOS 11 or later** — Choose the `macos-arm64` ZIP for Apple silicon or `macos-x86_64` for Intel. Unzip it, move the app to Applications and open it. The app isn't notarised, so macOS refuses it the first time: go to **System Settings → Privacy & Security** and choose **Open Anyway**.
 
-On first launch, select **one** disk image. You don't need to mount it. Both have the same Macintosh game files.
+On first launch, select **one** disk image. You don't need to mount it. Both have the same Macintosh version of the game.
 
-- **Macintosh + DOS (recommended)** — [`PRINCECD.ISO` (29.3 MB)](https://drive.google.com/file/d/1U5DZwSU4iS0_TsDeK4L2lkkdLI8YZNru/view) from the **Prince of Persia CD Collection**. It works with my PoP2 port too. On [PopUW](https://popuw.com/download2.html), look for **DOS and Macintosh 1 & 2**.
+- **Macintosh + DOS (recommended)** — [`PRINCECD.ISO` (29.3 MB)](https://drive.google.com/file/d/1U5DZwSU4iS0_TsDeK4L2lkkdLI8YZNru/view) from the **Prince of Persia CD Collection**. It also gives the menus the lettering from *Prince of Persia 2*, and works with my PoP2 port too. On [PopUW](https://popuw.com/download2.html), look for **DOS and Macintosh 1 & 2**.
 - **Macintosh only** — [`PoP1.hfs` (5 MB)](https://www.popot.org/get_the_games/software/PoP1.hfs) from [PoPOT](https://www.popot.org/get_the_games.php?game=1_Mac). Choose the single disk, not the two 1.2 MB ones.
 
 The port accepts `.hfs`, `.hfv`, `.dsk`, `.img`, `.iso`, `.toast`, `.cdr` and uncompressed `.dmg` files containing the original Macintosh HFS volume. DiskCopy (`.image`, `.dc42`) and MacBinary (`.bin`) copies work too. If yours is inside a ZIP or another archive, extract it first. A DOS-only CD won't work.
