@@ -92,6 +92,12 @@ fn button_rects(labels: [i32; 5], spread: i32) -> [Rect; 5] {
     rects
 }
 
+/// A file's name as the page shows it: the menu lettering may have no
+/// underscore, and the PoP2 port shows spaces instead.
+fn spaced(name: &str) -> String {
+    name.replace('_', " ")
+}
+
 pub enum Reply {
     None,
     Back,
@@ -672,7 +678,7 @@ impl Gallery {
             );
             self.picture(canvas, shot, inside);
             // Its name, and its size and weight under it, as in the PoP2 port.
-            let name = canvas.small_fit(&shot.name, preview.width(), Cut::Middle);
+            let name = canvas.small_fit(&spaced(&shot.name), preview.width(), Cut::Middle);
             let at = (preview.left, preview.bottom + 6);
             let room = Some(preview.width());
             canvas.small(&name, at, ui::ACCENT, Align::Left, room);
@@ -689,7 +695,7 @@ impl Gallery {
             // Under the pictures, over the buttons.
             let at = (GRID_LEFT, PANEL.bottom - 41);
             let room = Some(preview.left - GRID_LEFT - 2);
-            canvas.small(&self.status, at, colour, Align::Left, room);
+            canvas.small(&spaced(&self.status), at, colour, Align::Left, room);
         }
         self.buttons.set(button_rects(
             BUTTONS.map(|button| canvas.small_width(self.label(button))),
@@ -740,9 +746,9 @@ impl Gallery {
             ui::ACCENT,
             Align::Centre,
         );
-        let name = self.shot().map_or("", |s| s.name.as_str());
+        let name = self.shot().map_or(String::new(), |s| spaced(&s.name));
         canvas.text(
-            name,
+            &name,
             middle,
             dialog.top + 57,
             ui::TEXT,
@@ -930,6 +936,7 @@ mod tests {
         assert_eq!(gallery.shots.len(), 9);
         assert_eq!(gallery.shots[0].name, "Shot 8.png");
         assert_eq!(short_date("17 Dec 2026  02:57"), "17 Dec 02:57");
+        assert_eq!(spaced("PoP1_2026_1.png"), "PoP1 2026 1.png");
         let read = |g: &Gallery| g.shots.iter().filter(|s| s.photo.is_some()).count();
         assert_eq!(read(&gallery), ROWS * COLUMNS);
         let photo = gallery.shots[0].photo.as_ref().unwrap();
