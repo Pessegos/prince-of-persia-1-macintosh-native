@@ -2,28 +2,70 @@
 
 I'm rebuilding the 1992 Macintosh version of *Prince of Persia* in Rust for Linux, macOS and Windows. This is an early playable build of the 640 × 400 colour version.
 
-## Playing
+<br/>
 
-Download the package for your system under **Assets** on the [latest release](https://github.com/Pessegos/prince-of-persia-1-macintosh-native/releases/latest).
+## Download & Play
 
-- **Windows**: extract the `windows-x64` ZIP and run `pop1mac.exe`.
-- **macOS 11 or later**: unzip `macos-arm64` for Apple silicon or `macos-x86_64` for Intel, then move the app to Applications and open it. The app isn't notarised, so macOS refuses it the first time: go to **System Settings → Privacy & Security** and choose **Open Anyway**.
-- **Linux** and **Steam Deck**: extract the `linux-x86_64` archive and run `pop1mac`. On the Deck, add it to Steam as a non-Steam game to play in Game Mode.
+Download the build for your system under **Assets** on the [latest release page](https://github.com/Pessegos/prince-of-persia-1-macintosh-native/releases/latest).
 
-On first launch, select your own Macintosh 1.0 disk image (`.hfs`) or Prince CD Collection image (`.iso`). DiskCopy and MacBinary copies work too. The original game files aren't included.
+- **Windows** — Extract the `windows-x64` ZIP and run `pop1mac.exe`.
+- **Linux** and **Steam Deck** — Extract the `linux-x86_64.tar.gz` archive and run `pop1mac`. On the Deck, add it to Steam as a non-Steam game to play in Game Mode.
+- **macOS 11 or later** — Choose the `macos-arm64` ZIP for Apple silicon or `macos-x86_64` for Intel. Unzip it, move the app to Applications and open it. The app isn't notarised, so macOS refuses it the first time: go to **System Settings → Privacy & Security** and choose **Open Anyway**.
 
-Use the **arrow keys** to move, jump and climb. Hold **Shift** to step carefully or grab a ledge. Press it to pick up items or strike. **Esc** pauses the game and **Space** shows the time remaining. **F1** opens the game menu, as in my PoP2 port, to save and load, change the options or choose your own keys and controller buttons. There you can also give a jump forward, left or right a button or key of its own; **7** and **9** on the keypad already jump left and right. The **Controls** page draws the keyboard and the controller from my PoP2 port and lights what you press. The Prince moves at the faster pace of the PC version, the same one-byte change I used in my Mini vMac pack. **Options → Game speed → Macintosh** brings back the original pace. Saved games keep the Mac's format, so the original game can open them too.
+On first launch, select **one** disk image. You don't need to mount it.
 
-Controllers work too: the d-pad or left stick runs, **A** jumps, **B** crouches, **RB** or the right trigger steps carefully, **X** strikes, **Y** shows the time, **View** pauses and **Menu** opens the game menu. Holding both sticks in restarts the level. **Alt+Enter** switches to full screen, **Alt+T** mutes the sound and **F8** saves a screenshot to your Pictures folder, and **F2** shows the screenshots you have taken. The other shortcuts use **Alt** too: **Alt+N** new game, **Alt+S** save, **Alt+O** load, **Alt+R** restart the level, **Alt+M** music, **Alt+P** options, **Alt+K** controls, **Alt+H** Hall of Fame, **Alt+Q** quit. The **Options** page holds the volume controls, lets you turn off the copy protection and can give some levels the colours of DOS versions 1.3 and 1.4. **Potion size → Proportional** makes the potions smaller next to the Prince, closer to how they look in *Prince of Persia 2*. The menus have the same quiet sounds as my PoP2 port, which **Sound settings** can turn off.
+- **Prince of Persia CD Collection** — [`PRINCECD.ISO` (29.3 MB)](https://drive.google.com/file/d/1U5DZwSU4iS0_TsDeK4L2lkkdLI8YZNru/view), the same one my PoP2 port uses.
+- **Macintosh 1.0 disk** — Your own `.hfs` image. DiskCopy and MacBinary copies work too.
 
-A few things are brought over from my PoP2 port and are always on. Holding **Up** while running keeps taking running jumps, and **Up** just after the Prince starts to run waits for the running jump. A jump, a careful step or a climb leads straight into the next move, without the moment the Prince used to stand still in between, and the sword and the careful step answer at once. **Ctrl** (or **X**) draws the sword while the Prince stands still, even with nobody around, and it stays out until you press **Down**. Pressing **Down** while the Prince puts his sword away after a fight no longer makes him crouch afterwards.
+The port doesn't include or automatically download the game files.
 
-**F3** opens the developer tools I use for testing. Their map shows every room of a level, and clicking one starts the level there. **Peaceful** sets the guards aside, and in **God mode** nothing takes the Prince's life: there **K** defeats the guard in the room, **+** and **-** change the time by a minute and **Alt+Shift+T** adds a life. Both last until you quit.
+<br/>
 
-## Building
+## Default Controls
 
-With stable Rust, CMake and a C compiler installed, run `cargo build --release --locked`. The [build workflow](.github/workflows/native.yml) lists the Linux dependencies. Run `cargo test --locked` to test without the original game files.
+| Key               | Controller        | Action                                  |
+| ----------------- | ----------------- | --------------------------------------- |
+| Left / Right      | D-pad, left stick | Run, turn or move in sword mode         |
+| Up                | A, up             | Jump, climb or block with the sword     |
+| Down              | B, down           | Crouch, climb down or sheathe the sword |
+| Shift + Direction | RB/RT + direction | Careful step                            |
+| Shift             | RB, RT            | Grab a ledge, pick up items or strike   |
+| Ctrl              | X                 | Draw the sword or strike                |
+| Num 7 / Num 9     |                   | Jump left / jump right                  |
+| Space             | Y                 | Show the time left                      |
+| Esc               | View              | Pause the game                          |
+| F1                | Menu              | Game Menu                               |
+|                   | Hold LS + RS      | Restart the level                       |
+| Alt + P           |                   | Options                                 |
+| Alt + K           |                   | Controls                                |
+| Alt + C           |                   | Cutscene Viewer                         |
+| Alt + T           |                   | Mute or unmute all audio                |
+| Alt + M           |                   | Toggle music                            |
+| Alt + Enter       |                   | Toggle fullscreen                       |
+| F2                |                   | Screenshots                             |
+| F3                |                   | Developer Tools                         |
+| F8                |                   | Take a clean screenshot                 |
+| Shift + F8        |                   | Take a screenshot including menus       |
+
+These are the defaults. Keys and controller buttons can be changed in F1 > Controls, where a forward jump can also have a key or button of its own. PlayStation and Nintendo controllers use the same positions (for example, A is Cross on PlayStation).
+
+The F1 menu also includes the rest of the shortcuts for starting or restarting a game, saving and loading, the Hall of Fame and version info. Audio, fullscreen, game speed and the other settings are in F1 > Options.
+
+<br/>
+
+## Development
+
+The port is written in Rust, with the code in `src/`. To build it, you'll need stable Rust, CMake and a C compiler. The [build workflow](.github/workflows/native.yml) lists the extra packages for Linux.
+
+```sh
+cargo build --release --locked
+cargo test --locked
+```
+
+The tests don't need the original game files.
+
+<br/>
 
 ## License
 
-The port's code is under the [MIT License](LICENSE). It doesn't cover *Prince of Persia* itself: the game's files, art, sound and music aren't included.
+The port's code is licensed under [MIT](LICENSE). Original game content is not covered by that license.
