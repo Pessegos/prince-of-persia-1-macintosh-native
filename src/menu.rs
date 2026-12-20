@@ -259,6 +259,11 @@ const SPEEDS: [&str; 2] = ["Macintosh", "DOS"];
 const ROW: i32 = 22;
 const HEADING: i32 = 24;
 const BACK_GAP: i32 = 10;
+/// The Display page's help over Back: two lines, and the room over them that
+/// the open list of filters takes.
+const HELP: i32 = 36;
+const HELP_LINE: i32 = 18;
+const LIST_ROOM: i32 = 44;
 const WIDTH: i32 = 432;
 /// Sliders and choices stand in one column after the longest label.
 const VALUE_LEFT: i32 = 164;
@@ -330,6 +335,66 @@ pub struct GameMenu {
 pub struct View<'a> {
     pub session: &'a Session,
     pub host: &'a Host,
+}
+
+/// How many times larger than the game's a picture of this size is.
+fn times((width, height): (u32, u32)) -> f64 {
+    let (across, down) = (pop1mac::screen::WIDTH, pop1mac::screen::HEIGHT);
+    (f64::from(width) / across as f64).max(f64::from(height) / down as f64)
+}
+
+/// The same as the Display page says it. A window a pixel short of twice the
+/// size does not claim to be just that.
+fn scale_label(picture: (u32, u32)) -> String {
+    let times = times(picture);
+    let rounded = (times * 100.0).round() / 100.0;
+    if times.fract() == 0.0 {
+        format!("{times}x")
+    } else if rounded.fract() == 0.0 {
+        format!("{times:.3}x")
+    } else {
+        format!("{times:.2}x")
+    }
+}
+
+/// What the Display page says of a row over its Back button, in the PoP2
+/// port's words. With the list of filters open, `choice` is the one lit.
+fn display_help(item: Item, choice: Option<usize>, host: &Host) -> &'static [&'static str] {
+    match item {
+        Item::Filter => {
+            let lit = choice.and_then(|index| Filter::ALL.get(index));
+            match lit.copied().unwrap_or(host.filter) {
+                Filter::Macintosh | Filter::Arcade if host.no_tubes => {
+                    &["This filter could not start.", "Using Original for now."]
+                }
+                Filter::Original => &[
+                    "Shows the original pixel edges",
+                    "without smoothing or glow.",
+                ],
+                Filter::Sharp if times(host.picture).fract() == 0.0 => &[
+                    "Softens uneven pixel edges.",
+                    "Looks like Original at this size.",
+                ],
+                Filter::Sharp => &[
+                    "Softens uneven pixel edges",
+                    "while keeping fine details sharp.",
+                ],
+                Filter::Macintosh => {
+                    &["Fine scanlines and a subtle glow", "around bright details."]
+                }
+                Filter::Arcade => &["Bolder scanlines, richer colors", "and a stronger glow."],
+            }
+        }
+        Item::IntegerScaling => &[
+            "Keeps every pixel the same size.",
+            "May leave larger black borders.",
+        ],
+        Item::Preview => &[
+            "Switch filters with Left and Right.",
+            "Up or Down changes the scale.",
+        ],
+        _ => &["Changes are saved automatically."],
+    }
 }
 
 impl GameMenu {
@@ -645,8 +710,17 @@ impl GameMenu {
             Page::Tools => TOOLS,
             _ => Rect::centred(
                 WIDTH,
-                36 + self.headings().len() as i32 * HEADING + rows * ROW + BACK_GAP + 14,
+                36 + self.headings().len() as i32 * HEADING + rows * ROW + self.back_gap() + 14,
             ),
+        }
+    }
+
+    /// How far Back stands from the rows over it.
+    fn back_gap(&self) -> i32 {
+        if self.page == Page::Display {
+            LIST_ROOM + HELP + BACK_GAP
+        } else {
+            BACK_GAP
         }
     }
 
@@ -672,7 +746,7 @@ impl GameMenu {
                     .count() as i32;
             if index + 1 == rows {
                 let middle = (left + right) / 2;
-                top += BACK_GAP;
+                top += self.back_gap();
                 return Rect::new(middle - 66, top, middle + 66, top + ROW + 2);
             }
         }
@@ -1360,6 +1434,23 @@ impl GameMenu {
                 canvas.text("CRT unavailable", right, y, ui::ERROR, Align::Right, None);
             }
         }
+        if self.page == Page::Display {
+            let item = selected.map_or(Item::Back, |row| row.item);
+            let lines = display_help(item, self.dropdown, view.host);
+            let back = self.row_rect(count - 1, count).top;
+            let room = HELP
+                + BACK_GAP
+                + if self.dropdown.is_none() {
+                    LIST_ROOM
+                } else {
+                    0
+                };
+            let first = back - room / 2 - HELP_LINE * (lines.len() as i32 - 1) / 2;
+            let colour = ui::mix(ui::MUTED, ui::WHITE, 0.3);
+            for (line, y) in lines.iter().zip((first..).step_by(HELP_LINE as usize)) {
+                canvas.text_middle(line, middle, y, colour, panel.width() - 32);
+            }
+        }
         if self.page != Page::Menu {
             let back = self.row_rect(count - 1, count);
             canvas.button(back, rows[count - 1].label, self.focus == count - 1);
@@ -1483,15 +1574,18 @@ impl GameMenu {
             );
             return;
         }
-        if !row.shortcut.is_empty() {
-            canvas.text(
-                &row.shortcut,
-                right,
-                y,
-                colour,
-                Align::Right,
-                Some(right - end - 12),
-            );
+        if row.shortcut.is_empty() {
+            return;
+        }
+        let room = Some(right - end - 12);
+        canvas.text(&row.shortcut, right, y, colour, Align::Right, room);
+        if row.item == Item::IntegerScaling {
+            // How much larger that size is, a dot between the two: the
+            // lettering has none.
+            let dot = right - canvas.text_width(&row.shortcut) - 9;
+            canvas.fill(Rect::new(dot - 1, y + 4, dot + 1, y + 6), ui::MUTED);
+            let scale = scale_label(view.host.picture);
+            canvas.text(&scale, dot - 9, y, ui::ACCENT, Align::Right, None);
         }
     }
 
@@ -1976,6 +2070,44 @@ mod tests {
                 assert_eq!(menu.back(), (!from_menu).then_some(Close), "{page:?}");
             }
         }
+    }
+
+    #[test]
+    fn the_display_page_says_what_each_choice_does_and_how_large_the_picture_is() {
+        for (picture, label) in [
+            ((1728, 1080), "2.70x"),
+            ((1280, 800), "2x"),
+            ((1278, 799), "1.998x"),
+            ((3200, 2000), "5x"),
+            ((500, 312), "0.78x"),
+        ] {
+            assert_eq!(scale_label(picture), label);
+        }
+        let mut host = Host {
+            filter: Filter::Sharp,
+            picture: (1728, 1080),
+            ..Host::default()
+        };
+        let help = |item, choice, host: &Host| display_help(item, choice, host).join(" ");
+        assert!(help(Item::Filter, None, &host).contains("keeping fine details"));
+        host.picture = (1280, 800);
+        assert!(help(Item::Filter, None, &host).contains("Looks like Original"));
+        // An open list tells of the filter that is lit, not of the one kept.
+        assert!(help(Item::Filter, Some(0), &host).contains("original pixel edges"));
+        assert!(help(Item::Filter, Some(2), &host).contains("Fine scanlines"));
+        assert!(help(Item::Filter, Some(3), &host).contains("Bolder scanlines"));
+        host.no_tubes = true;
+        assert!(help(Item::Filter, Some(3), &host).contains("Using Original"));
+        assert!(help(Item::Filter, Some(1), &host).contains("Softens"));
+        assert!(help(Item::IntegerScaling, None, &host).contains("black borders"));
+        assert!(help(Item::Preview, None, &host).contains("Left and Right"));
+        assert!(help(Item::Back, None, &host).contains("saved automatically"));
+        // The open list ends over the help, and that over Back.
+        let mut menu = GameMenu::new(Page::Display);
+        menu.dropdown = Some(0);
+        let (last, back) = (menu.dropdown_rect(4, 3), menu.row_rect(3, 4));
+        assert!(last.bottom <= back.top - BACK_GAP - HELP);
+        assert!(menu.panel(4).bottom <= 384);
     }
 
     #[test]

@@ -23,9 +23,9 @@ fn level_gain(percent: u8) -> f32 {
 pub enum Filter {
     /// Hard edges, some pixels a screen pixel wider than others when the
     /// size is not a whole multiple.
+    #[default]
     Original,
     /// Pixels all of one size, blended where two meet inside a screen pixel.
-    #[default]
     Sharp,
     /// A fine Macintosh monitor.
     Macintosh,
@@ -87,6 +87,12 @@ impl Preferences {
     /// never stops the game.
     pub fn parse(text: &str) -> Self {
         let mut prefs = Self::default();
+        // The picture was always Sharp before there were filters, and a
+        // player from then keeps it.
+        let filters = |line: &str| line.split('=').next().map(str::trim) == Some("display filter");
+        if text.contains('=') && !text.lines().any(filters) {
+            prefs.filter = Filter::Sharp;
+        }
         for line in text.lines() {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
@@ -229,6 +235,22 @@ impl Preferences {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_player_starts_with_the_original_picture_and_an_old_one_keeps_theirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let new = Preferences::read(dir.path()).unwrap();
+        assert_eq!((new.filter, new.integer_scaling), (Filter::Original, false));
+        // Written before there were filters, when the picture was Sharp.
+        let old = Preferences::parse("fullscreen = on\nscreenshot scale = 2\n");
+        assert_eq!((old.filter, old.integer_scaling), (Filter::Sharp, false));
+        old.write(dir.path()).unwrap();
+        assert_eq!(Preferences::read(dir.path()).unwrap().filter, Filter::Sharp);
+        for (filter, key) in Filter::ALL.into_iter().zip(Filter::KEYS) {
+            let text = format!("fullscreen = on\n display filter={key} \n");
+            assert_eq!(Preferences::parse(&text).filter, filter);
+        }
+    }
 
     #[test]
     fn a_missing_file_gives_the_defaults() {
