@@ -4,7 +4,7 @@
 use crate::{
     bindings::{Buttons, Keys, Pad, Style},
     controls::{self, Controls},
-    gallery::{self, Gallery},
+    gallery::{self, Gallery, ShotSettings},
     pad,
     saves::{self, SaveBrowser},
     ui::{self, Align, Answers, Canvas, Rect, Target},
@@ -89,12 +89,12 @@ pub enum Command {
     Screenshots,
     /// Open the F2 page of screenshots.
     Gallery,
-    /// Save the game's picture as F8 would.
+    /// Save a picture as the F2 page is set to.
     Capture,
     /// Choose another folder for screenshots.
     ShotFolder,
-    /// F8's size, in multiples of the picture, and whether it keeps menus.
-    ShotSettings(usize, bool),
+    /// How screenshots are taken.
+    Shots(ShotSettings),
     Controller,
     /// Open the F3 map of the level.
     Map,
@@ -1954,7 +1954,7 @@ fn notice_at(canvas: &mut Canvas<'_>, text: &str, top: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::overlay::{Layer, compose};
+    use crate::{overlay::Layer, scene::Scene};
 
     #[test]
     fn volume_keys_move_to_the_next_five_or_a_single_percent() {
@@ -2198,7 +2198,12 @@ mod tests {
         assert!(words.rect.left >= 8 && shadow.rect.right <= plate.rect.right);
         drop(canvas);
         // Half dark under the words, over the page and the photo alike.
-        let shown = compose(&pixels, w, &overlays, 1);
+        let shown = Scene {
+            game: pixels,
+            page: None,
+            overlays,
+        }
+        .picture(1, Filter::Original);
         let at = |x: usize, y: usize| shown[(y * w + x) * 3];
         assert_eq!((at(150, 381), at(5, 381)), (100, 25));
         assert_eq!((at(150, 300), at(5, 310)), (200, 50));

@@ -19,7 +19,7 @@ use sdl3::{
     messagebox::{MessageBoxFlag, show_simple_message_box},
     mouse::MouseButton,
     pixels::PixelFormat,
-    render::{Texture, TextureCreator},
+    render::{Texture, TextureCreator, WindowCanvas},
     sys::surface::SDL_ScaleMode,
     video::WindowContext,
 };
@@ -35,16 +35,17 @@ use crate::{
     devmap::{self, DevMap},
     dialogs::{Files, Outcome, TITLE, choose, choose_folder, report},
     display::Frame,
-    gallery::Gallery,
+    gallery::{Gallery, ShotSettings},
     host::{Notice, Pointer, file_url, initial_scale, keep_aspect, log, screenshot_dir, set_icon},
     keypad::HeldShift,
     menu::{self, Command, GameMenu, Host, Page, Slider, View},
     menu_sound::{self, MenuSound, Note},
-    overlay::{Layer, Overlay, compose},
+    overlay::{Layer, Overlay},
     pad::{self, Pads},
-    pictures::{Job, Writer},
+    pictures::{Job, Shot, Writer},
     saves::{self, SaveBrowser},
-    tube::{self, Monitor, Tube},
+    scene::{Area, BACKDROP, Glass, Layout, Scene, Sheet},
+    tube,
     ui::{Answers, Canvas, Photo, Target},
     viewer::{self, Replay},
 };
@@ -396,54 +397,39 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     let creator = canvas.texture_creator();
     let mut texture =
         creator.create_texture_streaming(PixelFormat::RGB24, WIDTH as u32, HEIGHT as u32)?;
-    let mut pixels = vec![0; WIDTH * HEIGHT * 3];
     // The picture as the game drew it, before menus and notices.
-    let mut clean = pixels.clone();
-    // What the window drew sharp over the page, for F8 to keep too.
-    let mut shown: Vec<Overlay> = Vec::new();
+    let mut clean = vec![0; WIDTH * HEIGHT * 3];
+    // What the window shows, for screenshots to show too.
+    let mut scene = Scene::plain(clean.clone());
     let mut place = Place::default();
-    let mut texture_width = WIDTH;
-    // The picture on a tube, at the window's own size. If the window cannot
+    // The scene on a tube, at the window's own size. If the window cannot
     // take one, the plain picture stays until the game starts again.
-    let mut monitor = Monitor::default();
+    let mut glass = Glass::default();
     let mut lit = None;
     let no_tubes = std::cell::Cell::new(false);
+    // A page with a layout of its own, over the game.
+    let mut sheet: Option<Texture> = None;
     // Photos in a page (save previews, screenshots) at their own size, kept
     // while they are shown.
-    let mut sharp: Vec<(*const u8, sdl3::render::Texture)> = Vec::new();
-    let mut present = |canvas: &mut sdl3::render::WindowCanvas,
-                       pixels: &[u8],
-                       overlays: &[Overlay],
-                       place: Place|
-     -> Result<()> {
-        let width = place.units;
-        if width != texture_width {
-            texture = creator.create_texture_streaming(
-                PixelFormat::RGB24,
-                width as u32,
-                HEIGHT as u32,
-            )?;
-            texture_width = width;
-        }
+    let mut sharp: Vec<(*const u8, Texture)> = Vec::new();
+    let mut present = |canvas: &mut WindowCanvas, scene: &Scene, place: Place| -> Result<()> {
         // Full screen bars stay black whatever the map drew last.
         canvas.set_draw_color(sdl3::pixels::Color::BLACK);
         canvas.clear();
-        let frame = place.frame(canvas.output_size()?);
+        let window = canvas.output_size()?;
+        let (frame, game) = (place.frame(window), place.game(window));
         let within = |x: f32, y: f32, width: f32, height: f32| {
             let (x, y, width, height) = frame.rect(x, y, width, height);
             sdl3::render::FRect::new(x, y, width, height)
         };
-        let whole = within(0.0, 0.0, width as f32, HEIGHT as f32);
         let mode = plain_mode(place.filter);
-        let tube = tube::of(place.filter).filter(|_| !no_tubes.get());
         let mut on_tube = false;
-        if let Some(tube) = tube {
-            // The tube shows what lies over the page too.
-            let page = compose(pixels, width, overlays, 1);
-            let size = (frame.width, frame.height);
-            match light_up(&creator, &mut lit, &mut monitor, &page, tube, size) {
+        if let Some(tube) = tube::of(place.filter).filter(|_| !no_tubes.get()) {
+            let layout = Layout::new(frame, game);
+            let (pixels, changed) = glass.show(scene, tube, layout);
+            match upload(&creator, &mut lit, pixels, layout.size, changed) {
                 Ok(lit) => {
-                    canvas.copy(lit, None, whole)?;
+                    canvas.copy(lit, None, whole(&frame))?;
                     on_tube = true;
                 }
                 Err(error) => {
@@ -453,11 +439,21 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             }
         }
         if !on_tube {
-            texture.update(None, pixels, width * 3)?;
+            if scene.page.is_some() {
+                let [r, g, b] = BACKDROP;
+                canvas.set_draw_color(sdl3::pixels::Color::RGB(r, g, b));
+                canvas.fill_rect(whole(&frame))?;
+            }
+            texture.update(None, &scene.game, WIDTH * 3)?;
             scale_mode(&mut texture, mode);
-            canvas.copy(&texture, None, whole)?;
+            canvas.copy(&texture, None, whole(&game))?;
+            if let Some(page) = &scene.page {
+                let made = sheet_texture(&creator, &mut sheet, page)?;
+                scale_mode(made, mode);
+                canvas.copy(made, None, whole(&frame))?;
+            }
         }
-        let overlays = if on_tube { &[] } else { overlays };
+        let overlays = if on_tube { &[] } else { &scene.overlays[..] };
         sharp.retain(|(key, _)| {
             overlays
                 .iter()
@@ -541,11 +537,14 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 canvas.copy(made, None, dst)?;
                 continue;
             }
-            // Shrinking averages; growing keeps the pixels square.
+            // Shrinking averages; growing is for the filter to say, unless
+            // the photo goes without.
             let mode = if w as f32 * scale < photo.width as f32 {
                 SDL_ScaleMode::LINEAR
-            } else {
+            } else if overlay.plain {
                 SDL_ScaleMode::PIXELART
+            } else {
+                mode
             };
             scale_mode(made, mode);
             canvas.copy(made, None, dst)?;
@@ -558,7 +557,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     };
     if !smoke {
         canvas.window_mut().show();
-        present(&mut canvas, &pixels, &[], place)?;
+        present(&mut canvas, &scene, place)?;
     }
 
     let stream = match open_audio(&sdl) {
@@ -571,10 +570,10 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     };
     if smoke {
         // Exercise the packaged video, audio and input paths on a fresh install.
-        for (i, pixel) in pixels.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+        for (i, pixel) in scene.game.as_chunks_mut::<3>().0.iter_mut().enumerate() {
             pixel[i % 3] = 255;
         }
-        present(&mut canvas, &pixels, &[], place)?;
+        present(&mut canvas, &scene, place)?;
         if let Some(stream) = &stream {
             stream.put_data_f32(&[0.0; 480])?;
             stream.resume()?;
@@ -669,6 +668,8 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
     let mut menu: Option<GameMenu> = None;
     // F3 opens the development map over the frozen game.
     let mut painter = devmap::Painter::new(&creator, &menu_font);
+    // The map as a tube shows it.
+    let mut map_lit = None;
     let mut map: Option<DevMap> = None;
     let mut map_level = 1;
     let mut dirty = true;
@@ -777,6 +778,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             {
                 map_level = view.level;
                 painter.release();
+                map_lit = None;
                 dirty = true;
             }
             if let Some(view) = map.as_mut()
@@ -876,6 +878,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 }
                 if map.is_none() {
                     painter.release();
+                    map_lit = None;
                 }
                 dirty = true;
                 continue;
@@ -1099,21 +1102,28 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     } else if alt && key == Keycode::T && !typing && !naming {
                         action = Some(Command::Mute);
                     } else if key == Keycode::F8 {
-                        // Shift+F8 does the opposite of the page's "With menus".
-                        let (scale, with_menus) = shot_settings(&prefs);
-                        // With them it has the filter too, at its own size.
-                        let (picture, width, over, filter) = if with_menus != shift {
-                            (&pixels, place.units, &shown[..], place.filter)
-                        } else {
-                            (&clean, WIDTH, &[][..], Filter::Original)
+                        // The game alone, or with Shift what the window shows,
+                        // whatever the screenshots page is set to.
+                        let scale = ShotSettings::read(&prefs).scale;
+                        let (shot, filter) = match &map {
+                            _ if !shift => {
+                                (Shot::Scene(Scene::plain(clean.clone())), Filter::Original)
+                            }
+                            Some(view) => {
+                                let mut draw =
+                                    |canvas: &mut _| painter.draw(canvas, view, &menu_font);
+                                let across = view.across(canvas.output_size()?) * scale;
+                                let size = (across, HEIGHT * scale);
+                                let page = drawn_apart(&creator, &mut canvas, size, &mut draw)?;
+                                (Shot::Drawn(page), host.filter)
+                            }
+                            None => (Shot::Scene(scene.clone()), place.filter),
                         };
                         writer.save(Job {
                             folder: shots_folder(dir, &prefs),
-                            rgb: picture.clone(),
-                            width,
-                            overlays: over.to_vec(),
+                            shot,
                             scale,
-                            filter,
+                            filter: shown_filter(&host, filter),
                         });
                     } else if key == Keycode::F2 && !typing && !naming {
                         note = Some(Note::Click);
@@ -1495,23 +1505,30 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                         Ok(Outcome::Continue)
                     }
                     Command::Gallery => {
-                        let (scale, with_menus) = shot_settings(&prefs);
+                        let settings = ShotSettings::read(&prefs);
                         let back = menu.as_ref().is_some_and(|open| open.page == Page::Menu);
-                        let gallery =
-                            Gallery::new(shots_folder(dir, &prefs), scale, with_menus, back);
+                        let gallery = Gallery::new(shots_folder(dir, &prefs), settings, back);
                         menu.get_or_insert_with(|| GameMenu::new(Page::Shots))
                             .show_gallery(gallery);
                         Ok(Outcome::Continue)
                     }
                     Command::Capture => {
-                        let (scale, _) = shot_settings(&prefs);
+                        let settings = ShotSettings::read(&prefs);
+                        let shot = if settings.menus {
+                            scene.clone()
+                        } else {
+                            Scene::plain(clean.clone())
+                        };
+                        let filter = if settings.filter {
+                            shown_filter(&host, host.filter)
+                        } else {
+                            Filter::Original
+                        };
                         writer.save(Job {
                             folder: shots_folder(dir, &prefs),
-                            rgb: clean.clone(),
-                            width: WIDTH,
-                            overlays: Vec::new(),
-                            scale,
-                            filter: Filter::Original,
+                            shot: Shot::Scene(shot),
+                            scale: settings.scale,
+                            filter,
                         });
                         Ok(Outcome::Continue)
                     }
@@ -1531,10 +1548,14 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                             Err(e) => Err(e),
                         }
                     }
-                    Command::ShotSettings(scale, with_menus) => {
-                        prefs.set("screenshot scale", &scale.to_string());
-                        prefs.set("screenshot menus", if with_menus { "on" } else { "off" });
-                        prefs.write(dir).map(|()| Outcome::Continue)
+                    Command::Shots(settings) => {
+                        settings.store(&mut prefs);
+                        if let Err(error) = prefs.write(dir) {
+                            log(dir, &error);
+                            let gallery = menu.as_mut().and_then(|open| open.gallery.as_mut());
+                            gallery.into_iter().for_each(Gallery::unsaved);
+                        }
+                        Ok(Outcome::Continue)
                     }
                     Command::Screenshots => {
                         let folder = shots_folder(dir, &prefs);
@@ -1817,6 +1838,13 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
         }
         if dirty && let Some(view) = &map {
             painter.draw(&mut canvas, view, &menu_font)?;
+            if let Some(tube) = tube::of(shown_filter(&host, host.filter)) {
+                let (mut pixels, size) = read_back(&canvas)?;
+                let lines = view.down((size.0 as u32, size.1 as u32));
+                tube::cover(&mut pixels, size.0, tube, lines);
+                let seen = upload(&creator, &mut map_lit, &pixels, size, Area::all(size))?;
+                canvas.copy(seen, None, None)?;
+            }
             if !canvas.present() {
                 return Err(sdl3::get_error().into());
             }
@@ -1847,49 +1875,29 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                 .as_mut()
                 .filter(|_| replay.is_none())
                 .and_then(|open| open.lay_out(units as i32));
-            let page_width = match wide {
-                Some((spread, shift)) => {
-                    place = Place {
-                        units,
-                        shift,
-                        ..Place::default()
-                    };
-                    WIDTH as i32 + spread
-                }
-                None => {
-                    // Pages that can be wide keep their own layout at any size.
-                    let own = menu.as_ref().is_some_and(GameMenu::own_layout) && replay.is_none();
-                    let tried = menu.as_ref().and_then(|open| open.preview);
-                    place = if own {
-                        Place::default()
-                    } else {
-                        let (filter, whole) = tried.unwrap_or((host.filter, host.integer_scaling));
-                        Place {
-                            whole,
-                            filter,
-                            ..Place::default()
-                        }
-                    };
-                    WIDTH as i32
-                }
+            // Pages that can be wide keep their own layout at any size.
+            let own = menu.as_ref().is_some_and(GameMenu::own_layout) && replay.is_none();
+            let tried = menu.as_ref().and_then(|open| open.preview);
+            let (filter, whole) = tried.unwrap_or((host.filter, host.integer_scaling));
+            let (spread, shift) = wide.unwrap_or_default();
+            place = Place {
+                units: if wide.is_some() { units } else { WIDTH },
+                shift,
+                own,
+                whole,
+                filter,
             };
-            let frame = place.frame(window);
+            let frame = place.game(window);
             host.picture = (frame.width, frame.height);
-            let width = place.units;
-            pixels.resize(width * HEIGHT * 3, 0);
-            let mut page = if width == WIDTH {
-                pixels.copy_from_slice(&clean);
-                Canvas::new(&mut pixels, &menu_font, &data.font)
+            scene.game.copy_from_slice(&clean);
+            let mut page = if own {
+                let sheet = scene.page.get_or_insert_default();
+                sheet.clear(place.units);
+                let width = WIDTH as i32 + spread;
+                Canvas::over(sheet, shift, width, &menu_font, &data.font)
             } else {
-                backdrop(&mut pixels, width, &clean);
-                Canvas::wide(
-                    &mut pixels,
-                    width,
-                    place.shift,
-                    page_width,
-                    &menu_font,
-                    &data.font,
-                )
+                scene.page = None;
+                Canvas::new(&mut scene.game, &menu_font, &data.font)
             };
             if let Some(film) = &replay {
                 if film.paused {
@@ -1918,8 +1926,8 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
             if (typing || naming) && host.controller && host.pad_name.is_some() {
                 menu::name_hint(&mut page, host.pad_style);
             }
-            shown = page.take_overlays();
-            present(&mut canvas, &pixels, &shown, place)?;
+            scene.overlays = page.take_overlays();
+            present(&mut canvas, &scene, place)?;
             // The Display page says at once that a filter did not come up.
             dirty = no_tubes.get() != host.no_tubes;
             host.no_tubes = no_tubes.get();
@@ -1993,47 +2001,125 @@ fn scale_mode(texture: &mut Texture, mode: SDL_ScaleMode) {
 /// How the plain picture changes size: each game pixel the nearest whole
 /// screen pixels, or all of one size with only their edges blended, which is
 /// what the PoP2 port calls Sharp. A renderer that cannot blend them shows
-/// the first.
+/// the first, as one that cannot show a tube does.
 fn plain_mode(filter: Filter) -> SDL_ScaleMode {
-    if filter == Filter::Original {
-        SDL_ScaleMode::NEAREST
-    } else {
+    if filter == Filter::Sharp {
         SDL_ScaleMode::PIXELART
+    } else {
+        SDL_ScaleMode::NEAREST
     }
 }
 
-/// The page on a tube of this size, kept from one picture to the next so
-/// that only the rows that change go to the graphics card.
-fn light_up<'a, 't>(
+/// The filter that shows when this one is chosen: a window that cannot take
+/// a tube's picture keeps the plain one.
+fn shown_filter(host: &Host, filter: Filter) -> Filter {
+    if host.no_tubes && tube::of(filter).is_some() {
+        Filter::Original
+    } else {
+        filter
+    }
+}
+
+/// All of a frame, as the renderer takes it.
+fn whole(frame: &Frame) -> sdl3::render::FRect {
+    let (left, top) = (frame.left as f32, frame.top as f32);
+    sdl3::render::FRect::new(left, top, frame.width as f32, frame.height as f32)
+}
+
+/// A finished picture, kept from one to the next so that only the part that
+/// changes goes to the graphics card.
+fn upload<'a, 't>(
     creator: &'a TextureCreator<WindowContext>,
-    lit: &'t mut Option<Texture<'a>>,
-    monitor: &mut Monitor,
-    page: &[u8],
-    tube: &'static Tube,
-    (width, height): (u32, u32),
+    kept: &'t mut Option<Texture<'a>>,
+    pixels: &[u8],
+    (width, height): (usize, usize),
+    changed: Area,
 ) -> Result<&'t Texture<'a>> {
-    let stride = width as usize * 4;
-    let mut rows = monitor.show(page, tube, (width as usize, height as usize));
-    let kept = lit.take().filter(|texture| {
+    let mut changed = changed;
+    let same = kept.take().filter(|texture| {
         let size = texture.query();
-        (size.width, size.height) == (width, height)
+        (size.width as usize, size.height as usize) == (width, height)
     });
-    let mut texture = match kept {
+    let mut texture = match same {
         Some(texture) => texture,
         None => {
-            rows = 0..height as usize;
-            let mut made = creator.create_texture_streaming(PixelFormat::RGBA32, width, height)?;
+            changed = Area::all((width, height));
+            let (w, h) = (width as u32, height as u32);
+            let mut made = creator.create_texture_streaming(PixelFormat::RGBA32, w, h)?;
             made.set_blend_mode(sdl3::render::BlendMode::None);
             scale_mode(&mut made, SDL_ScaleMode::NEAREST);
             made
         }
     };
-    if !rows.is_empty() {
-        let part = sdl3::rect::Rect::new(0, rows.start as i32, width, rows.len() as u32);
-        let bytes = &monitor.pixels[rows.start * stride..rows.end * stride];
-        texture.update(part, bytes, stride)?;
+    if !changed.is_empty() {
+        let (w, h) = (changed.width() as u32, changed.height() as u32);
+        let part = sdl3::rect::Rect::new(changed.left, changed.top, w, h);
+        let first = (changed.top as usize * width + changed.left as usize) * 4;
+        texture.update(part, &pixels[first..], width * 4)?;
     }
-    Ok(lit.insert(texture))
+    Ok(kept.insert(texture))
+}
+
+/// A page with a layout of its own, as a texture to lie over the game.
+fn sheet_texture<'a, 't>(
+    creator: &'a TextureCreator<WindowContext>,
+    kept: &'t mut Option<Texture<'a>>,
+    page: &Sheet,
+) -> Result<&'t mut Texture<'a>> {
+    let width = page.units as u32;
+    let same = kept.take().filter(|texture| texture.query().width == width);
+    let mut texture = match same {
+        Some(texture) => texture,
+        None => {
+            let height = HEIGHT as u32;
+            let made = creator.create_texture_streaming(PixelFormat::RGBA32, width, height)?;
+            // Its colours are already as dark as it is clear.
+            // SAFETY: the texture is alive and belongs to the window's renderer.
+            unsafe {
+                use sdl3::sys::{blendmode::SDL_BLENDMODE_BLEND_PREMULTIPLIED, render};
+                render::SDL_SetTextureBlendMode(made.raw(), SDL_BLENDMODE_BLEND_PREMULTIPLIED);
+            }
+            made
+        }
+    };
+    texture.update(None, &page.rgba(), page.units * 4)?;
+    Ok(kept.insert(texture))
+}
+
+/// What the canvas draws on now, four bytes to a pixel, and its size.
+fn read_back(canvas: &WindowCanvas) -> Result<(Vec<u8>, (usize, usize))> {
+    let surface = canvas
+        .read_pixels(None)?
+        .convert_format(PixelFormat::RGBA32)?;
+    let (width, height) = (surface.width() as usize, surface.height() as usize);
+    let (pitch, stride) = (surface.pitch() as usize, width * 4);
+    // Row by row: a byte at a time took 40 ms of a 4K window.
+    let mut pixels = Vec::with_capacity(stride * height);
+    surface.with_lock(|bytes| {
+        for row in bytes.chunks(pitch).take(height) {
+            pixels.extend_from_slice(&row[..stride]);
+        }
+    });
+    Ok((pixels, (width, height)))
+}
+
+/// A page the renderer draws, away from the window at a size of its own.
+fn drawn_apart(
+    creator: &TextureCreator<WindowContext>,
+    canvas: &mut WindowCanvas,
+    (width, height): (usize, usize),
+    draw: &mut dyn FnMut(&mut WindowCanvas) -> std::result::Result<(), String>,
+) -> Result<Vec<u8>> {
+    let (width, height) = (width as u32, height as u32);
+    let mut page = creator.create_texture_target(PixelFormat::RGBA32, width, height)?;
+    let mut pixels = Ok(Vec::new());
+    canvas.with_texture_canvas(&mut page, |canvas| {
+        pixels = match draw(canvas) {
+            Ok(()) => read_back(canvas).map(|(pixels, _)| pixels),
+            Err(error) => Err(error.into()),
+        };
+    })?;
+    pixels
 }
 
 /// A photo's pixels as a texture, clear where a cut-out is.
@@ -2080,16 +2166,6 @@ fn shots_folder(dir: &Path, prefs: &Preferences) -> PathBuf {
         .get("screenshot folder")
         .filter(|folder| !folder.is_empty())
         .map_or_else(|| screenshot_dir(dir), PathBuf::from)
-}
-
-/// F8's size in multiples of the picture, and whether it keeps the menus.
-fn shot_settings(prefs: &Preferences) -> (usize, bool) {
-    let scale = prefs
-        .get("screenshot scale")
-        .and_then(|s| s.parse().ok())
-        .filter(|s| (1..=4).contains(s))
-        .unwrap_or(1);
-    (scale, prefs.get("screenshot menus") == Some("on"))
 }
 
 /// What the toast says of a screenshot, in the PoP2 port's words.
@@ -2218,7 +2294,10 @@ struct Place {
     units: usize,
     /// The page's left edge in it.
     shift: i32,
-    /// In whole multiples of its own pixels.
+    /// The page has a layout of its own: it fills the window, and the game
+    /// keeps its place behind it.
+    own: bool,
+    /// The game in whole multiples of its own pixels.
     whole: bool,
     filter: Filter,
 }
@@ -2228,8 +2307,9 @@ impl Default for Place {
         Self {
             units: WIDTH,
             shift: 0,
+            own: false,
             whole: false,
-            filter: Filter::Sharp,
+            filter: Filter::default(),
         }
     }
 }
@@ -2237,7 +2317,12 @@ impl Default for Place {
 impl Place {
     /// The picture in a window of this many pixels.
     fn frame(self, window: (u32, u32)) -> Frame {
-        Frame::new(window, self.units, self.whole)
+        Frame::new(window, self.units, self.whole && !self.own)
+    }
+
+    /// The game's own picture there, under the page if it is not in it.
+    fn game(self, window: (u32, u32)) -> Frame {
+        Frame::new(window, WIDTH, self.whole)
     }
 
     /// Where a point of the window, in its own coordinates, falls in the
@@ -2254,20 +2339,6 @@ impl Place {
 fn window_units(size: (u32, u32)) -> usize {
     (size.0 as usize * HEIGHT / size.1.max(1) as usize).max(1)
 }
-
-/// The game's picture in the middle of a wide one, the rest the PoP2
-/// port's near-black, as the game shows it behind a wide page.
-fn backdrop(pixels: &mut [u8], width: usize, game: &[u8]) {
-    pixels.as_chunks_mut::<3>().0.fill(BACKDROP);
-    let left = (width - WIDTH) / 2;
-    for (row, line) in game.as_chunks::<{ WIDTH * 3 }>().0.iter().enumerate() {
-        let at = (row * width + left) * 3;
-        pixels[at..at + WIDTH * 3].copy_from_slice(line);
-    }
-}
-
-/// The PoP2 port's ground beside the game's picture under a wide page.
-const BACKDROP: [u8; 3] = [8; 3];
 
 #[cfg(test)]
 mod tests {

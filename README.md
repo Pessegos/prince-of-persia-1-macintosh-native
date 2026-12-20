@@ -52,7 +52,7 @@ I'm also porting the PoP2 features for PoP1 to get both ports consistent.
 | F2                |                   | Screenshot Gallery                             |
 | F3                |                   | Developer Tools                                |
 | F8                |                   | Take a clean screenshot                        |
-| Shift + F8        |                   | Take a screenshot including menus and overlays |
+| Shift + F8        |                   | Take a screenshot with the menus and filter    |
 
 These are the defaults. Keys and controller buttons can be changed in F1 > Controls, where a forward jump can also have a key or button of its own. PlayStation and Nintendo controllers use the same positions (for example, A is Cross on PlayStation).
 

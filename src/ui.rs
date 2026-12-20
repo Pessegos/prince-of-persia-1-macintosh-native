@@ -2,7 +2,10 @@
 //! at its own 640 by 400 size, in the neutral grey and gold of the PoP2 port.
 //! In a window wider than the game, as in the PoP2 port, some pages are drawn
 //! wider over a picture as wide as the window.
-use crate::overlay::{Layer, Overlay, SMALL, Words};
+use crate::{
+    overlay::{Layer, Overlay, SMALL, Words},
+    scene::{Sheet, resized},
+};
 use pop1mac::{
     font::Font,
     screen::{HEIGHT, VIEW, WIDTH},
@@ -159,6 +162,11 @@ pub fn darken(colour: Rgb, alpha: u8) -> Rgb {
     colour.map(|v| ((u32::from(v) * (255 - u32::from(alpha)) + 127) / 255) as u8)
 }
 
+/// How solid a pixel is with something at `alpha` over it.
+fn over(cover: u8, alpha: u8) -> u8 {
+    255 - darken([255 - cover; 3], alpha)[0]
+}
+
 /// `colour` moved `amount` of the way to `other`.
 pub fn mix(colour: Rgb, other: Rgb, amount: f32) -> Rgb {
     std::array::from_fn(|i| {
@@ -178,12 +186,17 @@ pub struct Photo {
     /// byte each, 255 or 0. A cut-out is shown sampled straight from its
     /// own pixels, as the PoP2 port shows its quill, never averaged.
     pub mask: Option<Arc<[u8]>>,
-    /// Reduced copies already made, by size.
-    reductions: Arc<Mutex<Vec<Reduction>>>,
+    /// Copies already made at other sizes.
+    copies: Arc<Mutex<Vec<Kept>>>,
 }
 
-/// A reduced copy of a photo: its width, height and pixels.
-type Reduction = (usize, usize, Arc<[u8]>);
+/// A photo's copy at another size, for the page or for the window.
+#[derive(Clone)]
+struct Kept {
+    size: (usize, usize),
+    window: bool,
+    rgb: Arc<[u8]>,
+}
 
 impl Photo {
     pub fn new(width: usize, height: usize, rgb: Vec<u8>) -> Self {
@@ -193,7 +206,7 @@ impl Photo {
             height,
             rgb: rgb.into(),
             mask: None,
-            reductions: Arc::default(),
+            copies: Arc::default(),
         }
     }
 
@@ -228,7 +241,7 @@ impl Photo {
             height: bottom - top + 1,
             rgb: rgb.into(),
             mask: Some(mask.into()),
-            reductions: Arc::default(),
+            copies: Arc::default(),
         })
     }
 
@@ -254,19 +267,45 @@ impl Photo {
 
     /// `reduced`, kept for the next time the page is drawn.
     pub fn reduced_kept(&self, width: usize, height: usize) -> Arc<[u8]> {
-        let mut kept = self
-            .reductions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some((_, _, rgb)) = kept.iter().find(|(w, h, _)| (*w, *h) == (width, height)) {
-            return rgb.clone();
+        self.kept((width, height), false, || self.reduced(width, height))
+    }
+
+    /// The picture as a window shows it at this size, kept for the next time.
+    pub fn shown_kept(&self, width: usize, height: usize) -> Arc<[u8]> {
+        let make = || resized(&self.rgb, (self.width, self.height), (width, height));
+        self.kept((width, height), true, make)
+    }
+
+    /// Whether that copy is still there.
+    pub fn is_ready(&self, width: usize, height: usize) -> bool {
+        let copies = self.copies.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut copies = copies.iter();
+        copies.any(|copy| copy.window && copy.size == (width, height))
+    }
+
+    /// A copy made before, or a new one.
+    fn kept(
+        &self,
+        size: (usize, usize),
+        window: bool,
+        make: impl FnOnce() -> Vec<u8>,
+    ) -> Arc<[u8]> {
+        let copies = || self.copies.lock().unwrap_or_else(PoisonError::into_inner);
+        let same = |copy: &&Kept| (copy.size, copy.window) == (size, window);
+        if let Some(copy) = copies().iter().find(same) {
+            return copy.rgb.clone();
         }
-        let rgb: Arc<[u8]> = self.reduced(width, height).into();
-        if kept.len() >= 2 {
-            kept.remove(0);
+        let rgb: Arc<[u8]> = make().into();
+        let mut copies = copies();
+        // One for a list and one for a large view, of each kind.
+        if copies.iter().filter(|copy| copy.window == window).count() >= 2
+            && let Some(oldest) = copies.iter().position(|copy| copy.window == window)
+        {
+            copies.remove(oldest);
         }
-        kept.push((width, height, rgb.clone()));
-        rgb
+        let made = rgb.clone();
+        copies.push(Kept { size, window, rgb });
+        made
     }
 
     /// The picture at `width` by `height`, each pixel the mean of the part
@@ -308,6 +347,9 @@ impl Photo {
 
 pub struct Canvas<'a> {
     pixels: &'a mut [u8],
+    /// For a page drawn by itself, to lie over the game: how solid each of
+    /// its pixels is. Their colours count only for as much.
+    cover: Option<&'a mut [u8]>,
     /// Pixels across the picture: the game's 640, or a wide window's.
     stride: usize,
     /// Where the page's left edge falls in the picture.
@@ -352,6 +394,7 @@ impl<'a> Canvas<'a> {
         debug_assert_eq!(pixels.len(), stride * HEIGHT * 3);
         Self {
             pixels,
+            cover: None,
             stride,
             origin,
             width,
@@ -361,6 +404,21 @@ impl<'a> Canvas<'a> {
             title,
             cap: cap_top(font),
             title_cap: cap_top(title),
+        }
+    }
+
+    /// The same page on a sheet of its own, which lies over the game.
+    pub fn over(
+        sheet: &'a mut Sheet,
+        origin: i32,
+        width: i32,
+        font: &'a Font,
+        title: &'a Font,
+    ) -> Self {
+        let Sheet { units, rgb, cover } = sheet;
+        Self {
+            cover: Some(cover),
+            ..Self::wide(rgb, *units, origin, width, font, title)
         }
     }
 
@@ -403,6 +461,16 @@ impl<'a> Canvas<'a> {
         let small = photo.reduced_kept(width, height);
         self.picture(rect.left, rect.top, width, &small);
         self.lay(rect, Layer::Photo(photo.clone()));
+    }
+
+    /// The same for a photo that keeps its own pixels whatever filter the
+    /// page is shown with.
+    pub fn plain_photo(&mut self, rect: Rect, photo: &Photo) {
+        let before = self.overlays.len();
+        self.photo(rect, photo);
+        for overlay in &mut self.overlays[before..] {
+            overlay.plain = true;
+        }
     }
 
     /// Show a cut-out `width` wide in its own shape with its top left at
@@ -487,11 +555,17 @@ impl<'a> Canvas<'a> {
         for pixel in self.pixels.as_chunks_mut::<3>().0 {
             *pixel = darken(*pixel, alpha);
         }
+        for cover in self.cover.iter_mut().flat_map(|cover| cover.iter_mut()) {
+            *cover = over(*cover, alpha);
+        }
     }
 
     pub fn point(&mut self, x: i32, y: i32, colour: Rgb) {
         if let Some(at) = self.at(x, y) {
             self.pixels[at..at + 3].copy_from_slice(&colour);
+            if let Some(cover) = &mut self.cover {
+                cover[at / 3] = 255;
+            }
         }
     }
 
@@ -501,6 +575,9 @@ impl<'a> Canvas<'a> {
             let was = [self.pixels[at], self.pixels[at + 1], self.pixels[at + 2]];
             let mixed = mix(was, colour, f32::from(alpha) / 255.0);
             self.pixels[at..at + 3].copy_from_slice(&mixed);
+            if let Some(cover) = &mut self.cover {
+                cover[at / 3] = over(cover[at / 3], alpha);
+            }
         }
     }
 
@@ -527,8 +604,11 @@ impl<'a> Canvas<'a> {
         let right = (rect.right + self.origin).min(self.stride as i32 - 1);
         for y in rect.top.max(0)..=rect.bottom.min(HEIGHT as i32 - 1) {
             for x in left..=right {
-                let at = (y as usize * self.stride + x as usize) * 3;
-                self.pixels[at..at + 3].copy_from_slice(&colour);
+                let at = y as usize * self.stride + x as usize;
+                self.pixels[at * 3..at * 3 + 3].copy_from_slice(&colour);
+                if let Some(cover) = &mut self.cover {
+                    cover[at] = 255;
+                }
             }
         }
     }

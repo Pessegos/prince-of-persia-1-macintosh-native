@@ -37,6 +37,8 @@ mod pictures;
 #[cfg(feature = "desktop")]
 mod saves;
 #[cfg(feature = "desktop")]
+mod scene;
+#[cfg(feature = "desktop")]
 mod scroll;
 #[cfg(feature = "desktop")]
 mod tube;

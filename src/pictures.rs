@@ -2,7 +2,8 @@
 //! large one holds up neither the game nor a page.
 use crate::{
     host::{load_png, save_screenshot},
-    overlay::Overlay,
+    scene::Scene,
+    tube,
     ui::Photo,
 };
 use pop1mac::{preferences::Filter, screen::HEIGHT};
@@ -187,14 +188,43 @@ impl Drop for Reader {
     }
 }
 
-/// A screenshot to write, as `save_screenshot` takes it.
+/// What a screenshot shows.
+pub enum Shot {
+    /// To be put together at the size asked for.
+    Scene(Scene),
+    /// A page already drawn at that size, four bytes to a pixel.
+    Drawn(Vec<u8>),
+}
+
+/// A screenshot to write.
 pub struct Job {
     pub folder: PathBuf,
-    pub rgb: Vec<u8>,
-    pub width: usize,
-    pub overlays: Vec<Overlay>,
+    pub shot: Shot,
+    /// Its size in multiples of the game's 400 lines.
     pub scale: usize,
+    /// What it is shown with, worked out for that size: a larger one shows
+    /// more of a tube.
     pub filter: Filter,
+}
+
+impl Job {
+    fn write(self) -> Result<String, String> {
+        let scale = self.scale.clamp(1, 4);
+        let height = HEIGHT * scale;
+        let rgb = match self.shot {
+            Shot::Scene(scene) => scene.picture(scale, self.filter),
+            Shot::Drawn(mut rgba) => {
+                if let Some(tube) = tube::of(self.filter) {
+                    let across = rgba.len() / (height * 4);
+                    tube::cover(&mut rgba, across, tube, height);
+                }
+                let pixels = rgba.as_chunks::<4>().0.iter();
+                pixels.flat_map(|&[r, g, b, _]| [r, g, b]).collect()
+            }
+        };
+        let width = rgb.len() / (height * 3);
+        save_screenshot(&self.folder, rgb, width)
+    }
 }
 
 /// Writes screenshots one after another, in the order they were taken.
@@ -210,15 +240,7 @@ impl Writer {
         let (send, done) = channel();
         let thread = std::thread::spawn(move || {
             for job in taken {
-                let saved = save_screenshot(
-                    &job.folder,
-                    &job.rgb,
-                    job.width,
-                    &job.overlays,
-                    job.scale,
-                    job.filter,
-                );
-                if send.send(saved).is_err() {
+                if send.send(job.write()).is_err() {
                     return;
                 }
             }
@@ -255,7 +277,7 @@ impl Drop for Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::overlay::compose;
+    use crate::host::enlarged;
     use pop1mac::screen::WIDTH;
 
     const CELL: (i32, i32) = (96, 60);
@@ -280,8 +302,9 @@ mod tests {
             .map(|i| (i / 7 % 251) as u8)
             .collect();
         let shot = |scale| {
-            let name = save_screenshot(dir.path(), &rgb, WIDTH, &[], scale, Filter::Sharp).unwrap();
-            dir.path().join(name)
+            let picture = Scene::plain(rgb.clone()).picture(scale, Filter::Sharp);
+            dir.path()
+                .join(save_screenshot(dir.path(), picture, WIDTH * scale).unwrap())
         };
         let (one, three) = (shot(1), shot(3));
         std::fs::write(dir.path().join("broken.png"), "no picture").unwrap();
@@ -314,12 +337,17 @@ mod tests {
             .map(|i| (i / 3 % WIDTH / 3) as u8)
             .collect();
         let shot = |filter, scale| {
-            let name = save_screenshot(dir.path(), &rgb, WIDTH, &[], scale, filter).unwrap();
-            let (width, height, pixels) = load_png(&dir.path().join(name)).unwrap();
+            let job = Job {
+                folder: dir.path().into(),
+                shot: Shot::Scene(Scene::plain(rgb.clone())),
+                scale,
+                filter,
+            };
+            let (width, height, pixels) = load_png(&dir.path().join(job.write().unwrap())).unwrap();
             assert_eq!((width, height), (WIDTH * scale, HEIGHT * scale));
             pixels
         };
-        let plain = compose(&rgb, WIDTH, &[], 2);
+        let plain = enlarged(&rgb, WIDTH, 2);
         assert!(shot(Filter::Original, 1) == rgb);
         assert!(shot(Filter::Original, 2) == plain && shot(Filter::Sharp, 2) == plain);
         let tubes = [Filter::Macintosh, Filter::Arcade].map(|filter| shot(filter, 2));
@@ -339,9 +367,7 @@ mod tests {
         for _ in 0..3 {
             writer.save(Job {
                 folder: dir.path().into(),
-                rgb: vec![9; WIDTH * HEIGHT * 3],
-                width: WIDTH,
-                overlays: Vec::new(),
+                shot: Shot::Scene(Scene::plain(vec![9; WIDTH * HEIGHT * 3])),
                 scale: 2,
                 filter: Filter::Original,
             });

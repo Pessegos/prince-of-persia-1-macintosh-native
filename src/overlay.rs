@@ -2,11 +2,8 @@
 //! at their own sharpness, small lettering, and parts of the page brought
 //! over them. The page itself is 400 units tall, too few for the small
 //! print the PoP2 port writes at 70% in its own pages.
-use crate::{
-    host::enlarged,
-    ui::{Align, Photo, Rect, Rgb, darken},
-};
-use pop1mac::screen::HEIGHT;
+use crate::ui::{Align, Photo, Rect, Rgb, darken};
+use std::sync::Arc;
 
 /// The size of the small print on the saves, screenshots and cutscenes
 /// pages, as in the PoP2 port.
@@ -22,6 +19,9 @@ pub struct Overlay {
     pub light: u8,
     /// The only part of the picture it may reach, if not all of it.
     pub clip: Option<Rect>,
+    /// It keeps its own pixels whatever filter the rest is shown with, as a
+    /// screenshot does on its own page.
+    pub plain: bool,
 }
 
 #[derive(Clone)]
@@ -43,7 +43,22 @@ impl Overlay {
             layer,
             light: 255,
             clip: None,
+            plain: false,
         }
+    }
+
+    /// Whether it shows what `other` does. A part of the page is the same
+    /// for as long as the page itself is.
+    pub fn same(&self, other: &Self) -> bool {
+        let place = |o: &Self| (o.rect, o.light, o.clip, o.plain);
+        place(self) == place(other)
+            && match (&self.layer, &other.layer) {
+                (Layer::Photo(a), Layer::Photo(b)) => Arc::ptr_eq(&a.rgb, &b.rgb),
+                (Layer::Lifted(_), Layer::Lifted(_)) => true,
+                (Layer::Words(a), Layer::Words(b)) => a == b,
+                (Layer::Shade(a), Layer::Shade(b)) => a == b,
+                _ => false,
+            }
     }
 
     /// A veil at `alpha` goes over it.
@@ -70,7 +85,7 @@ impl Overlay {
 }
 
 /// A line of lettering, drawn from its font's own pixels.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Words {
     /// The strokes, from the top left of the font's strike.
     pub ink: Vec<(i32, i32)>,
@@ -171,75 +186,9 @@ impl Words {
     }
 }
 
-/// The page, `width` pixels across, `scale` times larger with everything
-/// over it as a window of that size shows it.
-pub fn compose(page: &[u8], width: usize, overlays: &[Overlay], scale: usize) -> Vec<u8> {
-    let scale = scale.max(1);
-    let mut out = enlarged(page, width, scale);
-    let (across, down) = ((width * scale) as i32, (HEIGHT * scale) as i32);
-    let at = |x: i32, y: i32| {
-        ((0..across).contains(&x) && (0..down).contains(&y))
-            .then(|| ((y * across + x) * 3) as usize)
-    };
-    for overlay in overlays {
-        let (rect, size) = (overlay.rect, scale as i32);
-        let (left, top) = (rect.left * size, rect.top * size);
-        let (w, h) = (
-            (rect.right - rect.left + 1).max(1) * size,
-            (rect.bottom - rect.top + 1).max(1) * size,
-        );
-        let clip = overlay.clip;
-        let within = |x: i32, y: i32| clip.is_none_or(|clip| clip.contains(x / size, y / size));
-        let mut put = |x: i32, y: i32, colour: Rgb, alpha: u8| {
-            if let Some(at) = at(x, y).filter(|_| within(x, y)) {
-                for (was, new) in out[at..at + 3].iter_mut().zip(overlay.lit(colour)) {
-                    let (a, b) = (u32::from(*was), u32::from(new));
-                    let alpha = u32::from(alpha);
-                    *was = ((a * (255 - alpha) + b * alpha + 127) / 255) as u8;
-                }
-            }
-        };
-        match &overlay.layer {
-            Layer::Photo(photo) if photo.mask.is_some() => {
-                let h = (photo.height_at(w as f32).round() as i32).max(1);
-                for y in 0..h {
-                    for x in 0..w {
-                        let (colour, alpha) =
-                            photo.sample(x as usize, y as usize, w as usize, h as usize);
-                        put(left + x, top + y, colour, alpha);
-                    }
-                }
-            }
-            Layer::Photo(photo) | Layer::Lifted(photo) => {
-                let rgb = photo.reduced(w as usize, h as usize);
-                for (i, &colour) in rgb.as_chunks::<3>().0.iter().enumerate() {
-                    put(left + i as i32 % w, top + i as i32 / w, colour, 255);
-                }
-            }
-            Layer::Words(words) => {
-                if let Some(raster) = words.raster(scale as f32) {
-                    for (i, &alpha) in raster.alpha.iter().enumerate() {
-                        let (x, y) = ((i % raster.width) as i32, (i / raster.width) as i32);
-                        put(raster.x + x, raster.y + y, words.colour, alpha);
-                    }
-                }
-            }
-            Layer::Shade(alpha) => {
-                for y in top..top + h {
-                    for x in left..left + w {
-                        put(x, y, [0; 3], *alpha);
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pop1mac::screen::WIDTH;
 
     /// A capital-like bar three pixels wide and ten tall, two columns in.
     fn bar(align: Align, room: f32) -> Words {
@@ -282,25 +231,5 @@ mod tests {
         let centre = bar(Align::Centre, 100.0).raster(3.0).unwrap();
         let middle = centre.x as f32 + centre.width as f32 / 2.0;
         assert!((middle - 100.5 * 3.0).abs() <= 0.5);
-    }
-
-    #[test]
-    fn a_larger_picture_shows_what_the_window_does() {
-        let page = vec![100; WIDTH * HEIGHT * 3];
-        let photo = Photo::new(4, 1, [[250; 3], [0; 3], [250; 3], [0; 3]].concat());
-        let mut overlays = vec![
-            Overlay::new(Rect::new(10, 10, 11, 10), Layer::Photo(photo)),
-            Overlay::new(Rect::new(0, 0, 0, 0), Layer::Words(bar(Align::Left, 99.0))),
-        ];
-        overlays[1].dim(100);
-        overlays.push(Overlay::new(Rect::new(20, 20, 29, 29), Layer::Shade(128)));
-        let big = compose(&page, WIDTH, &overlays, 3);
-        assert_eq!(big.len(), WIDTH * HEIGHT * 27);
-        let at = |x: usize, y: usize| &big[(y * WIDTH * 3 + x) * 3..][..3];
-        // The photo keeps more detail than the page has.
-        assert_ne!(at(30, 30), at(32, 30));
-        // Words under a veil are as dark as the page under it.
-        assert_eq!(at(305, 155), darken([200, 100, 50], 100));
-        assert_eq!((at(60, 60)[0], at(59, 60)[0]), (50, 100));
     }
 }

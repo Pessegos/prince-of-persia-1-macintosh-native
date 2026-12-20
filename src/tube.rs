@@ -137,9 +137,10 @@ impl Monitor {
         let part = (last - first).div_ceil(count).max(16);
         let out = &mut self.pixels[first * width * 4..last * width * 4];
         let (light, down) = (&self.light, &self.down);
+        let pattern = &Pattern::new(tube, (width, height));
         thread::scope(|scope| {
             for (i, out) in out.chunks_mut(part * width * 4).enumerate() {
-                scope.spawn(move || scan(out, light, down, first + i * part, tube, width));
+                scope.spawn(move || scan(out, light, down, first + i * part, pattern, width));
             }
         });
         first..last
@@ -246,24 +247,91 @@ fn signal(light: f32) -> f32 {
     half * (0.612_391_9 + x * curve)
 }
 
+/// The nearest of 256 levels, 0 to 255: adding 2^23 leaves the whole number
+/// in the last bits, which the processor does several at a time.
+#[inline(always)]
+pub fn byte(level: f32) -> u32 {
+    (level.clamp(0.0, 255.0) + 8_388_608.0).to_bits() & 255
+}
+
+/// What the tube's face adds at the window's own pixels, counted from the
+/// top left of the page: the dark between its lines and the phosphor.
+pub struct Pattern {
+    tube: &'static Tube,
+    /// Half a turn of the beam's brightness to each of the window's rows.
+    pitch: f32,
+    /// How much each column shows of each colour, on the rows that stand
+    /// straight and on those that stand aside.
+    grilles: [[Vec<f32>; 3]; 2],
+}
+
+/// One of its rows.
+pub struct Line<'a> {
+    /// How much lighter the beam is here, and the phosphor.
+    beam: f32,
+    gap: f32,
+    saturation: f32,
+    pub grille: [&'a [f32]; 3],
+}
+
+impl Pattern {
+    /// The face of a tube this many window pixels across and down.
+    pub fn new(tube: &'static Tube, (width, height): (usize, usize)) -> Self {
+        // One colour of the phosphor to each column in turn.
+        let grille = |shift: usize, channel: usize| -> Vec<f32> {
+            let own = |x: usize| (x + shift) % 3 == channel;
+            let part = |x| if own(x) { tube.mask } else { -0.5 * tube.mask };
+            (0..width).map(part).collect()
+        };
+        Self {
+            tube,
+            pitch: std::f32::consts::PI * HEIGHT as f32 / height as f32,
+            grilles: [0, 1].map(|shift| [0, 1, 2].map(|channel| grille(shift, channel))),
+        }
+    }
+
+    pub fn line(&self, y: usize) -> Line<'_> {
+        let depth = self.tube.lines * self.pitch.sin() / self.pitch;
+        let (shift, gap) = if self.tube.staggered {
+            (y / 3 % 2, if y % 3 == 2 { 0.963 } else { 1.0185 })
+        } else {
+            (0, 1.0)
+        };
+        Line {
+            beam: -depth * ((y as f32 + 0.5) * 2.0 * self.pitch).cos(),
+            gap,
+            saturation: self.tube.saturation,
+            grille: self.grilles[shift].each_ref().map(Vec::as_slice),
+        }
+    }
+}
+
+impl Line<'_> {
+    /// A pixel's levels, 0 to 1, as they show on the face, of 255. `grille`
+    /// is its column's.
+    #[inline(always)]
+    pub fn show(&self, [r, g, b]: [f32; 3], grille: [f32; 3]) -> [f32; 3] {
+        let luma = 0.23 * r + 0.69 * g + 0.08 * b;
+        let bright = luma * luma;
+        let shown = (1.0 + self.beam * (1.0 - 0.66 * bright)) * self.gap * 255.0;
+        let mask = 1.0 - 0.56 * bright;
+        let one = |level: f32, grille: f32| {
+            let level = luma + (level - luma) * self.saturation;
+            level * shown * (1.0 + grille * mask)
+        };
+        [one(r, grille[0]), one(g, grille[1]), one(b, grille[2])]
+    }
+}
+
 /// The window's rows from `top` on.
 fn scan(
     out: &mut [u8],
     light: &[Vec<f32>; 3],
     down: &[Blend],
     top: usize,
-    tube: &Tube,
+    pattern: &Pattern,
     width: usize,
 ) {
-    let pitch = std::f32::consts::PI * HEIGHT as f32 / down.len() as f32;
-    let depth = tube.lines * pitch.sin() / pitch;
-    // One colour of the phosphor to each column in turn.
-    let grille = |shift: usize, channel: usize| -> Vec<f32> {
-        let own = |x: usize| (x + shift) % 3 == channel;
-        let part = |x| if own(x) { tube.mask } else { -0.5 * tube.mask };
-        (0..width).map(part).collect()
-    };
-    let grilles = [0, 1].map(|shift| [0, 1, 2].map(|channel| grille(shift, channel)));
     let mut levels: [Vec<f32>; 3] = std::array::from_fn(|_| vec![0.0; width]);
     for (i, out) in out.chunks_exact_mut(width * 4).enumerate() {
         let y = top + i;
@@ -278,30 +346,43 @@ fn scan(
                 levels[x] = signal(a[x] * wa + b[x] * wb + c[x] * wc + d[x] * wd);
             }
         }
-        let line = -depth * ((y as f32 + 0.5) * 2.0 * pitch).cos();
-        let (shift, gap) = if tube.staggered {
-            (y / 3 % 2, if y % 3 == 2 { 0.963 } else { 1.0185 })
-        } else {
-            (0, 1.0)
-        };
+        let line = pattern.line(y);
         let [r, g, b] = levels.each_ref().map(|level| &level[..width]);
-        let [gr, gg, gb] = grilles[shift].each_ref().map(|part| &part[..width]);
+        let [gr, gg, gb] = line.grille.map(|part| &part[..width]);
         let out = &mut out.as_chunks_mut::<4>().0[..width];
         for x in 0..width {
-            let luma = 0.23 * r[x] + 0.69 * g[x] + 0.08 * b[x];
-            let bright = luma * luma;
-            let shown = (1.0 + line * (1.0 - 0.66 * bright)) * gap * 255.0;
-            let mask = 1.0 - 0.56 * bright;
-            let byte = |level: f32, grille: f32| {
-                let level = luma + (level - luma) * tube.saturation;
-                let level = level * shown * (1.0 + grille * mask);
-                // Adding 2^23 leaves the nearest whole number in the last bits.
-                (level.clamp(0.0, 255.0) + 8_388_608.0).to_bits() & 255
-            };
-            let [r, g, b] = [byte(r[x], gr[x]), byte(g[x], gg[x]), byte(b[x], gb[x])];
+            let [r, g, b] = line
+                .show([r[x], g[x], b[x]], [gr[x], gg[x], gb[x]])
+                .map(byte);
             out[x] = (r | g << 8 | b << 16 | 255 << 24).to_le_bytes();
         }
     }
+}
+
+/// A finished picture `across` pixels wide, four bytes to a pixel, on the
+/// face of a tube: the beam draws the game's 400 lines in `height` of its
+/// rows.
+pub fn cover(pixels: &mut [u8], across: usize, tube: &'static Tube, height: usize) {
+    let pattern = &Pattern::new(tube, (across, height));
+    let rows = pixels.len() / (across * 4);
+    let count = thread::available_parallelism().map_or(1, usize::from);
+    let part = rows.div_ceil(count).max(16);
+    thread::scope(|scope| {
+        for (i, rows) in pixels.chunks_mut(part * across * 4).enumerate() {
+            scope.spawn(move || {
+                for (j, row) in rows.chunks_exact_mut(across * 4).enumerate() {
+                    let line = pattern.line(i * part + j);
+                    let [gr, gg, gb] = line.grille.map(|part| &part[..across]);
+                    let row = &mut row.as_chunks_mut::<4>().0[..across];
+                    for x in 0..across {
+                        let [r, g, b, _] = row[x].map(|v| f32::from(v) / 255.0);
+                        let [r, g, b] = line.show([r, g, b], [gr[x], gg[x], gb[x]]).map(byte);
+                        row[x] = (r | g << 8 | b << 16 | 255 << 24).to_le_bytes();
+                    }
+                }
+            });
+        }
+    });
 }
 
 #[cfg(test)]

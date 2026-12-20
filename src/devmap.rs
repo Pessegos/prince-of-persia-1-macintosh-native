@@ -358,6 +358,16 @@ impl DevMap {
         g
     }
 
+    /// How many units the page is across in an output of this size.
+    pub fn across(&self, output: (u32, u32)) -> usize {
+        self.geometry(output).page as usize
+    }
+
+    /// How many of the output's pixels the page is down.
+    pub fn down(&self, output: (u32, u32)) -> usize {
+        (PAGE_HEIGHT as f32 * self.geometry(output).unit).round() as usize
+    }
+
     /// The part of the map a room answers for. Rooms in a column share
     /// the six lines of floor between them, so each takes half.
     fn room_rect(&self, g: &Geometry, room: Spot) -> Option<FRect> {

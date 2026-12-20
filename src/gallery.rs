@@ -1,5 +1,5 @@
 //! The F2 page: the screenshots in their folder, as the PoP2 port shows
-//! them, with the size and the menus that F8 captures.
+//! them, with the size of new ones and what those taken here have in them.
 use crate::{
     menu::Command,
     pictures::{Key, Reader, Wanted, fitted},
@@ -7,7 +7,10 @@ use crate::{
     scroll::Scroll,
     ui::{self, Align, Answers, Canvas, Cut, Photo, Rect, Target},
 };
-use pop1mac::screen::{HEIGHT, WIDTH};
+use pop1mac::{
+    preferences::Preferences,
+    screen::{HEIGHT, WIDTH},
+};
 use sdl3::keyboard::Keycode;
 use std::{
     cell::Cell,
@@ -122,6 +125,36 @@ fn spaced(name: &str) -> String {
     name.replace('_', " ")
 }
 
+/// How screenshots are taken, kept in Preferences.txt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShotSettings {
+    /// Times the game's own size.
+    pub scale: usize,
+    /// Whether one taken on this page has the page in it, and the filter
+    /// the player chose. The keys do as they always do.
+    pub menus: bool,
+    pub filter: bool,
+}
+
+impl ShotSettings {
+    pub fn read(prefs: &Preferences) -> Self {
+        let on = |name| prefs.get(name) == Some("on");
+        let scale = prefs.get("screenshot scale").and_then(|s| s.parse().ok());
+        Self {
+            scale: scale.filter(|s| (1..=4).contains(s)).unwrap_or(1),
+            menus: on("screenshot menus"),
+            filter: on("screenshot filter"),
+        }
+    }
+
+    pub fn store(self, prefs: &mut Preferences) {
+        let on = |on| if on { "on" } else { "off" };
+        prefs.set("screenshot scale", &self.scale.to_string());
+        prefs.set("screenshot menus", on(self.menus));
+        prefs.set("screenshot filter", on(self.filter));
+    }
+}
+
 pub enum Reply {
     None,
     Back,
@@ -132,6 +165,7 @@ pub enum Reply {
 enum Focus {
     Size(usize),
     Menus,
+    Filter,
     Refresh,
     Grid,
     Button(usize),
@@ -174,7 +208,8 @@ const SIZES: [Rect; 4] = [
     Rect::new(156, 46, 190, 68),
     Rect::new(192, 46, 226, 68),
 ];
-const MENUS: Rect = Rect::new(487, 46, 603, 68);
+const MENUS: Rect = Rect::new(375, 46, 485, 68);
+const FILTER: Rect = Rect::new(493, 46, 603, 68);
 /// The folder's line, above the pictures.
 const FOLDER_Y: i32 = 75;
 const GRID_LEFT: i32 = 36;
@@ -210,10 +245,7 @@ pub struct Gallery {
     scroll: Scroll,
     reader: Reader,
     focus: Focus,
-    /// F8 saves pictures this many times the game's size.
-    pub scale: usize,
-    /// F8 keeps the menus and notices in the picture.
-    pub with_menus: bool,
+    settings: ShotSettings,
     confirm: bool,
     dialog_focus: usize,
     status: String,
@@ -226,7 +258,7 @@ pub struct Gallery {
 }
 
 impl Gallery {
-    pub fn new(folder: PathBuf, scale: usize, with_menus: bool, back_to_menu: bool) -> Self {
+    pub fn new(folder: PathBuf, settings: ShotSettings, back_to_menu: bool) -> Self {
         let mut gallery = Self {
             shots: list(&folder),
             folder,
@@ -234,8 +266,7 @@ impl Gallery {
             scroll: Scroll::default(),
             reader: Reader::new(),
             focus: Focus::Grid,
-            scale: scale.clamp(1, 4),
-            with_menus,
+            settings,
             confirm: false,
             dialog_focus: 1,
             status: String::new(),
@@ -493,14 +524,18 @@ impl Gallery {
         }
     }
 
-    fn set_scale(&mut self, scale: usize) -> Reply {
-        self.scale = scale;
-        Reply::Command(Command::ShotSettings(self.scale, self.with_menus))
+    /// Every choice is kept at once.
+    fn set(&mut self, settings: ShotSettings) -> Reply {
+        self.settings = settings;
+        if self.error {
+            self.status.clear();
+        }
+        Reply::Command(Command::Shots(settings))
     }
 
-    fn toggle_menus(&mut self) -> Reply {
-        self.with_menus = !self.with_menus;
-        Reply::Command(Command::ShotSettings(self.scale, self.with_menus))
+    /// The choices could not be written and last until the game ends.
+    pub fn unsaved(&mut self) {
+        self.fail("PNG options for this session only.");
     }
 
     fn delete(&mut self) -> Reply {
@@ -527,8 +562,18 @@ impl Gallery {
 
     fn activate(&mut self) -> Reply {
         match self.focus {
-            Focus::Size(i) => self.set_scale(i + 1),
-            Focus::Menus => self.toggle_menus(),
+            Focus::Size(i) => self.set(ShotSettings {
+                scale: i + 1,
+                ..self.settings
+            }),
+            Focus::Menus => self.set(ShotSettings {
+                menus: !self.settings.menus,
+                ..self.settings
+            }),
+            Focus::Filter => self.set(ShotSettings {
+                filter: !self.settings.filter,
+                ..self.settings
+            }),
             Focus::Refresh => {
                 self.refresh(None, None, "");
                 Reply::None
@@ -560,7 +605,7 @@ impl Gallery {
         let last = self.shots.len().saturating_sub(1);
         let columns = self.columns();
         let before = self.selected;
-        let header = |gallery: &Self| Focus::Size(gallery.scale - 1);
+        let header = |gallery: &Self| Focus::Size(gallery.settings.scale - 1);
         match key {
             Keycode::Escape => return Reply::Back,
             Keycode::Delete if self.shot().is_some() => return self.press(Button::Delete),
@@ -568,7 +613,7 @@ impl Gallery {
             Keycode::F5 => self.refresh(None, None, ""),
             Keycode::Tab => {
                 let order = |f: Focus| match f {
-                    Focus::Size(_) | Focus::Menus | Focus::Refresh => 0,
+                    Focus::Size(_) | Focus::Menus | Focus::Filter | Focus::Refresh => 0,
                     Focus::Grid => 1,
                     Focus::Button(_) => 2,
                 };
@@ -585,12 +630,17 @@ impl Gallery {
                 Focus::Button(_) if !self.shots.is_empty() => self.focus = Focus::Grid,
                 Focus::Button(_) => self.focus = header(self),
                 Focus::Refresh => (),
-                Focus::Size(_) | Focus::Menus => self.focus = Focus::Refresh,
+                Focus::Size(_) | Focus::Menus | Focus::Filter => self.focus = Focus::Refresh,
             },
             Keycode::Down => match self.focus {
                 Focus::Refresh => self.focus = header(self),
-                Focus::Size(_) | Focus::Menus if !self.shots.is_empty() => self.focus = Focus::Grid,
-                Focus::Size(_) | Focus::Menus => self.focus = Focus::Button(BUTTONS.len() - 1),
+                Focus::Size(_) | Focus::Menus | Focus::Filter => {
+                    self.focus = if self.shots.is_empty() {
+                        Focus::Button(BUTTONS.len() - 1)
+                    } else {
+                        Focus::Grid
+                    };
+                }
                 Focus::Grid if self.selected + columns <= last => self.selected += columns,
                 Focus::Grid if self.selected / columns + 1 < self.rows() => self.selected = last,
                 Focus::Grid => self.focus = Focus::Button(BUTTONS.len() - 1),
@@ -602,7 +652,9 @@ impl Gallery {
                     Focus::Size(i) if right && i == 3 => Focus::Menus,
                     Focus::Size(i) if right => Focus::Size(i + 1),
                     Focus::Size(i) => Focus::Size(i.saturating_sub(1)),
-                    Focus::Menus if !right => Focus::Size(3),
+                    Focus::Menus if right => Focus::Filter,
+                    Focus::Menus => Focus::Size(3),
+                    Focus::Filter if !right => Focus::Menus,
                     Focus::Grid => {
                         if right {
                             self.selected = (self.selected + 1).min(last);
@@ -667,6 +719,8 @@ impl Gallery {
             Focus::Size(i)
         } else if within(&MENUS.moved(spread)) {
             Focus::Menus
+        } else if within(&FILTER.moved(spread)) {
+            Focus::Filter
         } else if within(&REFRESH.moved(spread)) {
             Focus::Refresh
         } else if self.scroll.near(self.track(), x, y) {
@@ -694,7 +748,8 @@ impl Gallery {
             }
             Hit::Control(Focus::Size(i)) => i,
             Hit::Control(Focus::Menus) => SIZES.len(),
-            Hit::Control(Focus::Refresh) => SIZES.len() + 1,
+            Hit::Control(Focus::Filter) => SIZES.len() + 1,
+            Hit::Control(Focus::Refresh) => SIZES.len() + 2,
             Hit::Control(Focus::Button(i)) if !self.enabled(BUTTONS[i]) => return None,
             Hit::Control(Focus::Button(i)) => 10 + i,
             Hit::Bar | Hit::Control(Focus::Grid) => return None,
@@ -759,8 +814,7 @@ impl Gallery {
         // a wide one has a column more and its controls at its right edge.
         let spread = canvas.spread();
         self.spread.set(spread);
-        let (refresh, menus, preview) =
-            (REFRESH.moved(spread), MENUS.moved(spread), self.preview());
+        let (refresh, preview) = (REFRESH.moved(spread), self.preview());
         let grid_right = GRID_LEFT + self.grid_width();
         canvas.panel(Rect::new(
             PANEL.left,
@@ -778,7 +832,7 @@ impl Gallery {
         canvas.small_button(refresh, "Refresh", self.lit(Focus::Refresh), true);
         canvas.small("Size", (36, 54), ui::MUTED, Align::Left, None);
         for (i, rect) in SIZES.into_iter().enumerate() {
-            let chosen = self.scale == i + 1;
+            let chosen = self.settings.scale == i + 1;
             let lit = self.lit(Focus::Size(i));
             canvas.rectangle(
                 rect,
@@ -794,25 +848,29 @@ impl Gallery {
             let label = format!("{}x", i + 1);
             canvas.small_middle(&label, rect.middle(), ui::TEXT, rect.width() - 6);
         }
-        let size = format!("{} x {}", WIDTH * self.scale, HEIGHT * self.scale);
+        let ShotSettings {
+            scale,
+            menus,
+            filter,
+        } = self.settings;
+        let size = format!("{} x {}", WIDTH * scale, HEIGHT * scale);
         let at = (SIZES[3].right + 12, 54);
         canvas.small(&size, at, ui::MUTED, Align::Left, None);
-        canvas.rectangle(
-            menus,
-            if self.lit(Focus::Menus) {
-                ui::SELECTED
+        for (focus, rect, label, checked) in [
+            (Focus::Menus, MENUS, "With menus", menus),
+            (Focus::Filter, FILTER, "With filter", filter),
+        ] {
+            let rect = rect.moved(spread);
+            let (fill, edge) = if self.lit(focus) {
+                (ui::SELECTED, ui::ACCENT)
             } else {
-                ui::ROW
-            },
-            if self.lit(Focus::Menus) {
-                ui::ACCENT
-            } else {
-                ui::ROW_EDGE
-            },
-        );
-        canvas.check(menus.left + 10, menus.top + 6, self.with_menus);
-        let at = (menus.left + 28, 54);
-        canvas.small("With menus", at, ui::TEXT, Align::Left, None);
+                (ui::ROW, ui::ROW_EDGE)
+            };
+            canvas.rectangle(rect, fill, edge);
+            canvas.check(rect.left + 10, rect.top + 6, checked);
+            let at = (rect.left + 28, 54);
+            canvas.small(label, at, ui::TEXT, Align::Left, None);
+        }
         let path = self.folder.to_string_lossy().replace('\\', "/");
         let room = PREVIEW.right + spread - GRID_LEFT;
         let path = canvas.small_fit(&path, room, Cut::Middle);
@@ -899,7 +957,7 @@ impl Gallery {
                 let (w, h) = fitted((photo.width, photo.height), (width, height));
                 let left = rect.left + (width - w) / 2;
                 let top = rect.top + (height - h) / 2;
-                canvas.photo(Rect::new(left, top, left + w - 1, top + h - 1), photo);
+                canvas.plain_photo(Rect::new(left, top, left + w - 1, top + h - 1), photo);
             }
             None => {
                 let text = if broken { "Unreadable" } else { "" };
@@ -974,11 +1032,19 @@ mod tests {
     use super::*;
 
     use crate::host;
-    use pop1mac::preferences::Filter;
+
+    /// Neither the page nor the filter, at this size.
+    fn plain(scale: usize) -> ShotSettings {
+        ShotSettings {
+            scale,
+            menus: false,
+            filter: false,
+        }
+    }
 
     fn png(folder: &Path, name: &str) {
         let rgb = vec![90u8; WIDTH * HEIGHT * 3];
-        let saved = host::save_screenshot(folder, &rgb, WIDTH, &[], 1, Filter::Sharp).unwrap();
+        let saved = host::save_screenshot(folder, rgb, WIDTH).unwrap();
         std::fs::rename(folder.join(saved), folder.join(name)).unwrap();
     }
 
@@ -1007,7 +1073,7 @@ mod tests {
         for i in 0..30 {
             png(dir.path(), &format!("Shot {i}.png"));
         }
-        let mut gallery = Gallery::new(dir.path().to_path_buf(), 2, false, true);
+        let mut gallery = Gallery::new(dir.path().to_path_buf(), plain(2), true);
         let read = |g: &mut Gallery| {
             g.read_all();
             g.shots.iter().filter(|s| s.small.is_some()).count()
@@ -1045,7 +1111,7 @@ mod tests {
         let folder = dir.path().join(&long[..120]);
         std::fs::create_dir(&folder).unwrap();
         png(&folder, &format!("{}.png", &long[..60]));
-        let mut gallery = Gallery::new(folder, 2, false, true);
+        let mut gallery = Gallery::new(folder, plain(2), true);
         gallery.fail(&long);
         let font = pop1mac::lettering::ours();
         for (units, spread) in [(640, 0), (711, ui::WIDE_SPREAD)] {
@@ -1075,7 +1141,7 @@ mod tests {
         png(dir.path(), "PoP1_2026-12-28_20.48.56.png");
         let name = "PoP1_2026-12-28_20.48.56_88.png";
         png(dir.path(), name);
-        let mut gallery = Gallery::new(dir.path().to_path_buf(), 1, false, true);
+        let mut gallery = Gallery::new(dir.path().to_path_buf(), plain(1), true);
         let font = pop1mac::lettering::ours();
         // The words that start under the picture, below its name.
         let under = |gallery: &mut Gallery, spread: i32| {
@@ -1126,7 +1192,7 @@ mod tests {
     fn the_strip_says_how_to_take_a_screenshot_as_in_the_pop2_port() {
         let dir = tempfile::tempdir().unwrap();
         png(dir.path(), "Shot.png");
-        let mut gallery = Gallery::new(dir.path().to_path_buf(), 2, false, true);
+        let mut gallery = Gallery::new(dir.path().to_path_buf(), plain(2), true);
         let font = pop1mac::lettering::ours();
         let strip = |gallery: &Gallery, units: usize, spread: i32| {
             let mut pixels = vec![0; units * HEIGHT * 3];
@@ -1166,7 +1232,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(15));
         }
         std::fs::write(dir.path().join("notes.txt"), "x").unwrap();
-        let mut gallery = Gallery::new(dir.path().to_path_buf(), 2, false, true);
+        let mut gallery = Gallery::new(dir.path().to_path_buf(), plain(2), true);
         assert_eq!(gallery.shots.len(), 9);
         assert_eq!(gallery.shots[0].name, "Shot 8.png");
         assert_eq!(short_date("17 Dec 2026  02:57"), "17 Dec 02:57");
@@ -1201,14 +1267,13 @@ mod tests {
     #[test]
     fn pictures_far_from_the_page_are_let_go_and_the_chosen_one_is_whole() {
         let dir = tempfile::tempdir().unwrap();
-        let rgb = vec![90u8; WIDTH * HEIGHT * 3];
+        let rgb = vec![90u8; WIDTH * HEIGHT * 12];
         for i in 0..40 {
-            let saved =
-                host::save_screenshot(dir.path(), &rgb, WIDTH, &[], 2, Filter::Sharp).unwrap();
+            let saved = host::save_screenshot(dir.path(), rgb.clone(), WIDTH * 2).unwrap();
             let name = format!("Shot {i}.png");
             std::fs::rename(dir.path().join(saved), dir.path().join(name)).unwrap();
         }
-        let mut gallery = Gallery::new(dir.path().to_path_buf(), 2, false, true);
+        let mut gallery = Gallery::new(dir.path().to_path_buf(), plain(2), true);
         gallery.read_all();
         let full = |g: &Gallery| g.shots.iter().filter(|s| s.full.is_some()).count();
         assert_eq!(
@@ -1239,7 +1304,7 @@ mod tests {
     fn delete_asks_first_and_size_changes_are_reported() {
         let dir = tempfile::tempdir().unwrap();
         png(dir.path(), "One.png");
-        let mut gallery = Gallery::new(dir.path().to_path_buf(), 1, false, false);
+        let mut gallery = Gallery::new(dir.path().to_path_buf(), plain(1), false);
         assert!(matches!(gallery.key(Keycode::Delete, false), Reply::None));
         assert!(gallery.confirm);
         gallery.key(Keycode::Escape, false);
@@ -1248,23 +1313,83 @@ mod tests {
         gallery.key(Keycode::Return, false);
         assert!(!dir.path().join("One.png").exists());
         assert!(gallery.shots.is_empty());
-        let reply = gallery.pointer(SIZES[2].left + 2, SIZES[2].top + 2, true);
-        assert!(matches!(
-            reply,
-            Reply::Command(Command::ShotSettings(3, false))
-        ));
-        let reply = gallery.pointer(MENUS.left + 2, MENUS.top + 2, true);
-        assert!(matches!(
-            reply,
-            Reply::Command(Command::ShotSettings(3, true))
-        ));
+        // Each choice is told at once, with the others as they were.
+        let mut click = |rect: Rect| match gallery.pointer(rect.left + 2, rect.top + 2, true) {
+            Reply::Command(Command::Shots(settings)) => settings,
+            _ => panic!("nothing to keep"),
+        };
+        let settings = |scale, menus, filter| ShotSettings {
+            scale,
+            menus,
+            filter,
+        };
+        assert_eq!(click(SIZES[2]), settings(3, false, false));
+        assert_eq!(click(FILTER), settings(3, false, true));
+        assert_eq!(click(MENUS), settings(3, true, true));
+        assert_eq!(click(FILTER), settings(3, true, false));
+        assert_eq!(click(SIZES[0]), settings(1, true, false));
+        // The folder is another matter.
+        gallery.refresh(Some(dir.path().join("Other")), None, "");
+        assert_eq!(gallery.settings, settings(1, true, false));
+        // What could not be written says so until the next choice.
+        gallery.unsaved();
+        assert!(gallery.error && gallery.status == "PNG options for this session only.");
+        gallery.pointer(MENUS.left, MENUS.top, true);
+        assert!(gallery.status.is_empty());
         assert!(matches!(gallery.key(Keycode::Escape, false), Reply::Back));
+    }
+
+    #[test]
+    fn the_arrows_reach_both_boxes_and_the_file_keeps_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut gallery = Gallery::new(dir.path().to_path_buf(), plain(4), true);
+        gallery.key(Keycode::Up, false);
+        assert_eq!(gallery.focus, Focus::Size(3));
+        let mut seen = vec![gallery.focused().unwrap()];
+        for (key, focus) in [
+            (Keycode::Right, Focus::Menus),
+            (Keycode::Right, Focus::Filter),
+            (Keycode::Right, Focus::Filter),
+            (Keycode::Up, Focus::Refresh),
+        ] {
+            gallery.key(key, false);
+            assert_eq!(gallery.focus, focus);
+            let target = gallery.focused().unwrap();
+            if focus != Focus::Filter || seen.last() != Some(&target) {
+                assert!(!seen.contains(&target), "{target:?}");
+                seen.push(target);
+            }
+        }
+        gallery.focus = Focus::Filter;
+        let Reply::Command(Command::Shots(settings)) = gallery.key(Keycode::Return, false) else {
+            panic!("nothing to keep");
+        };
+        // Another folder changes none of them.
+        let other = tempfile::tempdir().unwrap();
+        gallery.refresh(Some(other.path().to_path_buf()), None, "");
+        assert_eq!(gallery.settings, settings);
+        gallery.focus = Focus::Filter;
+        gallery.key(Keycode::Left, false);
+        assert_eq!(gallery.focus, Focus::Menus);
+        gallery.key(Keycode::Left, false);
+        assert_eq!(gallery.focus, Focus::Size(3));
+        // Kept with the lines already there, and read back the same.
+        let mut prefs = Preferences::parse("screenshot folder = D:/Shots\nscreenshot menus = on\n");
+        let old = ShotSettings::read(&prefs);
+        assert_eq!((old.scale, old.menus, old.filter), (1, true, false));
+        assert_eq!(ShotSettings::read(&Preferences::default()), plain(1));
+        settings.store(&mut prefs);
+        prefs.write(dir.path()).unwrap();
+        let read = Preferences::read(dir.path()).unwrap();
+        assert_eq!(ShotSettings::read(&read), settings);
+        assert_eq!((settings.scale, settings.filter), (4, true));
+        assert_eq!(read.get("screenshot folder"), Some("D:/Shots"));
     }
 
     #[test]
     fn pictures_answer_a_click_and_the_rest_enter_too() {
         let dir = tempfile::tempdir().unwrap();
-        let mut gallery = Gallery::new(dir.path().to_path_buf(), 2, false, true);
+        let mut gallery = Gallery::new(dir.path().to_path_buf(), plain(2), true);
         let (x, y) = gallery.button_rects()[1].middle();
         assert_eq!(gallery.pointed(x, y), None, "nothing to delete");
         for name in ["One.png", "Two.png"] {
@@ -1290,7 +1415,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut rgb = vec![0u8; WIDTH * HEIGHT * 3];
         rgb[..3].copy_from_slice(&[200, 100, 50]);
-        let name = host::save_screenshot(dir.path(), &rgb, WIDTH, &[], 3, Filter::Sharp).unwrap();
+        let rgb = host::enlarged(&rgb, WIDTH, 3);
+        let name = host::save_screenshot(dir.path(), rgb, WIDTH * 3).unwrap();
         let (w, h, read) = host::load_png(&dir.path().join(name)).unwrap();
         assert_eq!((w, h), (WIDTH * 3, HEIGHT * 3));
         assert_eq!(&read[..9], &[200, 100, 50, 200, 100, 50, 200, 100, 50]);
