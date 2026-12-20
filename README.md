@@ -4,6 +4,11 @@ I'm rebuilding the 1992 Macintosh version of *Prince of Persia* in Rust for Linu
 
 <br/>
 
+I need to write a better read me, but basically the core gameplay is pretty much done. It was 100x times easier than PoP2 due to the available source code and different sources.<br/>I'm working on making the original gameplay more fluid, with cool toggles and features. Most noticeable one is probably being able to play in the DOS speed. The original speed feels like slowmo.
+I'm also porting the PoP2 features for PoP1 to get both ports consistent.
+
+<br/>
+
 ## Download & Play
 
 Download the build for your system under **Assets** on the [latest release page](https://github.com/Pessegos/prince-of-persia-1-macintosh-native/releases/latest).
@@ -20,11 +25,6 @@ On first launch, select **one** disk image. You don't need to mount it. Both hav
 The port accepts `.hfs`, `.hfv`, `.dsk`, `.img`, `.iso`, `.toast`, `.cdr` and uncompressed `.dmg` files containing the original Macintosh HFS volume. DiskCopy (`.image`, `.dc42`) and MacBinary (`.bin`) copies work too. If yours is inside a ZIP or another archive, extract it first. A DOS-only CD won't work.
 
 The port doesn't include or automatically download the game files. Links to independent archives don't grant permission to redistribute their files.
-
-<br/>
-
-I need to write a better read me, but basically the core gameplay is pretty much done. It was 100x times easier than PoP2 due to the available source code and different sources.<br/>I'm working on making the original gameplay more fluid, with cool toggles and features. Most noticeable one is probably being able to play in the DOS speed. The original speed feels like slowmo.
-I'm also porting the PoP2 features for PoP1 to get both ports consistent.
 
 <br/>
 
