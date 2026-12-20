@@ -969,7 +969,7 @@ impl Gallery {
     fn render_confirm(&self, canvas: &mut Canvas<'_>) {
         let dialog = self.dialog();
         canvas.dim(140);
-        canvas.panel(dialog);
+        let bounds = canvas.panel(dialog);
         let middle = (dialog.left + dialog.right) / 2;
         canvas.heading(
             "Delete screenshot?",
@@ -1003,7 +1003,7 @@ impl Gallery {
         {
             canvas.button(rect, label, i == self.dialog_focus);
         }
-        canvas.lift(dialog);
+        canvas.lift(bounds);
     }
 }
 

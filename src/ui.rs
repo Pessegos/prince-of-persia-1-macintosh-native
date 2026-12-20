@@ -1,5 +1,5 @@
 //! Drawing for the port's own pages, in true colour over the game's picture
-//! at its own 640 by 400 size, in the neutral grey and gold of the PoP2 port.
+//! at its own 640 by 400 size, with optional scenery around the menus.
 //! In a window wider than the game, as in the PoP2 port, some pages are drawn
 //! wider over a picture as wide as the window.
 use crate::{
@@ -346,6 +346,7 @@ impl Photo {
 }
 
 pub struct Canvas<'a> {
+    pub theme: Option<&'a crate::frames::Theme>,
     pixels: &'a mut [u8],
     /// For a page drawn by itself, to lie over the game: how solid each of
     /// its pixels is. Their colours count only for as much.
@@ -394,6 +395,7 @@ impl<'a> Canvas<'a> {
         debug_assert_eq!(pixels.len(), stride * HEIGHT * 3);
         Self {
             pixels,
+            theme: None,
             cover: None,
             stride,
             origin,
@@ -591,6 +593,9 @@ impl<'a> Canvas<'a> {
     }
 
     pub fn fill(&mut self, rect: Rect, colour: Rgb) {
+        let bounds = rect;
+        let fill = self.theme.and_then(|t| t.fill(colour));
+        let colour = self.theme.map_or(colour, |t| t.edge(colour));
         let rect = match self.clip {
             Some(clip) => Rect::new(
                 rect.left.max(clip.left),
@@ -605,7 +610,10 @@ impl<'a> Canvas<'a> {
         for y in rect.top.max(0)..=rect.bottom.min(HEIGHT as i32 - 1) {
             for x in left..=right {
                 let at = y as usize * self.stride + x as usize;
-                self.pixels[at * 3..at * 3 + 3].copy_from_slice(&colour);
+                let rgb = fill
+                    .as_ref()
+                    .map_or(colour, |f| f.at(bounds, x - self.origin, y));
+                self.pixels[at * 3..at * 3 + 3].copy_from_slice(&rgb);
                 if let Some(cover) = &mut self.cover {
                     cover[at] = 255;
                 }
@@ -878,9 +886,38 @@ impl<'a> Canvas<'a> {
         self.text(text, x, caps, colour, Align::Centre, Some(max_width));
     }
 
-    /// The plain neutral panel: its fill and outline.
-    pub fn panel(&mut self, rect: Rect) {
-        self.rectangle(rect, PANEL, PANEL_EDGE);
+    /// One opaque span of the cached frame, in page coordinates.
+    pub fn panel_row(&mut self, x: i32, y: i32, row: &[u8]) {
+        let clip = self
+            .clip
+            .unwrap_or(Rect::new(0, 0, self.width - 1, HEIGHT as i32 - 1));
+        if y < clip.top || y > clip.bottom || !(0..HEIGHT as i32).contains(&y) {
+            return;
+        }
+        let first = x.max(clip.left).max(-self.origin);
+        let past = (x + (row.len() / 3) as i32)
+            .min(clip.right + 1)
+            .min(self.stride as i32 - self.origin);
+        if first >= past {
+            return;
+        }
+        let start = (y as usize * self.stride) + (first + self.origin) as usize;
+        let n = (past - first) as usize;
+        let offset = (first - x) as usize * 3;
+        self.pixels[start * 3..(start + n) * 3].copy_from_slice(&row[offset..offset + 3 * n]);
+        if let Some(cover) = &mut self.cover {
+            cover[start..start + n].fill(255);
+        }
+    }
+
+    /// Return the outer bounds so a dialog can cover photos up to its frame.
+    pub fn panel(&mut self, rect: Rect) -> Rect {
+        if let Some(theme) = self.theme {
+            theme.panel(self, rect)
+        } else {
+            self.rectangle(rect, PANEL, PANEL_EDGE);
+            rect
+        }
     }
 
     /// A button, gold-edged while chosen.

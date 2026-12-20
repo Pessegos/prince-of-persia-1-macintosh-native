@@ -1415,7 +1415,7 @@ impl SaveBrowser {
     fn render_dialog(&self, canvas: &mut Canvas<'_>, dialog: &Dialog) {
         let (dialog_rect, field) = (self.dialog(), self.field());
         canvas.dim(140);
-        canvas.panel(dialog_rect);
+        let bounds = canvas.panel(dialog_rect);
         let middle = (dialog_rect.left + dialog_rect.right) / 2;
         let name = self.slot().map_or("", |s| s.name.as_str());
         let (title, action) = match dialog {
@@ -1498,7 +1498,7 @@ impl SaveBrowser {
         {
             canvas.button(rect, label, i == self.dialog_focus);
         }
-        canvas.lift(dialog_rect);
+        canvas.lift(bounds);
     }
 }
 

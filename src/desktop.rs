@@ -666,6 +666,7 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
         pop1mac::lettering::menu(&candidates).0
     });
     let mut menu: Option<GameMenu> = None;
+    let mut menu_frames = crate::frames::Frames::default();
     // F3 opens the development map over the frozen game.
     let mut painter = devmap::Painter::new(&creator, &menu_font);
     // The map as a tube shows it.
@@ -1908,7 +1909,9 @@ fn run(dir: &Path, image: Option<&Path>, smoke: bool) -> Result<()> {
                     session: &session,
                     host: &host,
                 };
+                page.theme = menu_frames.for_session(&data, &session);
                 open.render(&mut page, &view);
+                page.theme = None;
             }
             if let Some(notice) = &notice {
                 if notice.toast {

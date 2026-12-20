@@ -27,7 +27,6 @@ const PAGE_HEIGHT: i32 = 400;
 const PAGE_WIDTH: i32 = 640;
 
 // The PoP2 port's neutral menu colours.
-const GROUND: [u8; 3] = [0x10, 0x10, 0x10];
 const RULE: [u8; 3] = [0x38, 0x38, 0x38];
 const FIELD: [u8; 3] = [0x22, 0x22, 0x22];
 const FIELD_LIT: [u8; 3] = [0x30, 0x30, 0x30];
@@ -188,6 +187,7 @@ impl Geometry {
 pub struct DevMap {
     /// The page shown: the level, or level 12 for levels 12 and 13.
     pub level: u8,
+    ground: [u8; 3],
     pictures: Pictures,
     selectable: Vec<Spot>,
     /// The room under the pointer.
@@ -221,11 +221,13 @@ impl DevMap {
             .then_some(Spot::new(session.game.number, session.game.player.room))
             .filter(|spot| map::page_of(spot.level).is_some());
         let level = map::page_of(live.map_or(last, |spot| spot.level)).unwrap_or(PAGES[0]);
-        let pictures = Pictures::render(data, level)?;
+        let ground = crate::frames::backdrop(level, data.level_colours);
+        let pictures = Pictures::render_on(data, level, ground)?;
         let returns = (0..=PAGES[PAGES.len() - 1])
             .map(|level| session.game.return_room(level))
             .collect();
         Ok(Self::new(
+            ground,
             level,
             selectable(data, &pictures),
             pictures,
@@ -236,6 +238,7 @@ impl DevMap {
     }
 
     fn new(
+        ground: [u8; 3],
         level: u8,
         selectable: Vec<Spot>,
         pictures: Pictures,
@@ -244,6 +247,7 @@ impl DevMap {
         numbers: bool,
     ) -> Self {
         Self {
+            ground,
             level,
             pictures,
             selectable,
@@ -263,7 +267,9 @@ impl DevMap {
         if level == self.level || !PAGES.contains(&level) {
             return Ok(());
         }
-        self.pictures = Pictures::render(data, level)?;
+        let ground = crate::frames::backdrop(level, data.level_colours);
+        self.pictures = Pictures::render_on(data, level, ground)?;
+        self.ground = ground;
         self.selectable = selectable(data, &self.pictures);
         self.level = level;
         self.hover = None;
@@ -661,10 +667,12 @@ fn stroke(points: &[(i32, i32)]) -> Vec<(i32, i32)> {
     out
 }
 
+type PictureKey = (u8, [u8; 3], u32, u32);
+
 /// Textures for the map picture and for lettering in the menu font.
 pub struct Painter<'a> {
     creator: &'a TextureCreator<WindowContext>,
-    picture: Option<((u8, u32, u32), Texture<'a>)>,
+    picture: Option<(PictureKey, Texture<'a>)>,
     labels: HashMap<(String, [u8; 3], bool), (Texture<'a>, u32)>,
     /// Rows of the lettering, measured once from the font.
     ink: (u32, u32),
@@ -945,7 +953,7 @@ impl<'a> Painter<'a> {
         fill(
             canvas,
             g.rect(Area::new(0, 0, g.page - 1, PAGE_HEIGHT - 1)),
-            GROUND,
+            view.ground,
             255,
         )?;
         self.picture(canvas, view, &g)?;
@@ -968,7 +976,7 @@ impl<'a> Painter<'a> {
         // renderer never stretches it: averaged when the map is smaller
         // than its rooms, enlarged by whole pixels when it is larger.
         let size = ((g.map.w as u32).max(1), (g.map.h as u32).max(1));
-        let key = (view.level, size.0, size.1);
+        let key = (view.level, view.ground, size.0, size.1);
         if self.picture.as_ref().is_none_or(|(k, _)| *k != key) {
             self.picture = None;
             let pixels = map::scale(
@@ -1448,6 +1456,7 @@ mod tests {
         let mut returns = vec![None; 15];
         returns[usize::from(level)] = Some(3);
         DevMap::new(
+            [0; 3],
             level,
             vec![at(level, 1), at(level, 2), at(level, 3)],
             pictures,
@@ -1489,6 +1498,7 @@ mod tests {
         returns[12] = Some(1);
         returns[13] = Some(23);
         DevMap::new(
+            [0; 3],
             12,
             vec![at(12, 1), at(13, 23)],
             pictures,

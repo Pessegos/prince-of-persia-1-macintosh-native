@@ -19,6 +19,8 @@ mod display;
 #[cfg(feature = "desktop")]
 mod drawn;
 #[cfg(feature = "desktop")]
+mod frames;
+#[cfg(feature = "desktop")]
 mod gallery;
 #[cfg(feature = "desktop")]
 mod host;

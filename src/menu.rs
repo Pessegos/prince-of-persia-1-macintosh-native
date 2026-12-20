@@ -1368,7 +1368,8 @@ impl GameMenu {
             Self::render_preview(canvas, filter, whole, view.host.no_tubes);
             return;
         }
-        canvas.dim(ui::DIM);
+        // Leave 35% of the room visible behind the stonework.
+        canvas.dim(if canvas.theme.is_some() { 166 } else { ui::DIM });
         match self.page {
             Page::Saves => {
                 if let Some(browser) = &self.saves {
