@@ -314,6 +314,11 @@ pub struct Pictures {
 
 impl Pictures {
     pub fn render(data: &GameData, page: u8) -> Result<Self, String> {
+        Self::render_on(data, page, [0; 3])
+    }
+
+    /// The backdrop occupies only the empty cells between rooms.
+    pub fn render_on(data: &GameData, page: u8, ground: [u8; 3]) -> Result<Self, String> {
         let layout = Layout::page(data, page).ok_or(format!("There is no level {page}"))?;
         let mut bases: Vec<Game> = Vec::new();
         for cell in &layout.cells {
@@ -323,7 +328,7 @@ impl Pictures {
         }
         let width = usize::from(layout.columns) * ROOM_WIDTH;
         let height = usize::from(layout.rows) * ROOM_PITCH + ROOM_HEIGHT - ROOM_PITCH;
-        let mut pixels = vec![0; width * height * 3];
+        let mut pixels = ground.repeat(width * height);
         let mut screen = Screen::new(data.palette);
         let mut rgb = vec![0; WIDTH * crate::screen::HEIGHT * 3];
         let mut cells = layout.cells.clone();
@@ -543,6 +548,25 @@ mod tests {
         levels[14] = linked(1, &[(1, [5, 0, 0, 0]), (5, [0, 1, 0, 0])], None);
         data.levels = levels;
         data
+    }
+
+    #[test]
+    fn map_backdrop_changes_only_the_spaces_between_rooms() {
+        let mut data = crate::data::fixture(&[15]);
+        data.levels[1] = level();
+        let plain = Pictures::render(&data, 1).unwrap();
+        let ground = [3, 24, 32];
+        let tinted = Pictures::render_on(&data, 1, ground).unwrap();
+        // Room 4 is alone below the middle of the three upper rooms.
+        let bottom = ROOM_HEIGHT * plain.width * 3;
+        assert!(plain.pixels[..bottom] == tinted.pixels[..bottom]);
+        assert_eq!(&plain.pixels[bottom..bottom + 3], &[0; 3]);
+        assert_eq!(&tinted.pixels[bottom..bottom + 3], &ground);
+        for y in ROOM_HEIGHT..plain.height {
+            let from = (y * plain.width + ROOM_WIDTH) * 3;
+            let to = from + ROOM_WIDTH * 3;
+            assert!(plain.pixels[from..to] == tinted.pixels[from..to]);
+        }
     }
 
     #[test]
