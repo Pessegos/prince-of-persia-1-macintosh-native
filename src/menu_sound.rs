@@ -28,6 +28,10 @@ const SPACING: Duration = Duration::from_millis(180);
 /// What a volume is heard by: the small potion's melody and a sword clash.
 const MELODY: i16 = 5033;
 const CLASH: i16 = 5010;
+/// The melody's run is over in half a second, but its last note rings for two
+/// more: too long for an answer to a press. It dies away by `MELODY_END`.
+const MELODY_END: f64 = 1.0;
+const MELODY_FADE: f64 = 0.3;
 
 impl Note {
     const fn seconds(self) -> f64 {
@@ -86,9 +90,8 @@ impl Note {
         for (i, v) in out.iter_mut().take(attack).enumerate() {
             *v *= i as f64 / (attack - 1) as f64;
         }
-        let fade = samples(0.35 * self.seconds());
-        for (i, v) in out.iter_mut().rev().take(fade).enumerate() {
-            *v *= (i as f64 / (fade - 1) as f64).powi(2);
+        for (v, gain) in out.iter_mut().rev().zip(rise(0.35 * self.seconds())) {
+            *v *= gain;
         }
         let loudest = out
             .iter()
@@ -100,6 +103,12 @@ impl Note {
 
 fn samples(seconds: f64) -> usize {
     (seconds * f64::from(RATE)).round() as usize
+}
+
+/// The gains of a sound dying away over `seconds`, from its last sample back.
+fn rise(seconds: f64) -> impl Iterator<Item = f64> {
+    let count = samples(seconds);
+    (0..count).map(move |i| (i as f64 / (count - 1) as f64).powi(2))
 }
 
 /// Noise between -1 and 1, the same every time.
@@ -187,7 +196,21 @@ fn sample(slider: Slider, data: &GameData) -> Vec<f32> {
         out.resize(start + RATE as usize / 60, 0.0);
         mixer.mix(data, &mut out[start..]);
     }
+    if slider == Slider::Music {
+        shorten(&mut out);
+    }
     out
+}
+
+/// Let the melody go once its last note has been heard.
+fn shorten(melody: &mut Vec<f32>) {
+    let end = samples(MELODY_END);
+    if melody.len() > end {
+        melody.truncate(end);
+        for (v, gain) in melody.iter_mut().rev().zip(rise(MELODY_FADE)) {
+            *v *= gain as f32;
+        }
+    }
 }
 
 /// How loud a volume's sample is now, with the game's `sounds` and `music`
@@ -375,6 +398,21 @@ mod tests {
             assert!((f64::from(loudest) - note.peak()).abs() < 1e-6);
             assert_eq!((heard[0], heard[heard.len() - 1]), (0.0, 0.0));
         }
+    }
+
+    #[test]
+    fn the_melody_dies_away_after_its_last_note() {
+        let mut melody = vec![1.0; samples(2.3)];
+        shorten(&mut melody);
+        assert_eq!(melody.len(), samples(MELODY_END));
+        let (whole, fade) = melody.split_at(samples(MELODY_END - MELODY_FADE));
+        assert!(whole.iter().all(|&v| v == 1.0));
+        assert!(fade.is_sorted_by(|a, b| a >= b));
+        assert_eq!(fade.last(), Some(&0.0));
+        // One that is short already stays as it is.
+        let mut short = vec![1.0; samples(0.5)];
+        shorten(&mut short);
+        assert_eq!(short, vec![1.0; samples(0.5)]);
     }
 
     #[test]
