@@ -247,8 +247,20 @@ mod tests {
             row[..31].fill(2);
             row[6..25].fill(7);
         }
+        let mut pillar = Sprite {
+            width: 40,
+            height: 80,
+            pixels: vec![56; 40 * 80],
+            x: 0,
+            y: 0,
+        };
+        for row in pillar.pixels.chunks_exact_mut(pillar.width) {
+            row[..3].fill(7);
+            row[30..].fill(53);
+        }
         trim::Trim::Dungeon {
             post: blank.clone(),
+            pillar,
             left: door,
             right: blank,
         }
@@ -274,31 +286,45 @@ mod tests {
     }
 
     #[test]
-    fn tall_pages_have_narrow_sides_and_leave_the_strip_free() {
+    fn tall_pages_turn_the_shaded_faces_inward_and_leave_the_strip_free() {
         let font = pop1mac::lettering::ours();
         let trim = test_doorway();
         let palette = std::array::from_fn(|i| [i as u8; 3]);
         for (width, panel) in [
             (640, Rect::centred(560, 376)),
             (640, Rect::new(16, 8, 623, 375)),
+            (673, Rect::new(16, 8, 656, 375)),
             (711, Rect::new(16, 8, 694, 375)),
+            (955, Rect::new(16, 8, 938, 375)),
         ] {
             let mut sheet = Sheet::default();
             sheet.clear(width);
             let mut canvas = Canvas::over(&mut sheet, 0, width as i32, &font, &font);
             trim.draw(&mut canvas, &palette, panel);
-            let left = panel.left as usize - 2;
-            let right = panel.right as usize + 2;
-            for row in sheet.cover.chunks_exact(width).take(12) {
-                assert!(row[left..=right].iter().all(|v| *v == 255));
+            let left = panel.left as usize - 9;
+            let right = panel.right as usize + 9;
+            for (y, row) in sheet.cover.chunks_exact(width).enumerate() {
+                match y {
+                    0..12 | 376..384 => {
+                        assert!(row[left - 3..=right + 3].iter().all(|&v| v == 255))
+                    }
+                    16..368 => {
+                        assert!(row[left..left + 16].iter().all(|&v| v == 255));
+                        assert!(row[right - 15..=right].iter().all(|&v| v == 255));
+                        assert_eq!(row.iter().filter(|&&v| v != 0).count(), 32);
+                    }
+                    384.. => assert!(row.iter().all(|&v| v == 0)),
+                    _ => {}
+                }
             }
-            for row in sheet.cover.chunks_exact(width).take(371).skip(12) {
-                assert!(row[left..left + 9].iter().all(|&v| v == 255));
-                assert!(row[right - 8..=right].iter().all(|&v| v == 255));
-                assert_eq!(row.iter().filter(|&&v| v != 0).count(), 18);
+            for y in [16, 32, 48, 367] {
+                let pixel = |x: usize| sheet.rgb[(y * width + x) * 3];
+                for (offset, shade) in [(0, 2), (1, 57), (6, 55), (14, 52), (15, 2)] {
+                    assert_eq!(pixel(left + offset), shade);
+                    assert_eq!(pixel(right - offset), shade);
+                }
             }
             assert!(!sheet.rgb.contains(&7));
-            assert!(sheet.cover[width * 384..].iter().all(|v| *v == 0));
         }
     }
 }

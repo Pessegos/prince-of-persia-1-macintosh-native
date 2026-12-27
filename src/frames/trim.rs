@@ -3,9 +3,12 @@
 use super::{Canvas, GameData, PANEL, Palette, Rect, Setting, Sprite, sprite};
 use pop1mac::graphics::TRANSPARENT;
 
+const DUNGEON_SILL: &[usize] = &[2, 57, 56, 55, 53, 2, 58, 56, 56, 55, 54, 53, 2];
+
 pub(super) enum Trim {
     Dungeon {
         post: Sprite,
+        pillar: Sprite,
         left: Sprite,
         right: Sprite,
     },
@@ -31,6 +34,7 @@ impl Trim {
                 }
                 Self::Dungeon {
                     post,
+                    pillar: sprite(data, 1200, 95, 40, 80)?.clone(),
                     left: sprite(data, 1200, 38, 70, 33)?.clone(),
                     right: sprite(data, 1200, 40, 26, 23)?.clone(),
                 }
@@ -45,7 +49,12 @@ impl Trim {
     pub(super) fn draw(&self, c: &mut Canvas, p: &Palette, r: Rect) {
         let mut art = Art { c, p };
         match self {
-            Self::Dungeon { post, left, right } => art.dungeon(r, post, left, right),
+            Self::Dungeon {
+                post,
+                pillar,
+                left,
+                right,
+            } => art.dungeon(r, post, pillar, left, right),
             Self::Palace { column, arch } => art.palace(r, column, arch),
         }
     }
@@ -199,30 +208,46 @@ impl Art<'_, '_> {
         }
     }
 
-    // On the full-height pages, a narrow course of stone leaves the
-    // thumbnails and their labels clear of the sides of the frame.
-    fn jamb(&mut self, x: i32, foot: i32) {
-        for (i, shade) in [2, 55, 54, 54, 54, 54, 53, 52, 2].into_iter().enumerate() {
-            self.v(x + i as i32, 10, foot, shade);
+    // Fit the first two 40 x 40 stones of a room pillar to the tall pages.
+    // The shaded face turns inwards on each side of the panel.
+    fn jamb(&mut self, pillar: &Sprite, x: i32, right: bool) {
+        self.v(x - 1, 16, 367, 2);
+        self.v(x + 14, 16, 367, 2);
+        for course in 0..22 {
+            // Shift the sample by one pixel on alternate pairs of stones.
+            let phase = (course / 2 + i32::from(right)) % 2;
+            for row in 0..16 {
+                // Preserve the joint, its highlight and the shadow at the foot.
+                let sy = (course % 2) * 40
+                    + match row {
+                        0 => 0,
+                        1 => 1 + phase,
+                        15 => 38,
+                        _ => row * 40 / 16 + phase,
+                    };
+                for col in 0..14 {
+                    let sx = (col * 40 / 14 + 1 + phase).min(38);
+                    let shade = match pillar.pixels[sy as usize * pillar.width + sx as usize] {
+                        2 | TRANSPARENT => 52,
+                        7 => 57,
+                        i => i.saturating_sub(1).clamp(52, 57),
+                    };
+                    let dx = if right { 13 - col } else { col };
+                    self.dot(x + dx, 16 + course * 16 + row, shade as usize);
+                }
+            }
         }
-        for y in (48..foot - 12).step_by(48) {
-            self.h(x + 1, x + 7, y, 52);
-            self.h(x + 1, x + 6, y + 1, 55);
-        }
-        self.mould(
-            x - 1,
-            x + 9,
-            0,
-            &[2, 57, 55, 54, 54, 54, 54, 54, 54, 53, 52, 2],
-        );
-        self.dot(x + 4, 4, 56);
-        self.h(x + 3, x + 5, 5, 53);
-        self.dot(x + 4, 6, 52);
-        self.dot(x + 4, 7, 55);
-        self.mould(x - 1, x + 9, foot, &[2, 56, 55, 54, 54, 53, 52, 2]);
+        let (l, r) = (x - 4, x + 17);
+        self.block(l, 0, r, 8, 2);
+        self.stone(l + 1, 1, 20);
+        self.mould(l, r, 9, &[57, 55, 2]);
+        self.mould(l + 2, r - 2, 12, &[56, 54, 53, 2]);
+        self.mould(l + 2, r - 2, 368, &[2, 56, 54]);
+        self.mould(l, r, 371, DUNGEON_SILL);
+        self.pit(x + 5, 378);
     }
 
-    fn dungeon(&mut self, r: Rect, post: &Sprite, door: &Sprite, band: &Sprite) {
+    fn dungeon(&mut self, r: Rect, post: &Sprite, pillar: &Sprite, door: &Sprite, band: &Sprite) {
         let wide = r.left == 16;
         let m = (r.left + r.right) / 2;
         let y = (r.top - 10).max(0);
@@ -261,7 +286,7 @@ impl Art<'_, '_> {
             a,
             foot,
             if wide {
-                &[2, 57, 56, 55, 53, 2, 58, 56, 56, 55, 54, 53, 2]
+                DUNGEON_SILL
             } else if tight {
                 &[2, 58, 56, 56, 55, 54, 53, 2]
             } else {
@@ -291,8 +316,10 @@ impl Art<'_, '_> {
             }
         }
         self.embroidery(door, band, m, y + 2);
+        // End the last row of beads before the capstone on either side.
+        let clearance = if tight { 13 } else { 0 };
         for side in [-1, 1] {
-            let w = if side < 0 { m - l } else { a - m };
+            let w = (if side < 0 { m - l } else { a - m }) - clearance;
             self.beads(door, m + side * 47, y + 3, 3);
             let mut d = 60;
             while d < w - 12 {
@@ -305,8 +332,8 @@ impl Art<'_, '_> {
             }
         }
         if tight {
-            self.jamb(l, foot);
-            self.jamb(a - 8, foot);
+            self.jamb(pillar, l - 6, false);
+            self.jamb(pillar, a - 7, true);
             return;
         }
         let base = foot + 16;
