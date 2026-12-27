@@ -177,6 +177,51 @@ impl Art<'_, '_> {
         self.v(x - 2, y, y + 5, 53);
         self.v(x + w + 1, y, y + 5, 57);
     }
+    // The doorway includes a black margin around the jaw. Where the
+    // lintel passes behind it, keep just one pixel of the inner outline.
+    fn skull(&mut self, door: &Sprite, x: i32, y: i32, lintel: i32, left: bool) {
+        for row in 0..33 {
+            let mut start = 0;
+            let mut end = 31;
+            if (lintel..lintel + 14).contains(&(y + row)) {
+                let at = row as usize * door.width;
+                let pixels = &door.pixels[at..at + 31];
+                let stone = |&p: &u8| !matches!(p, 2 | TRANSPARENT);
+                if left {
+                    if let Some(i) = pixels.iter().rposition(stone) {
+                        end = (i as i32 + 2).min(31);
+                    }
+                } else if let Some(i) = pixels.iter().position(stone) {
+                    start = i.saturating_sub(1) as i32;
+                }
+            }
+            self.part(door, x + start, y + row, (start, row, end - start, 1));
+        }
+    }
+
+    // On the full-height pages, a narrow course of stone leaves the
+    // thumbnails and their labels clear of the sides of the frame.
+    fn jamb(&mut self, x: i32, foot: i32) {
+        for (i, shade) in [2, 55, 54, 54, 54, 54, 53, 52, 2].into_iter().enumerate() {
+            self.v(x + i as i32, 10, foot, shade);
+        }
+        for y in (48..foot - 12).step_by(48) {
+            self.h(x + 1, x + 7, y, 52);
+            self.h(x + 1, x + 6, y + 1, 55);
+        }
+        self.mould(
+            x - 1,
+            x + 9,
+            0,
+            &[2, 57, 55, 54, 54, 54, 54, 54, 54, 53, 52, 2],
+        );
+        self.dot(x + 4, 4, 56);
+        self.h(x + 3, x + 5, 5, 53);
+        self.dot(x + 4, 6, 52);
+        self.dot(x + 4, 7, 55);
+        self.mould(x - 1, x + 9, foot, &[2, 56, 55, 54, 54, 53, 52, 2]);
+    }
+
     fn dungeon(&mut self, r: Rect, post: &Sprite, door: &Sprite, band: &Sprite) {
         let wide = r.left == 16;
         let m = (r.left + r.right) / 2;
@@ -189,19 +234,18 @@ impl Art<'_, '_> {
         } else {
             r.bottom - 5
         };
-        let left = if wide { 3 } else { r.left - 19 };
-        let right = if wide { r.right - 12 } else { r.right - 6 };
-        let (l, a) = (left + 26, right - 1);
-        self.c
-            .fill(Rect::new(l - 4, y + 11, a + 5, foot + 1), PANEL);
-        let base = if tight { 383 } else { foot + 16 };
-        for d in 0..3 {
-            self.v(l + d, y + 9, foot, [2, 54, 52][d as usize]);
-            self.v(a - d, y + 9, foot, [2, 54, 52][d as usize]);
+        let inset = if tight { -2 } else { 7 };
+        let (l, a) = (r.left + inset, r.right - inset);
+        if !tight {
+            self.c
+                .fill(Rect::new(l - 4, y + 11, a + 5, foot + 1), PANEL);
+            for d in 0..3 {
+                self.v(l + d, y + 9, foot, [2, 54, 52][d as usize]);
+                self.v(a - d, y + 9, foot, [2, 54, 52][d as usize]);
+            }
         }
-        // At the top edge of the screen the stone meets the rounded crowns.
-        // Tuck its ends under the skulls, up to the centres of the pillars.
-        let overlap = if tight { 14 } else { 0 };
+        // Continue the lintel behind the rounded edges of both skulls.
+        let overlap = if tight { 0 } else { 10 };
         self.mould(
             l - overlap,
             a + overlap,
@@ -260,12 +304,18 @@ impl Art<'_, '_> {
                 d += 60;
             }
         }
-        for o in [left, right] {
+        if tight {
+            self.jamb(l, foot);
+            self.jamb(a - 8, foot);
+            return;
+        }
+        let base = foot + 16;
+        for o in [l - 26, a + 1] {
             let skull = (r.top - 28).max(0);
             let cap = skull + 33;
             let end = base - 24;
             self.block(o, skull + 29, o + 25, end, 2);
-            self.part(door, o - 3, skull, (0, 0, 31, 33));
+            self.skull(door, o - 3, skull, y, o < m);
             self.block(o - 3, cap, o + 28, cap + 8, 2);
             self.stone(o - 3, cap, 31);
             let mut pos = cap + 9;
@@ -279,8 +329,7 @@ impl Art<'_, '_> {
             self.mould(o - 3, o + 28, end + 5, &[2, 58, 56, 55, 53, 52, 2]);
             self.block(o - 3, end + 12, o + 28, base - 3, 2);
             self.stone(o - 2, end + 12, 30);
-            let extra = if wide { 3 } else { 5 };
-            self.mould(o - extra, o + 25 + extra, base - 5, &[2, 57, 56, 54, 52, 2]);
+            self.mould(o - 5, o + 30, base - 5, &[2, 57, 56, 54, 52, 2]);
         }
     }
     fn jewel(&mut self, cx: i32, cy: i32, s: i32) {

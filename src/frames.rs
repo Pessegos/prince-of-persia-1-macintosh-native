@@ -233,9 +233,7 @@ mod tests {
         assert_eq!(Setting::scene(Mode::Demo, 5, true), Dungeon(1));
     }
 
-    #[test]
-    fn compact_lintels_reach_under_both_skulls_and_leave_the_strip_free() {
-        let font = pop1mac::lettering::ours();
+    fn test_doorway() -> trim::Trim {
         let blank = Sprite {
             width: 70,
             height: 33,
@@ -243,22 +241,63 @@ mod tests {
             x: 0,
             y: 0,
         };
-        let trim = trim::Trim::Dungeon {
+        let mut door = blank.clone();
+        // A bright jaw with six pixels of opaque black padding on either side.
+        for row in door.pixels.chunks_exact_mut(door.width) {
+            row[..31].fill(2);
+            row[6..25].fill(7);
+        }
+        trim::Trim::Dungeon {
             post: blank.clone(),
-            left: blank.clone(),
+            left: door,
             right: blank,
-        };
-        for (width, panel, left, right) in [
-            (640, Rect::centred(560, 376), 33, 607),
-            (711, Rect::new(16, 8, 694, 375), 15, 695),
+        }
+    }
+
+    #[test]
+    fn lintel_meets_both_skulls_with_a_single_pixel_outline() {
+        let font = pop1mac::lettering::ours();
+        let palette = std::array::from_fn(|i| [i as u8; 3]);
+        let trim = test_doorway();
+        for height in [292, 352] {
+            let panel = Rect::centred(432, height);
+            let mut sheet = Sheet::default();
+            sheet.clear(640);
+            let mut canvas = Canvas::over(&mut sheet, 0, 640, &font, &font);
+            trim.draw(&mut canvas, &palette, panel);
+            let row = (panel.top - 9) as usize;
+            let pixel = |x: usize| sheet.rgb[(row * 640 + x) * 3];
+            // Jaw, outline and the lit edge of the lintel, mirrored on the right.
+            assert_eq!([106, 107, 108].map(pixel), [7, 2, 58]);
+            assert_eq!([531, 532, 533].map(pixel), [58, 2, 7]);
+        }
+    }
+
+    #[test]
+    fn tall_pages_have_narrow_sides_and_leave_the_strip_free() {
+        let font = pop1mac::lettering::ours();
+        let trim = test_doorway();
+        let palette = std::array::from_fn(|i| [i as u8; 3]);
+        for (width, panel) in [
+            (640, Rect::centred(560, 376)),
+            (640, Rect::new(16, 8, 623, 375)),
+            (711, Rect::new(16, 8, 694, 375)),
         ] {
             let mut sheet = Sheet::default();
             sheet.clear(width);
             let mut canvas = Canvas::over(&mut sheet, 0, width as i32, &font, &font);
-            trim.draw(&mut canvas, &[[0; 3]; 256], panel);
+            trim.draw(&mut canvas, &palette, panel);
+            let left = panel.left as usize - 2;
+            let right = panel.right as usize + 2;
             for row in sheet.cover.chunks_exact(width).take(12) {
                 assert!(row[left..=right].iter().all(|v| *v == 255));
             }
+            for row in sheet.cover.chunks_exact(width).take(371).skip(12) {
+                assert!(row[left..left + 9].iter().all(|&v| v == 255));
+                assert!(row[right - 8..=right].iter().all(|&v| v == 255));
+                assert_eq!(row.iter().filter(|&&v| v != 0).count(), 18);
+            }
+            assert!(!sheet.rgb.contains(&7));
             assert!(sheet.cover[width * 384..].iter().all(|v| *v == 0));
         }
     }
